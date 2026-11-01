@@ -7,6 +7,9 @@ import {
   publication,
   stageDeltaFile,
   prepareDeltaCommit,
+  prepareDeltaFile,
+  loadDeltaCatalog,
+  type Staged,
 } from "./incremental.js";
 import {
   advanceSemantic,
@@ -21,6 +24,8 @@ import {
 } from "./provider.js";
 
 type Data = {
+  runner?: number;
+  fileCursor?: string;
   layout?: number;
   observations?: number;
   parentSnapshot?: string | null;
@@ -51,6 +56,7 @@ type Data = {
   removedPaths?: string[];
 };
 type Job = {
+  retainLease?: boolean;
   id: string;
   kind: string;
   state: string;
@@ -170,7 +176,7 @@ function emptyManifest(env: Env): core.IndexManifest {
 async function policyDigest(env: Env) {
   return core.contentRevision(
     JSON.stringify([
-      "ingestion-v3",
+      "ingestion-v4-coarse",
       env.INCLUDE_PATHS,
       env.EXCLUDE_PATHS,
       config(env).semantic,
@@ -268,6 +274,7 @@ async function probeSources(env: Env, deadline: number) {
 async function newData(env: Env, parent: string | null): Promise<Data> {
   const current = await publication(env);
   return {
+    runner: 1,
     layout: 2,
     observations: 1,
     parentSnapshot: current?.snapshot ?? null,
@@ -581,9 +588,242 @@ async function fenced(
     ).bind(job.id, token, job.checkpoint, Date.now()),
     ...statements,
     env.DB.prepare(
-      "UPDATE ingestion_jobs SET state=?,data=?,checkpoint=checkpoint+1,lease=NULL,lease_until=0,error=NULL,attempts=0 WHERE id=? AND lease=?",
-    ).bind(state, JSON.stringify(data), job.id, token),
+      "UPDATE ingestion_jobs SET state=?,data=?,checkpoint=checkpoint+1,lease=?,lease_until=?,error=NULL,attempts=0 WHERE id=? AND lease=?",
+    ).bind(
+      state,
+      JSON.stringify(data),
+      job.retainLease && state !== "complete" ? token : null,
+      job.retainLease && state !== "complete" ? Date.now() + 120000 : 0,
+      job.id,
+      token,
+    ),
   ]);
+}
+
+async function compatibleDelta(
+  env: Env,
+  store: string,
+  model: core.IndexManifest,
+  semantic: boolean,
+) {
+  if (
+    model.schemaVersion !== core.INDEX_SCHEMA_VERSION ||
+    model.targetChunkSize !== core.TARGET_CHUNK_SIZE ||
+    model.maxChunkSize !== core.MAX_CHUNK_SIZE
+  )
+    return false;
+  const legacy = await env.DB.prepare(
+    "SELECT 1 FROM notes WHERE revision=? AND json_type(data,'$.wikilinks_json') IS NOT 'text' LIMIT 1",
+  )
+    .bind(store)
+    .first();
+  if (legacy) return false;
+  if (!semantic) return model.embeddingModel === null;
+  const generation = await env.DB.prepare(
+    "SELECT descriptor,state FROM embedding_generations WHERE revision=?",
+  )
+    .bind(store)
+    .first<{ descriptor: string; state: string }>();
+  return (
+    generation?.state === "ready" &&
+    generation.descriptor ===
+      JSON.stringify(descriptor(env.EMBEDDING_MODEL_REVISION))
+  );
+}
+
+/** Complete bounded LIST, never a partial manifest. No source bodies retained. */
+async function volatileManifest(
+  env: Env,
+  deadline: number,
+): Promise<Entry[] | null> {
+  const entries = new Map<string, Entry>();
+  let cursor: string | undefined;
+  const allowed = config(env).allowed;
+  for (let n = 0; n < 8 && Date.now() < deadline; n++) {
+    const page = await env.SOURCE.list({
+      prefix: sourcePrefix(env),
+      limit: 100,
+      cursor,
+      include: ["customMetadata"],
+    });
+    for (const object of page.objects) {
+      const entry = admitObservedObject(env, object, allowed);
+      if (!entry) continue;
+      if (entries.has(entry.path))
+        throw new CloudError("REVISION_CONFLICT", 409);
+      entries.set(entry.path, entry);
+      if (entries.size > 500)
+        throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+    }
+    if (!page.truncated)
+      return [...entries.values()].sort((a, b) =>
+        a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+      );
+    cursor = page.cursor;
+  }
+  return null;
+}
+
+function parentGuard(env: Env, d: Data) {
+  return env.DB.prepare(
+    "INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN (SELECT revision FROM deployment WHERE id=1) IS ? AND coalesce((SELECT snapshot FROM publications WHERE store=?),?) IS ? AND coalesce((SELECT epoch FROM publications WHERE store=?),0)=? THEN 1 ELSE 0 END)",
+  ).bind(
+    d.parent,
+    d.parent,
+    d.parent,
+    d.parentSnapshot,
+    d.parent,
+    d.parentEpoch,
+  );
+}
+const volatileFallback = (d: Data) => `volatile:${d.parent}:${d.policy}`;
+
+/** Losing this invocation loses only reproducible preparation, not published data. */
+async function volatileDelta(env: Env, job: Job, token: string, d: Data) {
+  if (!d.parent || d.force || d.requireEmbeddings || d.cursor) return false;
+  const parent = await env.DB.prepare(
+    "SELECT manifest,indexed_bytes,EXISTS(SELECT 1 FROM delta_fallbacks WHERE signature=?) AS volatile_blocked FROM snapshots WHERE revision=?",
+  )
+    .bind(volatileFallback(d), d.parent)
+    .first<{
+      manifest: string;
+      indexed_bytes: number;
+      volatile_blocked: number;
+    }>();
+  if (
+    !parent ||
+    parent.volatile_blocked ||
+    parent.indexed_bytes > 16 * 1024 * 1024
+  )
+    return false;
+  const model = JSON.parse(parent.manifest) as core.IndexManifest;
+  if (!(await compatibleDelta(env, d.parent, model, !!d.semantic)))
+    return false;
+  const catalog = await loadDeltaCatalog(env, d.parent);
+  if (
+    catalog.sources.some(
+      (s) => !s.observed_version || s.observed_digest !== s.digest,
+    )
+  )
+    return false;
+  const deadline = Date.now() + 10000;
+  const entries = await volatileManifest(env, deadline);
+  if (!entries) return false;
+  const signature = await sourceSignature(env, entries);
+  const previous = await env.DB.prepare(
+    "SELECT signature FROM ingestion_state WHERE id=1",
+  ).first<{ signature: string | null }>();
+  if (signature === previous?.signature) {
+    d.revision = d.parentSnapshot!;
+    d.manifest = model;
+    d.notesSkipped = model.noteCount;
+    await fenced(
+      env,
+      job,
+      token,
+      [
+        parentGuard(env, d),
+        env.DB.prepare(
+          "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
+        ).bind(Date.now(), job.id),
+      ],
+      "complete",
+      d,
+    );
+    return true;
+  }
+  if (
+    await env.DB.prepare(
+      "SELECT signature FROM delta_fallbacks WHERE signature=?",
+    )
+      .bind(signature)
+      .first()
+  )
+    return false;
+  const sources = new Map(catalog.sources.map((s) => [s.path, s]));
+  const changed = entries.filter((e) => {
+    const old = sources.get(e.path);
+    if (
+      old &&
+      old.kind === e.kind &&
+      old.size === e.size &&
+      old.updated === e.updated &&
+      old.observed_digest === old.digest &&
+      old.observed_etag === e.etag &&
+      old.observed_version &&
+      old.observed_version === e.object_version
+    ) {
+      e.digest = old.digest;
+      return false;
+    }
+    return true;
+  });
+  const paths = new Set(entries.map((e) => e.path));
+  const removed = catalog.sources.filter((s) => !paths.has(s.path)).length;
+  if (
+    changed.length + removed > 8 ||
+    changed.reduce((n, e) => n + e.size, 0) > 128 * 1024
+  )
+    return false;
+  const staged = new Map<string, Staged>();
+  let skipped = entries.filter((e) => e.kind === "note" && e.digest).length;
+  for (const entry of changed) {
+    if (Date.now() >= deadline) return false;
+    const old = sources.get(entry.path);
+    const prepared = await prepareDeltaFile(
+      env,
+      job.id,
+      d.parent,
+      entry,
+      old?.kind === entry.kind ? old : null,
+    );
+    entry.digest = prepared.digest;
+    if (prepared.staged) staged.set(entry.path, prepared.staged);
+    if (prepared.reused && entry.kind === "note") skipped++;
+  }
+  const manifest = {
+    ...d.manifest,
+    embeddingModel: model.embeddingModel,
+    embeddingDimension: model.embeddingDimension,
+  };
+  const delta = await prepareDeltaCommit(
+    env,
+    job.id,
+    d.parent,
+    manifest,
+    !!d.semantic,
+    { catalog, staged, entries },
+  );
+  if (!delta.fits || Date.now() >= deadline) return false;
+  const validated = await volatileManifest(env, deadline);
+  if (!validated || Date.now() >= deadline) return false;
+  if (signature !== (await sourceSignature(env, validated)))
+    throw new CloudError("REVISION_CONFLICT", 409);
+  d.signature = signature;
+  d.incremental = true;
+  d.updatePath = "incremental";
+  d.manifest = manifest;
+  d.filesAccepted = d.filesProcessed = entries.length;
+  d.notesSkipped = skipped;
+  d.chunksProcessed = delta.changedChunks;
+  await fenced(
+    env,
+    job,
+    token,
+    [
+      parentGuard(env, d),
+      ...delta.statements,
+      env.DB.prepare(
+        "INSERT INTO publications VALUES(?,?,?) ON CONFLICT(store) DO UPDATE SET snapshot=excluded.snapshot,epoch=excluded.epoch",
+      ).bind(d.parent, d.revision, d.parentEpoch! + 1),
+      env.DB.prepare(
+        "UPDATE ingestion_state SET signature=?,observed=?,error=NULL WHERE id=1 AND job=?",
+      ).bind(signature, Date.now(), job.id),
+    ],
+    "complete",
+    d,
+  );
+  return true;
 }
 async function startScan(
   env: Env,
@@ -644,7 +884,12 @@ export async function requestIndex(
     await startScan(env, force, requireEmbeddings, newScan),
   );
 }
-export async function advance(env: Env, id: string, checkpoint?: number) {
+export async function advance(
+  env: Env,
+  id: string,
+  checkpoint?: number,
+  batches = 1,
+) {
   let job = await getJob(env, id);
   if (job.state === "complete") {
     const completed = JSON.parse(job.data) as Data;
@@ -668,6 +913,19 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
   if (attempts!.attempts >= 3 && attempts!.lease_until < Date.now()) {
     const interrupted = JSON.parse(job.data) as Data;
     await env.DB.batch([
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO ingestion_guard VALUES(1,coalesce((SELECT 1 FROM ingestion_jobs WHERE id=? AND checkpoint=? AND lease_until<? AND attempts>=3),0))",
+      ).bind(id, job.checkpoint, Date.now()),
+      ...(job.kind === "scan" &&
+      job.state === "scanning" &&
+      interrupted.parent &&
+      !interrupted.force
+        ? [
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO delta_fallbacks VALUES(?)",
+            ).bind(volatileFallback(interrupted)),
+          ]
+        : []),
       ...(interrupted.incremental && interrupted.signature
         ? [
             env.DB.prepare(
@@ -691,14 +949,42 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     .bind(token, Date.now() + 120000, id, job.checkpoint, Date.now())
     .run();
   if (!lock.meta.changes) return publicJob(await getJob(env, id));
-  const d = JSON.parse(job.data) as Data;
+  let d = JSON.parse(job.data) as Data;
   try {
-    await step(env, job, token, d);
+    const deadline = Date.now() + 20000;
+    for (let n = 0; n < Math.min(4, batches); n++) {
+      job.retainLease = n + 1 < batches && n + 1 < 4 && Date.now() < deadline;
+      await step(env, job, token, d);
+      const held = job.retainLease;
+      job = await getJob(env, id);
+      if (
+        !held ||
+        job.lease !== token ||
+        ["complete", "failed"].includes(job.state)
+      )
+        break;
+      if (Date.now() >= deadline) {
+        await env.DB.prepare(
+          "UPDATE ingestion_jobs SET lease=NULL,lease_until=0 WHERE id=? AND lease=?",
+        )
+          .bind(id, token)
+          .run();
+        break;
+      }
+      d = JSON.parse(job.data) as Data;
+    }
   } catch (error) {
+    // When D1 is unavailable, another state write cannot reliably record failure.
+    // Leave the durable cursor and lease for a later invocation; never spin here.
+    if (
+      error instanceof Error &&
+      /(?:D1|SQLITE).*(?:quota|rows written|daily limit)/i.test(error.message)
+    )
+      throw new CloudError("D1_QUOTA_EXCEEDED", 503);
     const code = error instanceof CloudError ? error.code : "INGESTION_FAILED";
     await env.DB.batch([
       ...(d.incremental &&
-      job.state === "publishing" &&
+      (job.state === "publishing" || job.state === "scanning") &&
       d.signature &&
       code !== "REVISION_CONFLICT"
         ? [
@@ -719,7 +1005,10 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
   return { ...publicJob(job), semantic: await semanticProgress(env) };
 }
 async function step(env: Env, job: Job, token: string, d: Data) {
-  if (job.kind === "scan" && (d.layout !== 2 || d.observations !== 1))
+  if (
+    job.kind === "scan" &&
+    (d.layout !== 2 || d.observations !== 1 || d.runner !== 1)
+  )
     throw new CloudError("INGESTION_UPGRADE_REQUIRED", 409);
   if (job.kind === "scan" && d.policy && d.policy !== (await policyDigest(env)))
     throw new CloudError("CONFIGURATION_CHANGED", 409);
@@ -784,6 +1073,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "scanning") {
+    if (await volatileDelta(env, job, token, d)) return;
     const page = await env.SOURCE.list({
       prefix: sourcePrefix(env),
       limit: 100,
@@ -896,30 +1186,8 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       .bind(d.signature)
       .first();
     if (!d.force && !d.requireEmbeddings && d.parent && !fallback) {
-      const legacyRows = await env.DB.prepare(
-        "SELECT 1 FROM notes WHERE revision=? AND json_type(data,'$.wikilinks_json') IS NOT 'text' LIMIT 1",
-      )
-        .bind(d.parent)
-        .first();
       const model = parentManifest!;
-      const generation = d.semantic
-        ? await env.DB.prepare(
-            "SELECT descriptor,state FROM embedding_generations WHERE revision=?",
-          )
-            .bind(d.parent)
-            .first<{ descriptor: string; state: string }>()
-        : null;
-      if (
-        !legacyRows &&
-        model.schemaVersion === core.INDEX_SCHEMA_VERSION &&
-        model.targetChunkSize === core.TARGET_CHUNK_SIZE &&
-        model.maxChunkSize === core.MAX_CHUNK_SIZE &&
-        ((!d.semantic && model.embeddingModel === null) ||
-          (d.semantic &&
-            generation?.state === "ready" &&
-            generation.descriptor ===
-              JSON.stringify(descriptor(env.EMBEDDING_MODEL_REVISION))))
-      ) {
+      if (await compatibleDelta(env, d.parent, model, !!d.semantic)) {
         d.incremental = true;
         d.updatePath = "incremental";
         d.manifest.embeddingModel = model.embeddingModel;
@@ -1006,159 +1274,180 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "files") {
-    const entry = await env.DB.prepare(
-      "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT 1",
-    )
-      .bind(job.id)
-      .first<Entry>();
-    if (!entry) {
+    const entries = (
+      await env.DB.prepare(
+        "SELECT * FROM ingestion_entries WHERE job=? AND path>? ORDER BY path LIMIT 2",
+      )
+        .bind(job.id, d.fileCursor ?? "")
+        .all<Entry>()
+    ).results;
+    if (!entries.length) {
       await save("chunks");
       return;
     }
-    if (!config(env).allowed(entry.path))
-      throw new CloudError("SOURCE_EXCLUDED", 403);
-    const obj = await env.SOURCE.get(sourcePrefix(env) + entry.path, {
-      onlyIf: { etagMatches: entry.etag! },
-    });
-    if (
-      !obj ||
-      !("body" in obj) ||
-      obj.size !== entry.size ||
-      (entry.object_version && obj.version !== entry.object_version) ||
-      obj.customMetadata?.deleted === "true"
-    )
-      throw new CloudError("REVISION_CONFLICT", 409);
-    const bytes = await boundedBytes(obj.body, core.uploadLimit(entry.kind));
-    const digest = await core.contentRevision(bytes);
-    if (entry.kind === "guidance") {
-      try {
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      } catch {
-        throw new CloudError("SOURCE_NOT_UTF8", 409);
-      }
-    }
     const sql: D1PreparedStatement[] = [];
-    if (entry.kind === "note") {
-      const old = d.parent
-        ? await env.DB.prepare(
-            "SELECT data FROM notes WHERE revision=? AND path=?",
-          )
-            .bind(d.parent, entry.path)
-            .first<{ data: string }>()
-        : null;
-      const prepared = await core.prepareNoteUpdate(
-        { ...entry, revision: digest },
-        old ? JSON.parse(old.data) : null,
-        async () => {
-          try {
-            return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-          } catch {
-            throw new CloudError("SOURCE_NOT_UTF8", 409);
-          }
-        },
-        { force: d.force },
-      );
-      if (prepared.action === "reuse") {
-        d.notesSkipped = (d.notesSkipped ?? 0) + 1;
-        sql.push(
-          env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
-            d.revision,
-            prepared.note.note_id,
-            entry.path,
-            JSON.stringify(prepared.note),
-          ),
-          env.DB.prepare(
-            "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
-          ).bind(d.revision, d.parent, prepared.note.note_id),
-        );
-      } else {
-        const { note, chunks } = prepared;
-        if (
-          jsonSize(note) > 262144 ||
-          chunks.some((c) => jsonSize(c) > 262144) ||
-          jsonSize(chunks) > 1048576
-        )
-          throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-        sql.push(
-          env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
-            d.revision,
-            note.note_id,
-            entry.path,
-            JSON.stringify(note),
-          ),
-          env.DB.prepare(
-            "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
-          ).bind(d.revision, JSON.stringify(chunks)),
-        );
+    let observedBytes = 0;
+    for (const entry of entries) {
+      if (sql.length && observedBytes + entry.size > 32768) break;
+      observedBytes += entry.size;
+      if (!config(env).allowed(entry.path))
+        throw new CloudError("SOURCE_EXCLUDED", 403);
+      const obj = await env.SOURCE.get(sourcePrefix(env) + entry.path, {
+        onlyIf: { etagMatches: entry.etag! },
+      });
+      if (
+        !obj ||
+        !("body" in obj) ||
+        obj.size !== entry.size ||
+        (entry.object_version && obj.version !== entry.object_version) ||
+        obj.customMetadata?.deleted === "true"
+      )
+        throw new CloudError("REVISION_CONFLICT", 409);
+      const bytes = await boundedBytes(obj.body, core.uploadLimit(entry.kind));
+      const digest = await core.contentRevision(bytes);
+      if (entry.kind === "guidance") {
+        try {
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } catch {
+          throw new CloudError("SOURCE_NOT_UTF8", 409);
+        }
       }
-    }
-    // Immutable snapshot write. Old fenced workers can only rewrite these exact bytes.
-    await env.SOURCE.put(`${env.VAULT_ID}/${d.revision}/${entry.path}`, bytes, {
-      sha256: digest,
-    });
-    sql.push(
-      env.DB.prepare("INSERT INTO sources VALUES(?,?,?,?,?,?)").bind(
-        d.revision,
-        entry.path,
-        entry.kind,
-        bytes.length,
-        digest,
-        entry.updated,
-      ),
-      env.DB.prepare(
-        "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
-      ).bind(digest, job.id, entry.path),
-    );
-    if (entry.object_version)
+      if (entry.kind === "note") {
+        const old = d.parent
+          ? await env.DB.prepare(
+              "SELECT data FROM notes WHERE revision=? AND path=?",
+            )
+              .bind(d.parent, entry.path)
+              .first<{ data: string }>()
+          : null;
+        const prepared = await core.prepareNoteUpdate(
+          { ...entry, revision: digest },
+          old ? JSON.parse(old.data) : null,
+          async () => {
+            try {
+              return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+            } catch {
+              throw new CloudError("SOURCE_NOT_UTF8", 409);
+            }
+          },
+          { force: d.force },
+        );
+        if (prepared.action === "reuse") {
+          d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+          sql.push(
+            env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
+              d.revision,
+              prepared.note.note_id,
+              entry.path,
+              JSON.stringify(prepared.note),
+            ),
+            env.DB.prepare(
+              "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
+            ).bind(d.revision, d.parent, prepared.note.note_id),
+          );
+        } else {
+          const { note, chunks } = prepared;
+          if (
+            jsonSize(note) > 262144 ||
+            chunks.some((c) => jsonSize(c) > 262144) ||
+            jsonSize(chunks) > 1048576
+          )
+            throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+          sql.push(
+            env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
+              d.revision,
+              note.note_id,
+              entry.path,
+              JSON.stringify(note),
+            ),
+            env.DB.prepare(
+              "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
+            ).bind(d.revision, JSON.stringify(chunks)),
+          );
+        }
+      }
+      // Immutable snapshot write. Old fenced workers can only rewrite these exact bytes.
+      await env.SOURCE.put(
+        `${env.VAULT_ID}/${d.revision}/${entry.path}`,
+        bytes,
+        {
+          sha256: digest,
+        },
+      );
       sql.push(
-        env.DB.prepare(
-          "INSERT OR REPLACE INTO source_observations VALUES(?,?,?,?,?)",
-        ).bind(
+        env.DB.prepare("INSERT INTO sources VALUES(?,?,?,?,?,?)").bind(
           d.revision,
           entry.path,
+          entry.kind,
+          bytes.length,
           digest,
-          entry.etag,
-          entry.object_version,
+          entry.updated,
         ),
       );
-    d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+      if (entry.object_version)
+        sql.push(
+          env.DB.prepare(
+            "INSERT OR REPLACE INTO source_observations VALUES(?,?,?,?,?)",
+          ).bind(
+            d.revision,
+            entry.path,
+            digest,
+            entry.etag,
+            entry.object_version,
+          ),
+        );
+      d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+      d.fileCursor = entry.path;
+    }
     await save("files", sql);
     return;
   }
   if (job.state === "chunks") {
-    const row = await env.DB.prepare(
-      "SELECT chunk_id,data FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 1",
-    )
-      .bind(d.revision, d.chunkCursor ?? "")
-      .first<{ chunk_id: string; data: string }>();
-    if (!row) {
+    const rows = (
+      await env.DB.prepare(
+        "SELECT chunk_id,data FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 16",
+      )
+        .bind(d.revision, d.chunkCursor ?? "")
+        .all<{ chunk_id: string; data: string }>()
+    ).results;
+    if (!rows.length) {
       await save("links");
       return;
     }
-    const c = JSON.parse(row.data) as core.IndexRow;
-    d.chunkCursor = row.chunk_id;
-    d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
-    await save("chunks", [
-      env.DB.prepare(
-        `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
-      ).bind(row.chunk_id, c.lexical_text),
-      env.DB.prepare(
-        "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-      ).bind(
-        d.revision,
-        row.chunk_id,
-        JSON.stringify(core.textToTrigrams(String(c.lexical_text))),
-      ),
-    ]);
+    const sql: D1PreparedStatement[] = [];
+    let bytes = 0,
+      grams = 0;
+    for (const row of rows) {
+      const c = JSON.parse(row.data) as core.IndexRow;
+      const textBytes = new TextEncoder().encode(String(c.lexical_text)).length;
+      if (sql.length && bytes + textBytes > 65536) break;
+      const terms = core.textToTrigrams(String(c.lexical_text));
+      if (sql.length && grams + terms.length > 8000) break;
+      bytes += textBytes;
+      grams += terms.length;
+      d.chunkCursor = row.chunk_id;
+      d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
+      sql.push(
+        env.DB.prepare(
+          `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
+        ).bind(row.chunk_id, c.lexical_text),
+        env.DB.prepare(
+          "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
+        ).bind(d.revision, row.chunk_id, JSON.stringify(terms)),
+      );
+    }
+    await save("chunks", sql);
     return;
   }
   if (job.state === "links") {
-    const row = await env.DB.prepare(
-      "SELECT note_id,data FROM notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 1",
-    )
-      .bind(d.revision, d.linkCursor ?? "")
-      .first<{ note_id: string; data: string }>();
-    if (!row) {
+    const rows = (
+      await env.DB.prepare(
+        "SELECT note_id,data FROM notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 16",
+      )
+        .bind(d.revision, d.linkCursor ?? "")
+        .all<{ note_id: string; data: string }>()
+    ).results;
+    if (!rows.length) {
       await save("counting");
       return;
     }
@@ -1170,13 +1459,22 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         .all<core.IndexRow>()
     ).results;
     if (all.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-    const n = core.createIndexLinkResolver(all)(JSON.parse(row.data));
-    d.linkCursor = row.note_id;
-    await save("links", [
-      env.DB.prepare(
-        "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
-      ).bind(JSON.stringify(n), d.revision, row.note_id),
-    ]);
+    const resolve = core.createIndexLinkResolver(all);
+    const sql: D1PreparedStatement[] = [];
+    let bytes = 0;
+    for (const row of rows) {
+      const n = resolve(JSON.parse(row.data));
+      const size = jsonSize(n);
+      if (sql.length && bytes + size > 262144) break;
+      bytes += size;
+      d.linkCursor = row.note_id;
+      sql.push(
+        env.DB.prepare(
+          "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
+        ).bind(JSON.stringify(n), d.revision, row.note_id),
+      );
+    }
+    await save("links", sql);
     return;
   }
   if (job.state === "counting") {
@@ -1435,9 +1733,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       (current?.epoch ?? 0) !== d.parentEpoch
     )
       throw new CloudError("REVISION_CONFLICT", 409);
-    const guard = env.DB.prepare(
-      "INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN coalesce((SELECT epoch FROM publications WHERE store=?),0)=? AND (SELECT revision FROM deployment WHERE id=1) IS ? THEN 1 ELSE 0 END)",
-    ).bind(d.parent, d.parentEpoch, d.parent);
+    const guard = parentGuard(env, d);
     if (d.incremental) {
       const delta = await prepareDeltaCommit(
         env,
@@ -1499,6 +1795,7 @@ const logCodes = new Set([
   "EMBEDDING_UNAVAILABLE",
   "SOURCE_REVISION_MISMATCH",
   "SOURCE_UNAVAILABLE",
+  "D1_QUOTA_EXCEEDED",
 ]);
 function logCode(code: string) {
   return logCodes.has(code) ? code : "INGESTION_FAILED";
@@ -1530,11 +1827,10 @@ export async function tick(
     let failure: string | undefined;
     if (probe.result !== "unchanged") {
       const id = resumed ?? (await startScan(env));
-      for (let n = 0; n < 8 && Date.now() < deadline; n++) {
-        const result = await advance(env, id);
+      if (Date.now() < deadline) {
+        const result = await advance(env, id, undefined, 4);
         if (result.state === "failed")
           failure = logCode(result.error?.code ?? "");
-        if (["complete", "failed"].includes(result.state)) break;
       }
     }
     if (Date.now() < deadline) await advanceSemantic(env);

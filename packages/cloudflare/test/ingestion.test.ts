@@ -154,6 +154,7 @@ beforeAll(async () => {
     "0003_ingestion.sql",
     "0004_incremental.sql",
     "0005_source_observations.sql",
+    "0006_coarse_ingestion.sql",
   ])
     for (const sql of (await readFile("migrations/" + file, "utf8"))
       .replace(/--[^\n]*/g, "")
@@ -353,7 +354,7 @@ describe("durable scoped ingestion", () => {
       prefix + "Notes/Plum.md",
       "# Plum\nintermediate version\n",
     );
-    const result = await request("/index", "POST", {});
+    const result = await request("/reindex", "POST", {});
     let job = result.data;
     for (let n = 0; n < 80 && job.state !== "validating"; n++)
       job = (
@@ -398,7 +399,7 @@ describe("durable scoped ingestion", () => {
 });
 
 it("resumes durable checkpoints after a simulated terminated worker and bounds repeated termination", async () => {
-  const started = (await request("/index", "POST", {})).data;
+  const started = (await request("/reindex", "POST", {})).data;
   await db
     .prepare(
       "UPDATE ingestion_jobs SET lease='synthetic-expired',lease_until=1,attempts=1 WHERE id=?",
@@ -502,7 +503,7 @@ it("accepts immutable manifest pages idempotently and bounds source listing page
   // A listing can include many excluded keys; only scoped allowed entries are staged.
   for (let n = 0; n < 101; n++)
     await bucket.put(prefix + `Other/excluded-${n}.md`, "synthetic excluded");
-  const scan = (await request("/index", "POST", {})).data;
+  const scan = (await request("/reindex", "POST", {})).data;
   let job = scan;
   job = (
     await request(`/jobs/${job.jobId}/advance`, "POST", {

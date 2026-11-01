@@ -150,6 +150,12 @@ uncommitted plans expire after 24 hours. `--resume` takes the private local plan
 UUID rather than an arbitrary remote job ID. Failed source intents require a
 new plan so conflicting direct edits are never silently overwritten.
 
+With [coarse ingestion persistence](coarse-ingestion.md), one advance commits an
+admitted work batch. A bounded ordinary update can move directly from scanning
+to complete; intermediate phases are not guaranteed observable. File/chunk
+counts describe committed work, so they may advance together. An interruption
+can discard volatile preparation and repeat it without changing the checkpoint.
+
 Explicit rebuild, new-scan and mandatory-embedding requests that lose writer
 admission return 409 `INDEX_BUSY`. They must retry admission so the caller's
 requirements are preserved when another writer starts concurrently.

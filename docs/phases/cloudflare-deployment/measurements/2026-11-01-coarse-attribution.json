@@ -1,0 +1,2162 @@
+{
+  "date": "2026-11-01T13:04:48.579Z",
+  "runtime": "local-workerd",
+  "hosted": false,
+  "remoteD1Operations": 0,
+  "baseline": "d27bc802a0cb19d7d7ab963e8774742a0a102489",
+  "sourceSha256": {
+    "src/ingestion.ts": "0087cedd7f22171016272c37850ca97b418ff6087e45247563420eab018e231e",
+    "src/incremental.ts": "3912e998ff9e9ce23d40517c1a20e458c7b6545a658cb87386a396fbb8619dde",
+    "src/d1.ts": "6512d498889e06acc822ac2d23ce824feefe1eb580a8c586649fc03b746d7b08",
+    "test/trigram-benchmark-worker.ts": "37f994b5d4b783aa4e57eb4bb08a9da34bd1e1f6e7c3c7d238a7b2614ddff38a",
+    "test/remote-ingestion-worker.ts": "a6acf70b649deceba947f52abf79fe237c11731a971c93a7ad77ee0e1137626d",
+    "scripts/benchmark-trigram.ts": "0124767256082f40a6bdb0af1135fc670a22d184efbb5ba1f9cd41f2e054d85c",
+    "test/ingestion-cost-worker.ts": "bb54c0e73f641286c2711235da49c6aff974217525ba7e2b64eefd4ca5c71520",
+    "migrations/0001_retrieval.sql": "51ff78ca2f319a2bc70f4f214cebd0d8161a118545aa5c61c59a19147000d3ed",
+    "migrations/0002_semantic.sql": "365e799c05e46308dccf9aae1475684f2cf782bcaa4ad750cf209c6a29caf820",
+    "migrations/0003_ingestion.sql": "c431abf8f8311f697b0115a31763168bdb7c55a3b36b16db1a65a4895f9b4414",
+    "migrations/0004_incremental.sql": "a3cd9de0cb06aff08b0542271e1e9db02049dbbb2d562f5bd8333c2da9235367",
+    "migrations/0005_source_observations.sql": "1f82878e977ad9799ab3630351eee52bf803509ec6125097368a3fce9300b71f",
+    "migrations/0006_coarse_ingestion.sql": "3fe67254de883534fd9f8836aaa37731972291f9a1cdf35015dd79f4d113cc5f"
+  },
+  "runtimeBundleSha256": "c9df041a1ab80919c84a5d0fa98b7220327fab914b041711fcda6a386f5b50a2",
+  "repeats": 1,
+  "writeBreakdown": true,
+  "cpuMs": null,
+  "peakMemoryBytes": null,
+  "boundary": "Production index admission, ticks and status only. Migrations, direct synthetic R2 mutations, integrity/report reads and separate search probes excluded. No telemetry receipt writes. Counts.queries is logical statement count; categories count physical statements, including mirrored FTS writes and zero-row SELECT substitutions.",
+  "method": "The production pipeline is unchanged. Test binding rewrites tokenizer creation, suppresses ordinary gram INSERT/DELETE, and mirrors FTS writes for the dual-index variant. Gram computation/checkpoint granularity remain unchanged; this is a write comparison, not CPU optimization or ranking parity.",
+  "fixtures": [
+    {
+      "name": "historical",
+      "notes": 100,
+      "chunks": 200,
+      "sourceNoteBytes": 152100,
+      "distinctChunkGramRows": 10207,
+      "realLineBreaks": true,
+      "attachments": 1
+    }
+  ],
+  "runs": [
+    {
+      "fixture": "historical",
+      "variant": "current",
+      "repeat": 1,
+      "phases": [
+        {
+          "name": "initial",
+          "checkpoints": 81,
+          "updatePath": "rebuild",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 1562,
+            "rowsRead": 13576,
+            "rowsWritten": 22499,
+            "r2Get": 101,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 101,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 200,
+              "rowsRead": 10207,
+              "rowsWritten": 20414
+            },
+            "unicodeFts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 1161,
+              "rowsRead": 3368,
+              "rowsWritten": 1883
+            },
+            "suppressedGrams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 366,
+              "rowsRead": 2695,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 21,
+              "rowsRead": 21,
+              "rowsWritten": 21
+            },
+            "job.fence": {
+              "statements": 83,
+              "rowsRead": 166,
+              "rowsWritten": 83
+            },
+            "staging.list_entries": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "job.checkpoint": {
+              "statements": 81,
+              "rowsRead": 81,
+              "rowsWritten": 162
+            },
+            "data.manifest": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "index.fts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "data.notes": {
+              "statements": 200,
+              "rowsRead": 100,
+              "rowsWritten": 400
+            },
+            "data.chunks": {
+              "statements": 100,
+              "rowsRead": 200,
+              "rowsWritten": 600
+            },
+            "data.sources": {
+              "statements": 101,
+              "rowsRead": 101,
+              "rowsWritten": 202
+            },
+            "data.source_observations": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "index.ordinary_grams": {
+              "statements": 200,
+              "rowsRead": 10207,
+              "rowsWritten": 20414
+            },
+            "data.publication": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            }
+          },
+          "invocations": 43,
+          "invocationWallMs": 1826,
+          "maxD1Requests": 25,
+          "wallMs": 1963,
+          "indexRowsWritten": 20616,
+          "otherRowsWritten": 1883,
+          "physicalStatements": 1562
+        },
+        {
+          "name": "one-note-update",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 44,
+            "rowsRead": 11143,
+            "rowsWritten": 163,
+            "r2Get": 1,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 1,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 2,
+              "rowsRead": 10293,
+              "rowsWritten": 136
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 40,
+              "rowsRead": 650,
+              "rowsWritten": 25
+            },
+            "suppressedGrams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 24,
+              "rowsRead": 631,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "index.ordinary_grams": {
+              "statements": 2,
+              "rowsRead": 10293,
+              "rowsWritten": 136
+            },
+            "data.notes": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.source_observations": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 3,
+              "rowsWritten": 1
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 99,
+          "maxD1Requests": 18,
+          "wallMs": 110,
+          "indexRowsWritten": 138,
+          "otherRowsWritten": 25,
+          "physicalStatements": 44
+        },
+        {
+          "name": "one-note-delete",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 99,
+          "chunks": 198,
+          "counts": {
+            "queries": 45,
+            "rowsRead": 41809,
+            "rowsWritten": 138,
+            "r2Get": 0,
+            "r2Head": 0,
+            "r2List": 2,
+            "r2Put": 0,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 2,
+              "rowsRead": 20492,
+              "rowsWritten": 114
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 41,
+              "rowsRead": 20918,
+              "rowsWritten": 22
+            },
+            "suppressedGrams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 24,
+              "rowsRead": 635,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "index.ordinary_grams": {
+              "statements": 2,
+              "rowsRead": 20492,
+              "rowsWritten": 114
+            },
+            "data.chunks": {
+              "statements": 2,
+              "rowsRead": 20266,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "data.source_observations": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 84,
+          "maxD1Requests": 18,
+          "wallMs": 94,
+          "indexRowsWritten": 116,
+          "otherRowsWritten": 22,
+          "physicalStatements": 45
+        }
+      ],
+      "initialIntegrity": {
+        "notes": 100,
+        "chunks": 200,
+        "ordinaryGramRows": 10207,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": false
+      },
+      "finalIntegrity": {
+        "notes": 99,
+        "chunks": 198,
+        "ordinaryGramRows": 10107,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": false
+      },
+      "updatedBodyVerified": true,
+      "deletedNoteAndChunkRevoked": true
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-only",
+      "repeat": 1,
+      "phases": [
+        {
+          "name": "initial",
+          "checkpoints": 81,
+          "updatePath": "rebuild",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 1562,
+            "rowsRead": 3369,
+            "rowsWritten": 2085,
+            "r2Get": 101,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 101,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 1161,
+              "rowsRead": 3368,
+              "rowsWritten": 1883
+            },
+            "suppressedGrams": {
+              "statements": 200,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 566,
+              "rowsRead": 2695,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 21,
+              "rowsRead": 21,
+              "rowsWritten": 21
+            },
+            "job.fence": {
+              "statements": 83,
+              "rowsRead": 166,
+              "rowsWritten": 83
+            },
+            "staging.list_entries": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "job.checkpoint": {
+              "statements": 81,
+              "rowsRead": 81,
+              "rowsWritten": 162
+            },
+            "data.manifest": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "index.fts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "data.notes": {
+              "statements": 200,
+              "rowsRead": 100,
+              "rowsWritten": 400
+            },
+            "data.chunks": {
+              "statements": 100,
+              "rowsRead": 200,
+              "rowsWritten": 600
+            },
+            "data.sources": {
+              "statements": 101,
+              "rowsRead": 101,
+              "rowsWritten": 202
+            },
+            "data.source_observations": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "data.publication": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            }
+          },
+          "invocations": 43,
+          "invocationWallMs": 1708,
+          "maxD1Requests": 25,
+          "wallMs": 1823,
+          "indexRowsWritten": 202,
+          "otherRowsWritten": 1883,
+          "physicalStatements": 1562
+        },
+        {
+          "name": "one-note-update",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 44,
+            "rowsRead": 850,
+            "rowsWritten": 27,
+            "r2Get": 1,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 1,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 40,
+              "rowsRead": 650,
+              "rowsWritten": 25
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 631,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.source_observations": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 3,
+              "rowsWritten": 1
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 100,
+          "maxD1Requests": 18,
+          "wallMs": 107,
+          "indexRowsWritten": 2,
+          "otherRowsWritten": 25,
+          "physicalStatements": 44
+        },
+        {
+          "name": "one-note-delete",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 99,
+          "chunks": 198,
+          "counts": {
+            "queries": 45,
+            "rowsRead": 1053,
+            "rowsWritten": 24,
+            "r2Get": 0,
+            "r2Head": 0,
+            "r2List": 2,
+            "r2Put": 0,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "other": {
+              "statements": 41,
+              "rowsRead": 654,
+              "rowsWritten": 22
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 635,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "data.source_observations": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 82,
+          "maxD1Requests": 18,
+          "wallMs": 89,
+          "indexRowsWritten": 2,
+          "otherRowsWritten": 22,
+          "physicalStatements": 45
+        }
+      ],
+      "initialIntegrity": {
+        "notes": 100,
+        "chunks": 200,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": false
+      },
+      "finalIntegrity": {
+        "notes": 99,
+        "chunks": 198,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": false
+      },
+      "updatedBodyVerified": true,
+      "deletedNoteAndChunkRevoked": true
+    },
+    {
+      "fixture": "historical",
+      "variant": "native-only",
+      "repeat": 1,
+      "phases": [
+        {
+          "name": "initial",
+          "checkpoints": 81,
+          "updatePath": "rebuild",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 1562,
+            "rowsRead": 3369,
+            "rowsWritten": 2085,
+            "r2Get": 101,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 101,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "nativeFts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "other": {
+              "statements": 1161,
+              "rowsRead": 3368,
+              "rowsWritten": 1883
+            },
+            "suppressedGrams": {
+              "statements": 200,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 566,
+              "rowsRead": 2695,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 21,
+              "rowsRead": 21,
+              "rowsWritten": 21
+            },
+            "job.fence": {
+              "statements": 83,
+              "rowsRead": 166,
+              "rowsWritten": 83
+            },
+            "staging.list_entries": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "job.checkpoint": {
+              "statements": 81,
+              "rowsRead": 81,
+              "rowsWritten": 162
+            },
+            "data.manifest": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "index.fts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "data.notes": {
+              "statements": 200,
+              "rowsRead": 100,
+              "rowsWritten": 400
+            },
+            "data.chunks": {
+              "statements": 100,
+              "rowsRead": 200,
+              "rowsWritten": 600
+            },
+            "data.sources": {
+              "statements": 101,
+              "rowsRead": 101,
+              "rowsWritten": 202
+            },
+            "data.source_observations": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "data.publication": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            }
+          },
+          "invocations": 43,
+          "invocationWallMs": 1577,
+          "maxD1Requests": 25,
+          "wallMs": 1693,
+          "indexRowsWritten": 202,
+          "otherRowsWritten": 1883,
+          "physicalStatements": 1562
+        },
+        {
+          "name": "one-note-update",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 44,
+            "rowsRead": 850,
+            "rowsWritten": 27,
+            "r2Get": 1,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 1,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "nativeFts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "other": {
+              "statements": 40,
+              "rowsRead": 650,
+              "rowsWritten": 25
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 631,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.source_observations": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 3,
+              "rowsWritten": 1
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 84,
+          "maxD1Requests": 18,
+          "wallMs": 91,
+          "indexRowsWritten": 2,
+          "otherRowsWritten": 25,
+          "physicalStatements": 44
+        },
+        {
+          "name": "one-note-delete",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 99,
+          "chunks": 198,
+          "counts": {
+            "queries": 45,
+            "rowsRead": 1053,
+            "rowsWritten": 24,
+            "r2Get": 0,
+            "r2Head": 0,
+            "r2List": 2,
+            "r2Put": 0,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "nativeFts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "other": {
+              "statements": 41,
+              "rowsRead": 654,
+              "rowsWritten": 22
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 635,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "data.source_observations": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 78,
+          "maxD1Requests": 18,
+          "wallMs": 84,
+          "indexRowsWritten": 2,
+          "otherRowsWritten": 22,
+          "physicalStatements": 45
+        }
+      ],
+      "initialIntegrity": {
+        "notes": 100,
+        "chunks": 200,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": true
+      },
+      "finalIntegrity": {
+        "notes": 99,
+        "chunks": 198,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": true
+      },
+      "updatedBodyVerified": true,
+      "deletedNoteAndChunkRevoked": true
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-plus-native",
+      "repeat": 1,
+      "phases": [
+        {
+          "name": "initial",
+          "checkpoints": 81,
+          "updatePath": "rebuild",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 1562,
+            "rowsRead": 3370,
+            "rowsWritten": 2287,
+            "r2Get": 101,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 101,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "nativeFts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "other": {
+              "statements": 1161,
+              "rowsRead": 3368,
+              "rowsWritten": 1883
+            },
+            "suppressedGrams": {
+              "statements": 200,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 566,
+              "rowsRead": 2695,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 21,
+              "rowsRead": 21,
+              "rowsWritten": 21
+            },
+            "job.fence": {
+              "statements": 83,
+              "rowsRead": 166,
+              "rowsWritten": 83
+            },
+            "staging.list_entries": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "job.checkpoint": {
+              "statements": 81,
+              "rowsRead": 81,
+              "rowsWritten": 162
+            },
+            "data.manifest": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "index.fts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "index.native_fts": {
+              "statements": 201,
+              "rowsRead": 1,
+              "rowsWritten": 202
+            },
+            "data.notes": {
+              "statements": 200,
+              "rowsRead": 100,
+              "rowsWritten": 400
+            },
+            "data.chunks": {
+              "statements": 100,
+              "rowsRead": 200,
+              "rowsWritten": 600
+            },
+            "data.sources": {
+              "statements": 101,
+              "rowsRead": 101,
+              "rowsWritten": 202
+            },
+            "data.source_observations": {
+              "statements": 101,
+              "rowsRead": 0,
+              "rowsWritten": 202
+            },
+            "data.publication": {
+              "statements": 2,
+              "rowsRead": 1,
+              "rowsWritten": 3
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            }
+          },
+          "invocations": 43,
+          "invocationWallMs": 1603,
+          "maxD1Requests": 25,
+          "wallMs": 1716,
+          "indexRowsWritten": 404,
+          "otherRowsWritten": 1883,
+          "physicalStatements": 1763
+        },
+        {
+          "name": "one-note-update",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 100,
+          "chunks": 200,
+          "counts": {
+            "queries": 44,
+            "rowsRead": 1050,
+            "rowsWritten": 29,
+            "r2Get": 1,
+            "r2Head": 0,
+            "r2List": 4,
+            "r2Put": 1,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "other": {
+              "statements": 40,
+              "rowsRead": 650,
+              "rowsWritten": 25
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 631,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "index.native_fts": {
+              "statements": 2,
+              "rowsRead": 200,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            },
+            "data.source_observations": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 3,
+              "rowsWritten": 1
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 90,
+          "maxD1Requests": 18,
+          "wallMs": 98,
+          "indexRowsWritten": 4,
+          "otherRowsWritten": 25,
+          "physicalStatements": 46
+        },
+        {
+          "name": "one-note-delete",
+          "checkpoints": 1,
+          "updatePath": "incremental",
+          "notes": 99,
+          "chunks": 198,
+          "counts": {
+            "queries": 45,
+            "rowsRead": 1452,
+            "rowsWritten": 26,
+            "r2Get": 0,
+            "r2Head": 0,
+            "r2List": 2,
+            "r2Put": 0,
+            "r2Delete": 0,
+            "aiCalls": 0,
+            "aiInputs": 0,
+            "aiInputBytes": 0,
+            "vectorQueries": 0,
+            "vectorQueryDimensions": 0,
+            "vectorUpserts": 0
+          },
+          "categories": {
+            "grams": {
+              "statements": 0,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            },
+            "unicodeFts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "nativeFts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "other": {
+              "statements": 41,
+              "rowsRead": 654,
+              "rowsWritten": 22
+            },
+            "suppressedGrams": {
+              "statements": 2,
+              "rowsRead": 0,
+              "rowsWritten": 0
+            }
+          },
+          "breakdown": {
+            "reads": {
+              "statements": 26,
+              "rowsRead": 635,
+              "rowsWritten": 0
+            },
+            "job.admit": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 3
+            },
+            "job.select": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.lease": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.fence": {
+              "statements": 2,
+              "rowsRead": 6,
+              "rowsWritten": 2
+            },
+            "index.fts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "index.native_fts": {
+              "statements": 2,
+              "rowsRead": 399,
+              "rowsWritten": 2
+            },
+            "data.chunks": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 2
+            },
+            "data.notes": {
+              "statements": 2,
+              "rowsRead": 2,
+              "rowsWritten": 3
+            },
+            "data.source_observations": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "cleanup.retired_objects": {
+              "statements": 1,
+              "rowsRead": 0,
+              "rowsWritten": 2
+            },
+            "data.source_objects": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.sources": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.manifest": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.publication": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "data.observation_summary": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 1
+            },
+            "job.checkpoint": {
+              "statements": 1,
+              "rowsRead": 1,
+              "rowsWritten": 2
+            }
+          },
+          "invocations": 3,
+          "invocationWallMs": 75,
+          "maxD1Requests": 18,
+          "wallMs": 83,
+          "indexRowsWritten": 4,
+          "otherRowsWritten": 22,
+          "physicalStatements": 47
+        }
+      ],
+      "initialIntegrity": {
+        "notes": 100,
+        "chunks": 200,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": true
+      },
+      "finalIntegrity": {
+        "notes": 99,
+        "chunks": 198,
+        "ordinaryGramRows": 0,
+        "ftsIntegrityPassed": true,
+        "actualTokenizerSchemaVerified": true,
+        "nativeJapaneseSubstringVerified": true
+      },
+      "updatedBodyVerified": true,
+      "deletedNoteAndChunkRevoked": true
+    }
+  ],
+  "searchProbe": {
+    "nativePhraseMatches": ["東京都立図書館"],
+    "nativeTwoCharacterMatch": [],
+    "twoCharacterLikeMatches": ["東京都立図書館", "市立図書館", "図書館"],
+    "includedInWriteTotals": false
+  },
+  "comparisons": [
+    {
+      "fixture": "historical",
+      "variant": "current",
+      "phase": "initial",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 22499,
+        "max": 22499
+      },
+      "rowsRead": {
+        "min": 13576,
+        "max": 13576
+      },
+      "indexRowsWritten": {
+        "min": 20616,
+        "max": 20616
+      },
+      "otherRowsWritten": {
+        "min": 1883,
+        "max": 1883
+      },
+      "wallMs": {
+        "min": 1963,
+        "max": 1963
+      },
+      "reductionPercentVsCurrent": 0
+    },
+    {
+      "fixture": "historical",
+      "variant": "current",
+      "phase": "one-note-update",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 163,
+        "max": 163
+      },
+      "rowsRead": {
+        "min": 11143,
+        "max": 11143
+      },
+      "indexRowsWritten": {
+        "min": 138,
+        "max": 138
+      },
+      "otherRowsWritten": {
+        "min": 25,
+        "max": 25
+      },
+      "wallMs": {
+        "min": 110,
+        "max": 110
+      },
+      "reductionPercentVsCurrent": 0
+    },
+    {
+      "fixture": "historical",
+      "variant": "current",
+      "phase": "one-note-delete",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 138,
+        "max": 138
+      },
+      "rowsRead": {
+        "min": 41809,
+        "max": 41809
+      },
+      "indexRowsWritten": {
+        "min": 116,
+        "max": 116
+      },
+      "otherRowsWritten": {
+        "min": 22,
+        "max": 22
+      },
+      "wallMs": {
+        "min": 94,
+        "max": 94
+      },
+      "reductionPercentVsCurrent": 0
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-only",
+      "phase": "initial",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 2085,
+        "max": 2085
+      },
+      "rowsRead": {
+        "min": 3369,
+        "max": 3369
+      },
+      "indexRowsWritten": {
+        "min": 202,
+        "max": 202
+      },
+      "otherRowsWritten": {
+        "min": 1883,
+        "max": 1883
+      },
+      "wallMs": {
+        "min": 1823,
+        "max": 1823
+      },
+      "reductionPercentVsCurrent": 90.73292146317614
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-only",
+      "phase": "one-note-update",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 27,
+        "max": 27
+      },
+      "rowsRead": {
+        "min": 850,
+        "max": 850
+      },
+      "indexRowsWritten": {
+        "min": 2,
+        "max": 2
+      },
+      "otherRowsWritten": {
+        "min": 25,
+        "max": 25
+      },
+      "wallMs": {
+        "min": 107,
+        "max": 107
+      },
+      "reductionPercentVsCurrent": 83.43558282208589
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-only",
+      "phase": "one-note-delete",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 24,
+        "max": 24
+      },
+      "rowsRead": {
+        "min": 1053,
+        "max": 1053
+      },
+      "indexRowsWritten": {
+        "min": 2,
+        "max": 2
+      },
+      "otherRowsWritten": {
+        "min": 22,
+        "max": 22
+      },
+      "wallMs": {
+        "min": 89,
+        "max": 89
+      },
+      "reductionPercentVsCurrent": 82.6086956521739
+    },
+    {
+      "fixture": "historical",
+      "variant": "native-only",
+      "phase": "initial",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 2085,
+        "max": 2085
+      },
+      "rowsRead": {
+        "min": 3369,
+        "max": 3369
+      },
+      "indexRowsWritten": {
+        "min": 202,
+        "max": 202
+      },
+      "otherRowsWritten": {
+        "min": 1883,
+        "max": 1883
+      },
+      "wallMs": {
+        "min": 1693,
+        "max": 1693
+      },
+      "reductionPercentVsCurrent": 90.73292146317614
+    },
+    {
+      "fixture": "historical",
+      "variant": "native-only",
+      "phase": "one-note-update",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 27,
+        "max": 27
+      },
+      "rowsRead": {
+        "min": 850,
+        "max": 850
+      },
+      "indexRowsWritten": {
+        "min": 2,
+        "max": 2
+      },
+      "otherRowsWritten": {
+        "min": 25,
+        "max": 25
+      },
+      "wallMs": {
+        "min": 91,
+        "max": 91
+      },
+      "reductionPercentVsCurrent": 83.43558282208589
+    },
+    {
+      "fixture": "historical",
+      "variant": "native-only",
+      "phase": "one-note-delete",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 24,
+        "max": 24
+      },
+      "rowsRead": {
+        "min": 1053,
+        "max": 1053
+      },
+      "indexRowsWritten": {
+        "min": 2,
+        "max": 2
+      },
+      "otherRowsWritten": {
+        "min": 22,
+        "max": 22
+      },
+      "wallMs": {
+        "min": 84,
+        "max": 84
+      },
+      "reductionPercentVsCurrent": 82.6086956521739
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-plus-native",
+      "phase": "initial",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 2287,
+        "max": 2287
+      },
+      "rowsRead": {
+        "min": 3370,
+        "max": 3370
+      },
+      "indexRowsWritten": {
+        "min": 404,
+        "max": 404
+      },
+      "otherRowsWritten": {
+        "min": 1883,
+        "max": 1883
+      },
+      "wallMs": {
+        "min": 1716,
+        "max": 1716
+      },
+      "reductionPercentVsCurrent": 89.83510378239032
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-plus-native",
+      "phase": "one-note-update",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 29,
+        "max": 29
+      },
+      "rowsRead": {
+        "min": 1050,
+        "max": 1050
+      },
+      "indexRowsWritten": {
+        "min": 4,
+        "max": 4
+      },
+      "otherRowsWritten": {
+        "min": 25,
+        "max": 25
+      },
+      "wallMs": {
+        "min": 98,
+        "max": 98
+      },
+      "reductionPercentVsCurrent": 82.20858895705521
+    },
+    {
+      "fixture": "historical",
+      "variant": "fts-plus-native",
+      "phase": "one-note-delete",
+      "samples": 1,
+      "rowsWritten": {
+        "min": 26,
+        "max": 26
+      },
+      "rowsRead": {
+        "min": 1452,
+        "max": 1452
+      },
+      "indexRowsWritten": {
+        "min": 4,
+        "max": 4
+      },
+      "otherRowsWritten": {
+        "min": 22,
+        "max": 22
+      },
+      "wallMs": {
+        "min": 83,
+        "max": 83
+      },
+      "reductionPercentVsCurrent": 81.15942028985508
+    }
+  ],
+  "versions": {
+    "miniflare": "5.20261023.1-beta",
+    "workerd": "1.20261023.1",
+    "@cloudflare/workers-types": "5.20261028.1"
+  },
+  "localRuntimeCleanup": {
+    "instancesDisposed": 4,
+    "remoteResourcesCreated": 0
+  },
+  "completed": true
+}

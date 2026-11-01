@@ -68,6 +68,11 @@ sampled manifest, not a lock on the editable R2 prefix.
 
 ## Autonomous Detection And Bounded Work
 
+[Coarse ingestion persistence](coarse-ingestion.md) supersedes the per-item scan
+checkpoint sizes below: bounded ordinary updates prepare in memory and publish
+once; rebuilds use small file batches and bounded lexical/link batches. Upload
+source application and embedding visibility remain durable.
+
 Provision a Workers Cron Trigger once per minute in the opted-in cloud edition.
 No Queue or event notifications are required: notification ordering, duplicates
 and loss cannot affect correctness. Cron starts/resumes bounded reconciliation

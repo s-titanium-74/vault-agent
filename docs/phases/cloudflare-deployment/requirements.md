@@ -53,6 +53,9 @@ Use a dedicated `vault-agent upload` workflow without changing `sync`.
 Dry run sends no vault data. Bound jobs across requests, persist checkpoints,
 and support idempotent retry. Define publication, stale reads, replacement,
 deletion, recovery, model migrations, and exclusions across independent stores.
+Persist accepted intent and committed batch progress, while permitting bounded
+ordinary preparation to be discarded and repeated after interruption. See
+[coarse ingestion persistence](specifications/coarse-ingestion.md).
 
 Details: [ingestion and consistency](specifications/ingestion-consistency.md).
 

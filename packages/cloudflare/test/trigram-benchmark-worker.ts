@@ -165,7 +165,7 @@ export default {
     const started = Date.now();
     let response: Response;
     if (new URL(request.url).pathname === "/__tick") {
-      await tick(m.env);
+      await tick(m.env, () => {});
       response = Response.json({ ok: true });
     } else response = await worker.fetch(request, m.env);
     response.headers.set(

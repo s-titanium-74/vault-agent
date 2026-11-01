@@ -267,8 +267,8 @@ it("publishes one changed note atomically without rewriting the other 99 notes o
   const target = body + "\nSynthetic revisionmarker 改訂.\n";
   await bucket.put(prefix + "Notes/Note-0000.md", target);
   resetSourceCounts();
-  let job = await advance(await start(), "publishing");
-  expect(job.state).toBe("publishing");
+  let job = await start();
+  expect(job.state).toBe("scanning");
   expect(JSON.stringify(await get("Notes/Note-0000.md"))).not.toContain(
     "revisionmarker",
   );
@@ -319,7 +319,7 @@ it("publishes one changed note atomically without rewriting the other 99 notes o
       .prepare("SELECT count(*) AS n FROM prepared_deltas WHERE job=?")
       .bind(job.jobId)
       .first())!.n,
-  ).toBe(1);
+  ).toBe(0);
   const replay = (await request(`/jobs/${job.jobId}/advance`, { checkpoint }))
     .data;
   expect(replay.checkpoint).toBe(job.checkpoint);
@@ -422,8 +422,7 @@ it("rolls back data, FTS and publication together and recovers with a full store
     prefix + "Notes/Note-0001.md",
     "# Replacement\ntransactionmarker\n",
   );
-  const prepared = await advance(await start(), "publishing");
-  expect(prepared.updatePath).toBe("incremental");
+  const prepared = await start();
   await db
     .prepare(
       "CREATE TRIGGER synthetic_commit_failure BEFORE UPDATE ON publications BEGIN SELECT RAISE(ABORT,'synthetic commit failure'); END",
@@ -486,7 +485,7 @@ it("rejects a new admitted path between final LIST pages and preserves the prior
     prefix + "Notes/Note-0000.md",
     old.data.content + "\nPaged validation update.\n",
   );
-  let job = await advance(await start(), "validating");
+  let job = await advance((await request("/reindex", {})).data, "validating");
   job = (
     await request(`/jobs/${job.jobId}/advance`, { checkpoint: job.checkpoint })
   ).data;

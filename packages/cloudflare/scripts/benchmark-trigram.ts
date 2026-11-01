@@ -27,6 +27,10 @@ const sourceFiles = [
   "test/remote-ingestion-worker.ts",
   "scripts/benchmark-trigram.ts",
   ...(writeBreakdown ? ["test/ingestion-cost-worker.ts"] : []),
+  ...(await readdir("migrations"))
+    .filter((n) => n.endsWith(".sql"))
+    .sort()
+    .map((n) => "migrations/" + n),
 ];
 const sourceSha256 = Object.fromEntries(
   await Promise.all(
@@ -214,6 +218,7 @@ for (const fixture of fixtureNames) {
           breakdown: Record<string, Record<string, number>>;
           invocations: number;
           invocationWallMs: number;
+          maxD1Requests: number;
         } | null = null;
         async function request(
           route: string,
@@ -258,6 +263,10 @@ for (const fixture of fixtureNames) {
               "SQL write attribution mismatch",
             );
           if (collecting) {
+            collecting.maxD1Requests = Math.max(
+              collecting.maxD1Requests,
+              metrics.d1Requests ?? 0,
+            );
             collecting.invocations++;
             collecting.invocationWallMs += metrics.wallMs;
             addNumbers(collecting.counts, metrics.counts);
@@ -304,6 +313,7 @@ for (const fixture of fixtureNames) {
             breakdown: {} as Record<string, Record<string, number>>,
             invocations: 0,
             invocationWallMs: 0,
+            maxD1Requests: 0,
           };
           collecting = counters;
           const start = Date.now();
@@ -317,6 +327,7 @@ for (const fixture of fixtureNames) {
             name,
             ...summary,
             ...counters,
+            maxD1Requests: writeBreakdown ? counters.maxD1Requests : null,
             wallMs: Date.now() - start,
             indexRowsWritten,
             otherRowsWritten: counters.categories.other?.rowsWritten ?? 0,

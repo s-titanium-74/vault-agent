@@ -8,6 +8,8 @@
     "scripts/benchmark-trigram.ts",
     "test/trigram-benchmark-worker.ts",
     "test/ingestion-cost-worker.ts",
+    "test/coarse-worker.ts",
+    "test/coarse-ingestion.test.ts",
     "worker-configuration.d.ts"
   ]
 }

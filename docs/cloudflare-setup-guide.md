@@ -274,6 +274,13 @@ while coordinating an incompatible migration. Code rollback does not undo SQL
 or embedding descriptor changes; retain a known compatible version and source
 backup. Model/input-format changes require an explicit full embedding rebuild.
 
+Migration `0006_coarse_ingestion.sql` changes the scan runner contract. Quiesce
+scheduled and HTTP writers before applying it and deploying the compatible
+Worker. It invalidates unpublished scan work and old scan leases, preserving
+published stores and accepted upload intent. Do not run mixed old/new writers
+or roll back only the Worker binary afterward. See
+[coarse ingestion persistence](phases/cloudflare-deployment/specifications/coarse-ingestion.md).
+
 Rotate without mixing privileges: install `PREVIOUS_READ_TOKEN` with the old
 read value and `PREVIOUS_ADMIN_TOKEN` with the old admin value, set new distinct
 current secrets, update clients, test new tokens, then delete both previous

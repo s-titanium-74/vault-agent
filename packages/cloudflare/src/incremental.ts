@@ -14,7 +14,11 @@ export type ScanEntry = {
   updated: string;
   object_version?: string | null;
 };
-type Staged = { key: string; note?: core.IndexRow; chunks?: core.IndexRow[] };
+export type Staged = {
+  key: string;
+  note?: core.IndexRow;
+  chunks?: core.IndexRow[];
+};
 export const DELTA_MAX_BYTES = 512 * 1024;
 export const DELTA_MAX_STATEMENTS = 80;
 export const DELTA_MAX_GRAMS = 8000;
@@ -25,11 +29,12 @@ export async function publication(env: Env) {
   ).first<{ store: string; snapshot: string; epoch: number }>();
 }
 
-export async function stageDeltaFile(
+export async function prepareDeltaFile(
   env: Env,
   job: string,
   store: string,
   entry: ScanEntry,
+  old: { digest: string } | null,
 ) {
   if (!config(env).allowed(entry.path))
     throw new CloudError("SOURCE_EXCLUDED", 403);
@@ -46,15 +51,10 @@ export async function stageDeltaFile(
     throw new CloudError("REVISION_CONFLICT", 409);
   const bytes = await boundedBytes(object.body, core.uploadLimit(entry.kind));
   const digest = await core.contentRevision(bytes);
-  const old = await env.DB.prepare(
-    "SELECT digest FROM sources WHERE revision=? AND path=? AND kind=?",
-  )
-    .bind(store, entry.path, entry.kind)
-    .first<{ digest: string }>();
-  const statements: D1PreparedStatement[] = [];
+  let staged: Staged | undefined;
   if (old?.digest !== digest) {
-    const staged: Staged = {
-      key: `${env.VAULT_ID}/${store}/.updates/${job}/${entry.path}`,
+    staged = {
+      key: `${env.VAULT_ID}/${store}/.updates/${job}/${digest}/${entry.path}`,
     };
     if (entry.kind !== "attachment") {
       let text: string;
@@ -82,6 +82,24 @@ export async function stageDeltaFile(
       }
     }
     await env.SOURCE.put(staged.key, bytes, { sha256: digest });
+  }
+  return { digest, staged, reused: old?.digest === digest };
+}
+export async function stageDeltaFile(
+  env: Env,
+  job: string,
+  store: string,
+  entry: ScanEntry,
+) {
+  const old = await env.DB.prepare(
+    "SELECT digest FROM sources WHERE revision=? AND path=? AND kind=?",
+  )
+    .bind(store, entry.path, entry.kind)
+    .first<{ digest: string }>();
+  const prepared = await prepareDeltaFile(env, job, store, entry, old);
+  const { digest, staged } = prepared;
+  const statements: D1PreparedStatement[] = [];
+  if (staged) {
     statements.push(
       env.DB.prepare(
         "INSERT OR REPLACE INTO prepared_deltas VALUES(?,?,?)",
@@ -97,58 +115,92 @@ export async function stageDeltaFile(
       "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
     ).bind(digest, job, entry.path),
   );
-  return { statements, reused: old?.digest === digest };
+  return { statements, reused: prepared.reused };
 }
 export const jsonBytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value)).length;
 
-/** Read staged inputs, build shared row deltas, then return a bounded publication batch. */
+export type SourceRow = Omit<ScanEntry, "digest"> & {
+  digest: string;
+  object_key: string | null;
+  observed_digest: string | null;
+  observed_etag: string | null;
+  observed_version: string | null;
+};
+export async function loadDeltaCatalog(env: Env, store: string) {
+  ftsName(store);
+  const [notes, chunks, sources] = await Promise.all([
+    env.DB.prepare(
+      "SELECT data FROM notes WHERE revision=? ORDER BY note_id LIMIT 501",
+    )
+      .bind(store)
+      .all<{ data: string }>(),
+    env.DB.prepare(
+      "SELECT data FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT 2001",
+    )
+      .bind(store)
+      .all<{ data: string }>(),
+    env.DB.prepare(
+      "SELECT s.*,o.object_key,v.digest AS observed_digest,v.etag AS observed_etag,v.object_version AS observed_version FROM sources s LEFT JOIN source_objects o ON o.revision=s.revision AND o.path=s.path LEFT JOIN source_observations v ON v.revision=s.revision AND v.path=s.path WHERE s.revision=? LIMIT 501",
+    )
+      .bind(store)
+      .all<SourceRow>(),
+  ]);
+  if (
+    notes.results.length > 500 ||
+    chunks.results.length > 2000 ||
+    sources.results.length > 500
+  )
+    throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+  return {
+    notes: notes.results,
+    chunks: chunks.results,
+    sources: sources.results,
+  };
+}
+export type DeltaInputs = {
+  catalog: Awaited<ReturnType<typeof loadDeltaCatalog>>;
+  staged: Map<string, Staged>;
+  entries: ScanEntry[];
+};
+
+/** Prepare from captured invocation inputs, or load durable preparation. */
 export async function prepareDeltaCommit(
   env: Env,
   job: string,
   store: string,
   manifest: core.IndexManifest,
   semantic: boolean,
+  inputs?: DeltaInputs,
 ) {
   ftsName(store);
-  const [notes, chunks, sourceRows, stagedRows, entryRows] = await Promise.all([
-    env.DB.prepare("SELECT data FROM notes WHERE revision=? ORDER BY note_id")
-      .bind(store)
-      .all<{ data: string }>(),
-    env.DB.prepare("SELECT data FROM chunks WHERE revision=? ORDER BY chunk_id")
-      .bind(store)
-      .all<{ data: string }>(),
-    env.DB.prepare(
-      "SELECT s.*,o.object_key,v.digest AS observed_digest,v.etag AS observed_etag,v.object_version AS observed_version FROM sources s LEFT JOIN source_objects o ON o.revision=s.revision AND o.path=s.path LEFT JOIN source_observations v ON v.revision=s.revision AND v.path=s.path WHERE s.revision=?",
-    )
-      .bind(store)
-      .all<
-        ScanEntry & {
-          object_key: string | null;
-          observed_digest: string | null;
-          observed_etag: string | null;
-          observed_version: string | null;
-        }
-      >(),
-    env.DB.prepare("SELECT path,data FROM prepared_deltas WHERE job=?")
-      .bind(job)
-      .all<{ path: string; data: string }>(),
-    env.DB.prepare("SELECT * FROM ingestion_entries WHERE job=? ORDER BY path")
-      .bind(job)
-      .all<ScanEntry>(),
-  ]);
-  const beforeNotes = notes.results.map(
-    (r) => JSON.parse(r.data) as core.IndexRow,
-  );
-  const beforeChunks = chunks.results.map(
-    (r) => JSON.parse(r.data) as core.IndexRow,
-  );
+  if (!inputs) {
+    const [catalog, staged, entries] = await Promise.all([
+      loadDeltaCatalog(env, store),
+      env.DB.prepare("SELECT path,data FROM prepared_deltas WHERE job=?")
+        .bind(job)
+        .all<{ path: string; data: string }>(),
+      env.DB.prepare(
+        "SELECT * FROM ingestion_entries WHERE job=? ORDER BY path LIMIT 501",
+      )
+        .bind(job)
+        .all<ScanEntry>(),
+    ]);
+    inputs = {
+      catalog,
+      staged: new Map(
+        staged.results.map((r) => [r.path, JSON.parse(r.data) as Staged]),
+      ),
+      entries: entries.results,
+    };
+  }
+  const { notes, chunks, sources: sourceRows } = inputs.catalog;
+  const beforeNotes = notes.map((r) => JSON.parse(r.data) as core.IndexRow);
+  const beforeChunks = chunks.map((r) => JSON.parse(r.data) as core.IndexRow);
   const before = new Map(beforeNotes.map((r) => [String(r.path), r]));
-  const sources = new Map(sourceRows.results.map((r) => [r.path, r]));
-  const staged = new Map(
-    stagedRows.results.map((r) => [r.path, JSON.parse(r.data) as Staged]),
-  );
-  const entries = new Map(entryRows.results.map((r) => [r.path, r]));
+  const sources = new Map(sourceRows.map((r) => [r.path, r]));
+  const staged = inputs.staged;
+  const entries = new Map(inputs.entries.map((r) => [r.path, r]));
   const targetNotes: core.IndexRow[] = [],
     targetChunks: core.IndexRow[] = [];
   for (const entry of entries.values()) {
@@ -363,7 +415,7 @@ export async function prepareDeltaCommit(
         );
     }
   }
-  const observations = entryRows.results
+  const observations = inputs.entries
     .filter((e) => {
       const old = sources.get(e.path);
       return (

@@ -61,6 +61,7 @@ function label(sql: string): string {
 }
 export default {
   async fetch(request: Request, env: Env) {
+    let d1Requests = 0;
     const breakdown: Record<string, Counts> = {};
     const originals = new WeakMap<
       D1PreparedStatement,
@@ -89,6 +90,7 @@ export default {
                 statement(target.bind(...args), name);
             if (key === "first" || key === "all" || key === "run")
               return async (column?: string) => {
+                d1Requests++;
                 const result = count(
                   await target[key === "run" ? "run" : "all"](),
                   name,
@@ -115,6 +117,7 @@ export default {
             return (constraint?: string) => client(db.withSession(constraint));
           if (key === "batch")
             return async (statements: D1PreparedStatement[]) => {
+              d1Requests++;
               const entries = statements.map(
                 (s) => originals.get(s) ?? { statement: s, label: "untracked" },
               );
@@ -134,7 +137,7 @@ export default {
     const metrics = JSON.parse(response.headers.get("X-Benchmark-Metrics")!);
     response.headers.set(
       "X-Benchmark-Metrics",
-      JSON.stringify({ ...metrics, breakdown }),
+      JSON.stringify({ ...metrics, breakdown, d1Requests }),
     );
     return response;
   },

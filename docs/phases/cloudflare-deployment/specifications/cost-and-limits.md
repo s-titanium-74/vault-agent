@@ -10,6 +10,13 @@ the button flow after manual prerequisites and original-size 100-note mutations.
 Paid capacity and optional semantic billing are not certified. Ordinary
 installation continues to require no Cloudflare account or services.
 
+The subsequent [coarse-persistence implementation](coarse-ingestion.md) reduces
+the historical fixture's ordinary production update from 502 to 163 writes,
+without changing lexical semantics. The native-trigram dual-index test variant
+falls from 368 to 29 and initial creation from 3,768 to 2,287. These are repeated
+local native counters; hosted CPU, memory and candidate tokenizer adoption remain
+separate gates. The earlier comparison below retains pre-coarsening numbers.
+
 The [local native-trigram comparison](trigram-write-comparison.md) measures an
 experimental replacement for the ordinary gram rows, without adopting a product
 change. With the historical 100-note/200-chunk fixture, initial writes fall from

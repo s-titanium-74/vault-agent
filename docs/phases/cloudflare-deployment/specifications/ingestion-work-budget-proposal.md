@@ -1,6 +1,11 @@
 # Ingestion work budgets and coarser persistence
 
-Status: Proposal under review; no production behavior change adopted.
+Status: Design adopted by the implementation follow-up; baseline evidence below
+is retained for comparison. Hosted rollout remains unverified.
+
+Implementation follow-up: [coarse ingestion persistence](coarse-ingestion.md)
+adopts bounded volatile updates and coarse rebuild batches for local validation.
+The measurements below remain the pre-implementation baseline.
 
 User preference: prefer lower recurring D1 writes, accepting re-execution of
 uncommitted derived work after an interruption. Losing prepared parsing/index

@@ -97,7 +97,9 @@ Queries retain common filters, fallback trigrams, RRF and result schemas.
 1. Capture parent store, snapshot, epoch, policy and writer token. Discover and
    admit sources with the existing bounded reconciliation; source scanning and
    final validation may still inspect the whole allowed manifest.
-2. Build and durably stage the delta. Do not mutate live notes, chunks, FTS,
+2. Build the delta using [coarse ingestion persistence](coarse-ingestion.md):
+   bounded ordinary preparation is volatile; larger preparation is durable.
+   Do not mutate live notes, chunks, FTS,
    grams, source references or vector authorization. Stage source bytes at
    immutable object locations and verify their digest before publication.
 3. Validate the sampled source observations, exclusions and target budgets.
@@ -172,7 +174,7 @@ new immutable objects may keep the existing job/target-revision path layout;
 content-addressed storage is not required. Reuse prior immutable objects for
 unchanged source bytes and store their actual locator in D1. All readers must
 use that locator instead of constructing a key from the public snapshot.
-The implementation uses `<vault>/<physical-store>/.updates/<job>/<path>` for
+The implementation uses `<vault>/<physical-store>/.updates/<job>/<digest>/<path>` for
 changed bytes; a full rebuild still creates its own complete source copy. Thus
 reclamation of a retired full store cannot delete bytes reused by the active
 store. Disabling ingestion does not disable locator-aware retrieval.
