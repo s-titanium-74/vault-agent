@@ -161,7 +161,7 @@ it("migrates legacy stores without rewriting data and fences legacy publishers",
       .split(";")
       .filter((s) => s.trim()))
       await legacy.prepare(sql).run();
-  const seed = await fixture();
+  const seed = await fixture({}, true);
   for (const sql of seed.statements) await legacy.prepare(sql).run();
   const before = (
     await legacy.prepare("SELECT * FROM notes ORDER BY note_id").all()

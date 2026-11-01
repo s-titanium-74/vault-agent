@@ -1,6 +1,8 @@
 import {
   escapeFTSQuery,
   textToTrigrams,
+  nativeTrigramSearch,
+  NATIVE_TRIGRAM_SCHEMA_VERSION,
   matchFallbackNotes,
   noteMatchesSearchFilters,
   type MetadataLexicalStore,
@@ -135,6 +137,16 @@ export class D1MetadataStore implements MetadataLexicalStore {
   ) {
     const grams = textToTrigrams(query);
     if (!grams.length) return [];
+    if (this.manifest.schemaVersion >= NATIVE_TRIGRAM_SCHEMA_VERSION) {
+      const ids = await this.matchingIds(filters);
+      const plan = nativeTrigramSearch(
+        ftsName(this.revision).replace(/^fts_/, "tri_"),
+        query,
+        limit,
+        { revision: this.revision, allowedNoteIds: ids },
+      );
+      return plan ? this.rows(plan.sql, plan.values) : [];
+    }
     const ids = await this.matchingIds(filters);
     return this.rows(
       `SELECT g.chunk_id, COUNT(DISTINCT gram) AS matched_grams, ? AS total_query_grams, CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage FROM grams g JOIN chunks c ON c.revision=g.revision AND c.chunk_id=g.chunk_id WHERE g.revision=? AND gram IN (SELECT value FROM json_each(?)) AND c.note_id IN (SELECT value FROM json_each(?)) GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ?`,

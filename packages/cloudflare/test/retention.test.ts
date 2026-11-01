@@ -57,6 +57,7 @@ beforeAll(async () => {
     "0004_incremental.sql",
     "0005_source_observations.sql",
     "0006_coarse_ingestion.sql",
+    "0007_native_trigram.sql",
   ])
     for (const sql of (await readFile("migrations/" + file, "utf8"))
       .replace(/--[^\n]*/g, "")
@@ -99,6 +100,7 @@ beforeAll(async () => {
       id,
       JSON.stringify({
         runner: 1,
+        lexical: 1,
         layout: 2,
         observations: 1,
         revision: "f".repeat(64),

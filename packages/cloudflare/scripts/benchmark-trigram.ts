@@ -17,7 +17,7 @@ assert(
   "Usage: benchmark-trigram.ts REPORT [REPEATS=3] [historical|diverse] [--write-breakdown]",
 );
 assert(!fixtureArg || ["historical", "diverse"].includes(fixtureArg));
-const variants = ["current", "fts-only", "native-only", "fts-plus-native"];
+const variants = ["production"];
 const fixtureNames = fixtureArg ? [fixtureArg] : ["historical", "diverse"];
 const sourceFiles = [
   "src/ingestion.ts",
@@ -27,6 +27,8 @@ const sourceFiles = [
   "test/remote-ingestion-worker.ts",
   "scripts/benchmark-trigram.ts",
   ...(writeBreakdown ? ["test/ingestion-cost-worker.ts"] : []),
+  "../core/src/portable/trigram.ts",
+  "../core/src/schemas.ts",
   ...(await readdir("migrations"))
     .filter((n) => n.endsWith(".sql"))
     .sort()
@@ -80,7 +82,7 @@ const report = {
   boundary:
     "Production index admission, ticks and status only. Migrations, direct synthetic R2 mutations, integrity/report reads and separate search probes excluded. No telemetry receipt writes. Counts.queries is logical statement count; categories count physical statements, including mirrored FTS writes and zero-row SELECT substitutions.",
   method:
-    "The production pipeline is unchanged. Test binding rewrites tokenizer creation, suppresses ordinary gram INSERT/DELETE, and mirrors FTS writes for the dual-index variant. Gram computation/checkpoint granularity remain unchanged; this is a write comparison, not CPU optimization or ranking parity.",
+    "Production schema-4 unicode61 plus shared normalized native trigram. No SQL rewriting. Historical experimental variants are reproducible at f01ff7f; compare their fixed artifacts separately.",
   fixtures: [] as unknown[],
   runs: [] as any[],
   searchProbe: null as unknown,
@@ -355,18 +357,17 @@ for (const fixture of fixtureNames) {
               .bind(store)
               .all()
           ).results;
-          for (const name of [
-            "fts_" + store,
-            ...(variant === "fts-plus-native" ? ["tri_" + store] : []),
-          ]) {
+          for (const name of ["fts_" + store, "tri_" + store]) {
             const schema = (await db
               .prepare("SELECT sql FROM sqlite_master WHERE name=?")
               .bind(name)
               .first<{ sql: string }>())!.sql;
-            const native = variant === "native-only" || name.startsWith("tri_");
+            const native = name.startsWith("tri_");
             assert(
               schema.includes(
-                native ? "tokenize='trigram'" : "tokenize='unicode61'",
+                native
+                  ? "tokenize='trigram case_sensitive 1'"
+                  : "tokenize='unicode61'",
               ),
               "Unexpected actual FTS tokenizer",
             );
@@ -377,7 +378,17 @@ for (const fixture of fixtureNames) {
                 )
                 .all()
             ).results;
-            assert.deepEqual(indexed, chunks);
+            assert.deepEqual(
+              indexed,
+              native
+                ? chunks.map((c) => ({
+                    ...c,
+                    lexical_text: core.normalizeTrigramText(
+                      String(c.lexical_text),
+                    ),
+                  }))
+                : chunks,
+            );
             await db
               .prepare(`INSERT INTO ${name}(${name}) VALUES('integrity-check')`)
               .run();
@@ -403,9 +414,7 @@ for (const fixture of fixtureNames) {
           const grams = (await db
             .prepare("SELECT count(*) AS n FROM grams")
             .first<{ n: number }>())!.n;
-          if (variant === "current" && expectedNotes === 100)
-            assert.equal(grams, expectedGrams);
-          if (variant !== "current") assert.equal(grams, 0);
+          assert.equal(grams, 0);
           return {
             notes: count,
             chunks: chunks.length,
@@ -431,8 +440,7 @@ for (const fixture of fixtureNames) {
         const store = (await db
           .prepare("SELECT revision FROM deployment")
           .first<{ revision: string }>())!.revision;
-        const ftsTable =
-          variant === "fts-plus-native" ? "tri_" + store : "fts_" + store;
+        const ftsTable = "tri_" + store;
         assert(
           (await db
             .prepare(
@@ -456,7 +464,7 @@ for (const fixture of fixtureNames) {
           0,
         );
         const finalIntegrity = await integrity(99);
-        if (!report.searchProbe && variant === "native-only") {
+        if (!report.searchProbe) {
           await db
             .prepare(
               "CREATE VIRTUAL TABLE search_probe USING fts5(body,tokenize='trigram')",
@@ -534,7 +542,7 @@ for (const fixture of fixtureNames) {
         .filter((r) => r.variant === variant)
         .map((r) => r.phases.find((p: any) => p.name === phase));
       const reference = runs
-        .filter((r) => r.variant === "current")
+        .filter((r) => r.variant === "production")
         .map((r) => r.phases.find((p: any) => p.name === phase));
       assert.equal(samples.length, repeats);
       // Only index persistence changes: all note/source/job writes must be retained.

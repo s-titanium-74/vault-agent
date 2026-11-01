@@ -281,6 +281,13 @@ published stores and accepted upload intent. Do not run mixed old/new writers
 or roll back only the Worker binary afterward. See
 [coarse ingestion persistence](phases/cloudflare-deployment/specifications/coarse-ingestion.md).
 
+Migration `0007_native_trigram.sql` likewise fences old lexical writers while
+preserving uploads and readable legacy stores. Deploy the compatible Worker
+with old writers/readers quiescent. The next reconciliation builds schema 4
+separately before atomic publication; a legacy store needs one full rebuild.
+Do not roll back only the Worker binary. See the
+[shared native format](phases/phase-1-retrieval-foundation/specifications/native-trigram.md).
+
 Rotate without mixing privileges: install `PREVIOUS_READ_TOKEN` with the old
 read value and `PREVIOUS_ADMIN_TOKEN` with the old admin value, set new distinct
 current secrets, update clients, test new tokens, then delete both previous

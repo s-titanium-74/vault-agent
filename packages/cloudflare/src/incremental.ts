@@ -21,7 +21,6 @@ export type Staged = {
 };
 export const DELTA_MAX_BYTES = 512 * 1024;
 export const DELTA_MAX_STATEMENTS = 80;
-export const DELTA_MAX_GRAMS = 8000;
 
 export async function publication(env: Env) {
   return env.DB.prepare(
@@ -244,8 +243,7 @@ export async function prepareDeltaCommit(
   manifest.noteCount = linked.length;
   manifest.chunkCount = targetChunks.length;
   const statements: D1PreparedStatement[] = [];
-  let grams = 0,
-    bytes = 0;
+  let bytes = 0;
   const lexicalInserts: D1PreparedStatement[] = [];
   const vectors = new VectorizeStore(
     env.VECTORS,
@@ -268,20 +266,24 @@ export async function prepareDeltaCommit(
     if (removed || old?.lexical_text !== c.lexical_text) {
       statements.push(
         env.DB.prepare(`DELETE FROM fts_${store} WHERE chunk_id=?`).bind(id),
-        env.DB.prepare(
-          "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
+        env.DB.prepare(core.nativeTrigramDelete(`tri_${store}`, id).sql).bind(
+          id,
+        ),
       );
       if (!removed) {
-        const terms = core.textToTrigrams(String(c.lexical_text));
-        grams += terms.length;
+        const trigram = core.nativeTrigramInsert(
+          `tri_${store}`,
+          id,
+          String(c.lexical_text),
+        );
+        bytes += new TextEncoder().encode(
+          String(c.lexical_text) + trigram.values[1],
+        ).length;
         lexicalInserts.push(
           env.DB.prepare(
             `INSERT INTO fts_${store}(chunk_id,lexical_text) VALUES(?,?)`,
           ).bind(id, c.lexical_text),
-          env.DB.prepare(
-            "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-          ).bind(store, id, JSON.stringify(terms)),
+          env.DB.prepare(trigram.sql).bind(...trigram.values),
         );
       }
     }
@@ -455,9 +457,7 @@ export async function prepareDeltaCommit(
   return {
     statements,
     fits:
-      bytes <= DELTA_MAX_BYTES &&
-      grams <= DELTA_MAX_GRAMS &&
-      statements.length + 8 <= DELTA_MAX_STATEMENTS,
+      bytes <= DELTA_MAX_BYTES && statements.length + 8 <= DELTA_MAX_STATEMENTS,
     changedNotes: nd.upserts.length,
     changedChunks: cd.upserts.length,
   };

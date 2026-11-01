@@ -16,6 +16,12 @@ import { resolveIndexDir } from "./paths.js";
 import { prepareIndexRows } from "./portable/index-data.js";
 import type { IndexRow, PreparedEmbedding } from "./portable/index.js";
 import { escapeFTSQuery, textToTrigrams } from "./index-store-fts.js";
+import {
+  nativeTrigramCreateSql,
+  nativeTrigramInsert,
+  nativeTrigramDelete,
+  nativeTrigramSearch,
+} from "./portable/trigram.js";
 import { SCHEMA_SQL, VEC_SCHEMA_SQL } from "./index-store-sql.js";
 import {
   float32ArrayToBuffer,
@@ -26,6 +32,7 @@ export class IndexStore {
   private db: Database.Database;
   private dbPath: string;
   private vecLoaded = false;
+  private nativeTrigram = false;
 
   private constructor(db: Database.Database, dbPath: string) {
     this.db = db;
@@ -68,6 +75,13 @@ export class IndexStore {
     }
 
     try {
+      store.migrateNativeTrigrams();
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+
+    try {
       const vecModule = await import("sqlite-vec");
       const loadablePath = vecModule.getLoadablePath();
       db.loadExtension(loadablePath);
@@ -89,6 +103,9 @@ export class IndexStore {
     db.pragma("busy_timeout = 5000");
 
     const store = new IndexStore(db, dbPath);
+    store.nativeTrigram = !!db
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='trigram_chunks'")
+      .get();
 
     try {
       const vecModule = await import("sqlite-vec");
@@ -109,6 +126,53 @@ export class IndexStore {
     } catch {
       // vec_chunks may already exist
     }
+  }
+
+  private migrateNativeTrigrams(): void {
+    const exists = !!this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='trigram_chunks'")
+      .get();
+    const version = (
+      this.db
+        .prepare("SELECT schema_version FROM manifest WHERE id=1")
+        .get() as { schema_version: number } | undefined
+    )?.schema_version;
+    if (version !== undefined && version > INDEX_SCHEMA_VERSION)
+      throw new Error("Unsupported index schema");
+    if (!exists || (version !== undefined && version < INDEX_SCHEMA_VERSION)) {
+      this.db.transaction(() => {
+        this.db.exec("DROP TABLE IF EXISTS trigram_chunks");
+        this.db.exec(nativeTrigramCreateSql("trigram_chunks"));
+        const insert = this.db.prepare(
+          nativeTrigramInsert("trigram_chunks", "", "").sql,
+        );
+        let cursor = "";
+        while (true) {
+          const rows = this.db
+            .prepare(
+              "SELECT chunk_id,lexical_text FROM chunks WHERE chunk_id>? ORDER BY chunk_id LIMIT 256",
+            )
+            .all(cursor) as { chunk_id: string; lexical_text: string }[];
+          if (!rows.length) break;
+          for (const row of rows)
+            insert.run(
+              ...nativeTrigramInsert(
+                "trigram_chunks",
+                row.chunk_id,
+                row.lexical_text,
+              ).values,
+            );
+          cursor = rows.at(-1)!.chunk_id;
+        }
+        this.db.exec("DROP TABLE IF EXISTS trigrams");
+        this.db
+          .prepare(
+            "UPDATE manifest SET schema_version=? WHERE schema_version=3",
+          )
+          .run(INDEX_SCHEMA_VERSION);
+      })();
+    }
+    this.nativeTrigram = true;
   }
 
   isVecAvailable(): boolean {
@@ -322,7 +386,12 @@ export class IndexStore {
     );
     for (const chunk of chunks) {
       insert.run(...keys.map((k) => chunk[k] ?? null));
-      this.insertTrigrams(String(chunk.chunk_id), String(chunk.lexical_text));
+      const trigram = nativeTrigramInsert(
+        "trigram_chunks",
+        String(chunk.chunk_id),
+        String(chunk.lexical_text),
+      );
+      this.db.prepare(trigram.sql).run(...trigram.values);
     }
   }
 
@@ -366,24 +435,12 @@ export class IndexStore {
       );
   }
 
-  private insertTrigrams(chunkId: string, text: string): void {
-    const insert = this.db.prepare(
-      "INSERT INTO trigrams (chunk_id, gram) VALUES (?, ?)",
-    );
-    const insertMany = this.db.transaction((grams2: string[]) => {
-      for (const gram of grams2) {
-        insert.run(chunkId, gram);
-      }
-    });
-    insertMany(textToTrigrams(text));
-  }
-
   private deleteNoteChunks(noteId: string): void {
     const chunks = this.db
       .prepare("SELECT chunk_id FROM chunks WHERE note_id = ?")
       .all(noteId) as Array<{ chunk_id: string }>;
     const deleteTrigram = this.db.prepare(
-      "DELETE FROM trigrams WHERE chunk_id = ?",
+      nativeTrigramDelete("trigram_chunks", "").sql,
     );
     const deleteChunks = this.db.prepare(
       "DELETE FROM chunks WHERE note_id = ?",
@@ -493,6 +550,18 @@ export class IndexStore {
     limit: number,
     allowedNoteIds?: readonly string[],
   ): Array<Record<string, unknown>> {
+    if (this.nativeTrigram) {
+      const plan = nativeTrigramSearch("trigram_chunks", query, limit * 3, {
+        allowedNoteIds,
+      });
+      return plan
+        ? (this.db.prepare(plan.sql).all(...plan.values) as Record<
+            string,
+            unknown
+          >[])
+        : [];
+    }
+    // Read-only schema-3 indexes remain readable until writable migration.
     const gramsArray = textToTrigrams(query);
     if (gramsArray.length === 0) return [];
     if (allowedNoteIds && allowedNoteIds.length === 0) return [];

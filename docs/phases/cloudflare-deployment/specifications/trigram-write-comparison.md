@@ -1,6 +1,9 @@
 # Local trigram write comparison
 
-Status: Local measurement completed; no production search/storage change adopted.
+Status: Historical experiment completed before native format adoption. The
+[shared native implementation](../../phase-1-retrieval-foundation/specifications/native-trigram.md)
+now uses normalized native trigram in both local SQLite and D1. Counts below
+retain their original pre-coarsening baseline and experimental semantics.
 
 Result: Native trigram materially reduces locally reported D1 writes. The
 historical 100-note/200-chunk initial build falls from 23,980 to 3,566 writes
@@ -150,6 +153,9 @@ the candidate. Account quota and initial-build budgets still need consideration.
 ## Reproduction and artifacts
 
 From `packages/cloudflare`, run:
+
+For these historical four variants use commit `f01ff7f` or earlier. The current
+driver measures the actual production native format without SQL rewriting.
 
 ```sh
 node --import tsx scripts/benchmark-trigram.ts <report.json>

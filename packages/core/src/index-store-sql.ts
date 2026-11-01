@@ -81,20 +81,12 @@ CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
   VALUES (new.rowid, new.chunk_id, new.lexical_text);
 END;
 
-CREATE TABLE IF NOT EXISTS trigrams (
-  chunk_id TEXT NOT NULL,
-  gram TEXT NOT NULL,
-  FOREIGN KEY (chunk_id) REFERENCES chunks(chunk_id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS embedding_cache (
   key TEXT PRIMARY KEY,
   values_json TEXT NOT NULL,
   created REAL NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_trigrams_gram ON trigrams(gram);
-CREATE INDEX IF NOT EXISTS idx_trigrams_chunk ON trigrams(chunk_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_note_id ON chunks(note_id);
 CREATE INDEX IF NOT EXISTS idx_notes_path ON notes(path);
 `;

@@ -28,7 +28,8 @@ Lexical search also uses a supplemental trigram candidate index to improve match
 
 The trigram index uses the same source text as lexical index text: title, aliases, tags, heading path, and chunk text.
 
-Trigram indexing is chunk-level and stores gram-to-chunk mappings.
+Trigram indexing is chunk-level. The [shared native format](native-trigram.md)
+stores normalized chunk text in native FTS5 instead of ordinary gram-to-chunk rows.
 
 The default gram size is 3. For 2-character queries, the implementation may use bigram fallback. Queries shorter than 2 characters do not use trigram or bigram candidate matching.
 

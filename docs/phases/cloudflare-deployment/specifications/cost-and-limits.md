@@ -10,6 +10,12 @@ the button flow after manual prerequisites and original-size 100-note mutations.
 Paid capacity and optional semantic billing are not certified. Ordinary
 installation continues to require no Cloudflare account or services.
 
+The [shared native-index implementation](../../phase-1-retrieval-foundation/specifications/native-trigram.md)
+now adopts the same normalized FTS5 trigram format for local and D1, retaining
+unicode61 and shared coverage semantics. Its production-path local historical
+fixture writes 2,287/29/26 rows for initial creation/body update/deletion; these
+are three-repeat results, not hosted capacity or billing certification.
+
 The subsequent [coarse-persistence implementation](coarse-ingestion.md) reduces
 the historical fixture's ordinary production update from 502 to 163 writes,
 without changing lexical semantics. The native-trigram dual-index test variant

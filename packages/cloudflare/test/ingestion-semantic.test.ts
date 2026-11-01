@@ -54,6 +54,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
       "0004_incremental.sql",
       "0005_source_observations.sql",
       "0006_coarse_ingestion.sql",
+      "0007_native_trigram.sql",
     ])
       for (const sql of (await readFile("migrations/" + file, "utf8"))
         .replace(/--[^\n]*/g, "")

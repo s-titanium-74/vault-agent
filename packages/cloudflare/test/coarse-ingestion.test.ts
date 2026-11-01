@@ -353,7 +353,7 @@ it("fences old runner jobs during migration without dropping upload intent or pu
       .bind(JSON.stringify({ layout: 2, observations: 1 }))
       .run(),
   ).rejects.toThrow();
-  const data = { layout: 2, observations: 1, runner: 1 };
+  const data = { layout: 2, observations: 1, runner: 1, lexical: 1 };
   await db
     .prepare(
       "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created,lease) VALUES('new','new','scan','scanning',?,0,'old-token')",

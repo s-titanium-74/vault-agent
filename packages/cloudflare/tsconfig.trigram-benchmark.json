@@ -10,6 +10,7 @@
     "test/ingestion-cost-worker.ts",
     "test/coarse-worker.ts",
     "test/coarse-ingestion.test.ts",
+    "test/native-trigram.test.ts",
     "worker-configuration.d.ts"
   ]
 }

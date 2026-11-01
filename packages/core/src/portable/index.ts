@@ -1,9 +1,6 @@
 export type * from "./contracts.js";
-export {
-  escapeFTSQuery,
-  textToTrigrams,
-  matchFallbackNotes,
-} from "../index-store-fts.js";
+export * from "./trigram.js";
+export { escapeFTSQuery, matchFallbackNotes } from "../index-store-fts.js";
 export {
   SourceError,
   canonicalSourcePath,

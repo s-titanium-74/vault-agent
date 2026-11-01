@@ -190,7 +190,8 @@ The SQLite database contains:
 
 - Document, note, chunk, metadata, and index manifest tables.
 - FTS5 virtual tables for lexical search.
-- Trigram lexical tables for non-whitespace language support.
+- Native FTS5 trigram tables for non-whitespace language support, using the
+  [shared local/D1 format](native-trigram.md).
 - `sqlite-vec` vector tables for embedding search.
 
 Lexical search must use SQLite FTS5 and supplemental trigram candidate matching. Embedding search must use `sqlite-vec`; Phase 1 does not include an application-side vector similarity fallback.
@@ -218,12 +219,13 @@ Index database filenames:
 - Active database: `index.sqlite`
 - Temporary full rebuild database: `index.tmp.sqlite`
 
-Index schema version starts at integer `1`. The current Phase 1 schema version
-is `2`; version `2` includes allowlisted frontmatter aliases and tags in chunk
-lexical index text. Indexes from older schema versions are incompatible and must
-be rebuilt or explicitly indexed before retrieval uses them.
-
-Phase 1 does not perform automatic index migrations. Schema version mismatch requires explicit reindexing.
+Index schema version starts at integer `1`. Version `2` added allowlisted
+aliases/tags to lexical input, and version `3` retained shared prepared updates.
+Current schema `4` replaces ordinary gram rows with the shared native FTS5
+trigram format. Local writable opening can migrate schema `3` from persisted
+chunk lexical text atomically without rereading source or changing embeddings.
+Older/incompatible content schemas still require reindexing. See the native
+format specification for read-only legacy access and cloud staged migration.
 
 ## Embedding Provider
 

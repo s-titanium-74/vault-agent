@@ -13,7 +13,10 @@ export const files: Record<string, string> = {
   "images/chart.png": "synthetic-image-placeholder",
 };
 const quote = (value: unknown) => `'${String(value).replace(/'/g, "''")}'`;
-export async function fixture(extra: Record<string, string> = {}) {
+export async function fixture(
+  extra: Record<string, string> = {},
+  legacy = false,
+) {
   const content = { ...files, ...extra };
   const revision = await core.contentRevision(JSON.stringify(content));
   const notes: core.IndexRow[] = [];
@@ -133,7 +136,7 @@ export async function fixture(extra: Record<string, string> = {}) {
       p.markdown.wikilinks.map((l) => resolve(l, p.path)),
     );
   const manifest: core.IndexManifest = {
-    schemaVersion: core.INDEX_SCHEMA_VERSION,
+    schemaVersion: legacy ? 3 : core.INDEX_SCHEMA_VERSION,
     vaultIdentity: VAULT_ID,
     indexedFileExtensions: [".md", ".markdown"],
     effectiveExcludePatterns: core.DEFAULT_EXCLUDE_PATTERNS,
@@ -153,6 +156,7 @@ export async function fixture(extra: Record<string, string> = {}) {
   add(
     `CREATE VIRTUAL TABLE fts_${revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
   );
+  if (!legacy) add(core.nativeTrigramCreateSql(`tri_${revision}`));
   for (const e of entries)
     add(
       `INSERT INTO sources VALUES(${quote(revision)},${quote(e.path)},${quote(e.kind)},${e.size},${quote(e.revision)},${quote(e.updated)})`,
@@ -168,10 +172,15 @@ export async function fixture(extra: Record<string, string> = {}) {
     add(
       `INSERT INTO fts_${revision}(chunk_id,lexical_text) VALUES(${quote(c.chunk_id)},${quote(c.lexical_text)})`,
     );
-    for (const gram of core.textToTrigrams(String(c.lexical_text)))
+    if (!legacy)
       add(
-        `INSERT INTO grams VALUES(${quote(revision)},${quote(c.chunk_id)},${quote(gram)})`,
+        `INSERT INTO tri_${revision}(chunk_id,lexical_text) VALUES(${quote(c.chunk_id)},${quote(core.normalizeTrigramText(String(c.lexical_text)))})`,
       );
+    else
+      for (const gram of core.textToTrigrams(String(c.lexical_text)))
+        add(
+          `INSERT INTO grams VALUES(${quote(revision)},${quote(c.chunk_id)},${quote(gram)})`,
+        );
   }
   add(`INSERT OR REPLACE INTO deployment VALUES(1,${quote(revision)})`);
   return { revision, statements, objects, notes, chunks, manifest, entries };

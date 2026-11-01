@@ -25,6 +25,7 @@ import {
 
 type Data = {
   runner?: number;
+  lexical?: number;
   fileCursor?: string;
   layout?: number;
   observations?: number;
@@ -275,6 +276,7 @@ async function newData(env: Env, parent: string | null): Promise<Data> {
   const current = await publication(env);
   return {
     runner: 1,
+    lexical: 1,
     layout: 2,
     observations: 1,
     parentSnapshot: current?.snapshot ?? null,
@@ -1007,7 +1009,10 @@ export async function advance(
 async function step(env: Env, job: Job, token: string, d: Data) {
   if (
     job.kind === "scan" &&
-    (d.layout !== 2 || d.observations !== 1 || d.runner !== 1)
+    (d.layout !== 2 ||
+      d.observations !== 1 ||
+      d.runner !== 1 ||
+      d.lexical !== 1)
   )
     throw new CloudError("INGESTION_UPGRADE_REQUIRED", 409);
   if (job.kind === "scan" && d.policy && d.policy !== (await policyDigest(env)))
@@ -1217,6 +1222,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       env.DB.prepare(
         `CREATE VIRTUAL TABLE fts_${d.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
       ),
+      env.DB.prepare(core.nativeTrigramCreateSql(`tri_${d.revision}`)),
     ]);
     return;
   }
@@ -1266,6 +1272,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         env.DB.prepare(
           `CREATE VIRTUAL TABLE fts_${d.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
         ),
+        env.DB.prepare(core.nativeTrigramCreateSql(`tri_${d.revision}`)),
       ]);
       return;
     }
@@ -1415,25 +1422,26 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       return;
     }
     const sql: D1PreparedStatement[] = [];
-    let bytes = 0,
-      grams = 0;
+    let bytes = 0;
     for (const row of rows) {
       const c = JSON.parse(row.data) as core.IndexRow;
-      const textBytes = new TextEncoder().encode(String(c.lexical_text)).length;
+      const trigram = core.nativeTrigramInsert(
+        `tri_${d.revision}`,
+        row.chunk_id,
+        String(c.lexical_text),
+      );
+      const textBytes = new TextEncoder().encode(
+        String(c.lexical_text) + trigram.values[1],
+      ).length;
       if (sql.length && bytes + textBytes > 65536) break;
-      const terms = core.textToTrigrams(String(c.lexical_text));
-      if (sql.length && grams + terms.length > 8000) break;
       bytes += textBytes;
-      grams += terms.length;
       d.chunkCursor = row.chunk_id;
       d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
       sql.push(
         env.DB.prepare(
           `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
         ).bind(row.chunk_id, c.lexical_text),
-        env.DB.prepare(
-          "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-        ).bind(d.revision, row.chunk_id, JSON.stringify(terms)),
+        env.DB.prepare(trigram.sql).bind(...trigram.values),
       );
     }
     await save("chunks", sql);
@@ -1982,6 +1990,7 @@ async function cleanupStep(env: Env) {
     }
     await env.DB.batch([
       env.DB.prepare(`DROP TABLE IF EXISTS fts_${old.revision}`),
+      env.DB.prepare(`DROP TABLE IF EXISTS tri_${old.revision}`),
       env.DB.prepare("DELETE FROM notes WHERE revision=?").bind(old.revision),
       env.DB.prepare("DELETE FROM sources WHERE revision=?").bind(old.revision),
       env.DB.prepare("DELETE FROM source_objects WHERE revision=?").bind(

@@ -3,6 +3,11 @@
 Status: implemented and locally validated. This adopts the two-path
 [proposal](ingestion-work-budget-proposal.md); remote capacity remains unverified.
 
+The subsequent [shared native index](../../phase-1-retrieval-foundation/specifications/native-trigram.md)
+supersedes ordinary-gram persistence and gram-count budgets described below.
+Current native publication bounds serialized lexical bytes instead. The local
+results in this document remain the preceding `f01ff7f` comparison.
+
 Ordinary compatible updates prepare a bounded complete manifest, published
 catalog and delta in invocation memory. Admit at most eight changed observations
 including removals, and 128 KiB of changed source bytes; retain the existing 500-entry, 2,000-chunk,

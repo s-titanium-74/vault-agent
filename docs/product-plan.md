@@ -257,6 +257,11 @@ retains atomic vector publication. AI Search is not selected. Local implementati
 passed. Operator rollout, hosted semantic catch-up and actual Cron/CLI timing
 remain separate.
 
+Local SQLite and cloud D1 share the [native trigram index format](phases/phase-1-retrieval-foundation/specifications/native-trigram.md):
+one normalized FTS5 text row per chunk, shared query/coverage and mutation plans,
+with the existing unicode61 index and compact short-query fallback retained.
+The adapters own transactions, publication, migration and source authorization.
+
 ### Clients
 
 Clients should stay thin. They accept queries or commands, call the server, and format responses for agents or users.

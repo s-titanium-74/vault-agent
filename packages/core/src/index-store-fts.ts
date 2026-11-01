@@ -16,19 +16,7 @@ export function escapeFTSQuery(query: string): string {
     .join(" ");
 }
 
-export function textToTrigrams(text: string): string[] {
-  const normalized = text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, " ");
-  const grams = new Set<string>();
-
-  for (let i = 0; i <= normalized.length - 3; i++) {
-    const gram = normalized.slice(i, i + 3);
-    if (gram.trim().length === 3) {
-      grams.add(gram);
-    }
-  }
-
-  return Array.from(grams);
-}
+export { textToTrigrams } from "./portable/trigram.js";
 
 export function matchFallbackNotes(
   rows: Record<string, unknown>[],

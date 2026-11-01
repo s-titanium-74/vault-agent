@@ -21,6 +21,13 @@ import { incrementalIndexUpdate } from "../../core/src/incremental-indexer.js";
 import { IndexStore, getIndexPath } from "../../core/src/index-store.js";
 import type { IndexRow } from "../../core/src/portable/contracts.js";
 import { VAULT_ID } from "../scripts/fixture.js";
+import { D1MetadataStore } from "../src/d1.js";
+import { localRetrievalContext } from "../../core/src/local/sqlite.js";
+import {
+  search,
+  normalizeSearchFilters,
+  type IndexManifest,
+} from "../../core/src/portable/index.js";
 
 it("runs the same synthetic change/rename/delete corpus through local watch and Worker jobs", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "shared-adapter-corpus-"));
@@ -77,6 +84,7 @@ it("runs the same synthetic change/rename/delete corpus through local watch and 
       "0004_incremental.sql",
       "0005_source_observations.sql",
       "0006_coarse_ingestion.sql",
+      "0007_native_trigram.sql",
     ])
       for (const sql of (await readFile("migrations/" + file, "utf8"))
         .replace(/--[^\n]*/g, "")
@@ -143,6 +151,59 @@ it("runs the same synthetic change/rename/delete corpus through local watch and 
           .sort()
           .map((id) => normalized(local!.getChunkById(id)!)),
       );
+      const published = (await db
+        .prepare(
+          "SELECT revision,manifest FROM snapshots WHERE revision=(SELECT revision FROM deployment)",
+        )
+        .first<{ revision: string; manifest: string }>())!;
+      const context = localRetrievalContext(local!, config);
+      const remote = new D1MetadataStore(
+        db as unknown as D1Database,
+        context.metadata.vaultId,
+        published.revision,
+        JSON.parse(published.manifest) as IndexManifest,
+        () => true,
+        true,
+      );
+      for (const query of [
+        "日本語の果樹",
+        "果樹",
+        "new content",
+        "old content",
+        "𐐀𐐁𐐂",
+        "a-b",
+        'abc" OR (xyz)',
+        "Target",
+        "Source",
+        "S",
+      ]) {
+        for (const filters of [
+          undefined,
+          normalizeSearchFilters({
+            pathPrefix: ["Notes"],
+            excludeTags: ["garden"],
+          }),
+        ])
+          expect(await remote.searchTrigrams(query, 3, filters)).toEqual(
+            await context.metadata.searchTrigrams(query, 3, filters),
+          );
+        const localResult = await search(context, query, "lexical", 10);
+        const remoteResult = await search(
+          { ...context, metadata: remote },
+          query,
+          "lexical",
+          10,
+        );
+        expect(remoteResult.results.map((r) => r.id)).toEqual(
+          localResult.results.map((r) => r.id),
+        );
+      }
+      expect(
+        (await db
+          .prepare("SELECT count(*) AS n FROM grams WHERE revision=?")
+          .bind(published.revision)
+          .first())!.n,
+      ).toBe(0);
       const source = local!.getNoteByPath("Notes/Source.md")!;
       return JSON.parse(String(source.links_json)) as {
         target: string;
@@ -153,7 +214,10 @@ it("runs the same synthetic change/rename/delete corpus through local watch and 
       "Notes/Source.md",
       "---\ntitle: Source\ntags: [garden]\nstatus: active\n---\n# Source\n[[Future]] [target](Target.md)\n",
     );
-    await put("Notes/Target.md", "# Target\nold content\n日本語の果樹。\n");
+    await put(
+      "Notes/Target.md",
+      "# Target\nold content\n日本語の果樹。 𐐀𐐁𐐂𐐃 a-b.\n",
+    );
     await indexVault(config);
     local = await IndexStore.open(getIndexPath(config));
     await settle();
@@ -165,7 +229,10 @@ it("runs the same synthetic change/rename/delete corpus through local watch and 
     links = await compare();
     expect(links.find((l) => l.target === "Future")!.resolved).not.toBeNull();
     const original = await stat(path.join(root, "Notes/Target.md"));
-    await put("Notes/Target.md", "# Target\nnew content\n日本語の果樹。\n");
+    await put(
+      "Notes/Target.md",
+      "# Target\nnew content\n日本語の果樹。 𐐀𐐁𐐂𐐃 a-b.\n",
+    );
     await utimes(
       path.join(root, "Notes/Target.md"),
       original.atime,
