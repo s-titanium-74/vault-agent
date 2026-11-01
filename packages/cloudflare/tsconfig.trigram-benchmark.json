@@ -7,6 +7,7 @@
   "include": [
     "scripts/benchmark-trigram.ts",
     "test/trigram-benchmark-worker.ts",
+    "test/ingestion-cost-worker.ts",
     "worker-configuration.d.ts"
   ]
 }

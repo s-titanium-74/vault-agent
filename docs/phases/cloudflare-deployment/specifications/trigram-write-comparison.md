@@ -166,3 +166,7 @@ Strict benchmark typecheck and repository formatting pass. The report records
 source hashes and the compiled Worker bundle hash. A typing-only annotation in
 the reused counter helper allows the benchmark's strict typecheck; rebuilding
 also verified that annotation did not change the runtime Worker bundle.
+
+The follow-up [ingestion work-budget proposal](ingestion-work-budget-proposal.md)
+attributes the remaining writes and proposes less durable preparation for small
+updates plus coarser large-build checkpoints. It does not change production behavior.

@@ -1,5 +1,5 @@
 // Local synthetic D1/workerd measurement only. No remote bindings or credentials.
-// From packages/cloudflare: node --import tsx scripts/benchmark-trigram.ts REPORT [REPEATS] [historical|diverse]
+// From packages/cloudflare: node --import tsx scripts/benchmark-trigram.ts REPORT [REPEATS] [historical|diverse] [--write-breakdown]
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { readFile, readdir, writeFile } from "node:fs/promises";
@@ -11,9 +11,10 @@ import * as core from "../../core/src/portable/index.js";
 const reportFile = process.argv[2];
 const repeats = Number(process.argv[3] ?? 3);
 const fixtureArg = process.argv[4];
+const writeBreakdown = process.argv.includes("--write-breakdown");
 assert(
   reportFile && Number.isInteger(repeats) && repeats > 0 && repeats <= 5,
-  "Usage: benchmark-trigram.ts REPORT [REPEATS=3] [historical|diverse]",
+  "Usage: benchmark-trigram.ts REPORT [REPEATS=3] [historical|diverse] [--write-breakdown]",
 );
 assert(!fixtureArg || ["historical", "diverse"].includes(fixtureArg));
 const variants = ["current", "fts-only", "native-only", "fts-plus-native"];
@@ -25,6 +26,7 @@ const sourceFiles = [
   "test/trigram-benchmark-worker.ts",
   "test/remote-ingestion-worker.ts",
   "scripts/benchmark-trigram.ts",
+  ...(writeBreakdown ? ["test/ingestion-cost-worker.ts"] : []),
 ];
 const sourceSha256 = Object.fromEntries(
   await Promise.all(
@@ -40,7 +42,11 @@ const baseline = execFileSync("git", ["rev-parse", "HEAD"], {
   encoding: "utf8",
 }).trim();
 const bundle = await build({
-  entryPoints: ["test/trigram-benchmark-worker.ts"],
+  entryPoints: [
+    writeBreakdown
+      ? "test/ingestion-cost-worker.ts"
+      : "test/trigram-benchmark-worker.ts",
+  ],
   bundle: true,
   write: false,
   format: "esm",
@@ -64,6 +70,7 @@ const report = {
     .update(bundle.outputFiles[0]!.text)
     .digest("hex"),
   repeats,
+  writeBreakdown,
   cpuMs: null,
   peakMemoryBytes: null,
   boundary:
@@ -204,6 +211,7 @@ for (const fixture of fixtureNames) {
         let collecting: {
           counts: Record<string, number>;
           categories: Record<string, Record<string, number>>;
+          breakdown: Record<string, Record<string, number>>;
           invocations: number;
           invocationWallMs: number;
         } | null = null;
@@ -241,6 +249,14 @@ for (const fixture of fixtureNames) {
             ).reduce((n, c) => n + c.rowsWritten, 0),
             "Native counter accounting mismatch",
           );
+          if (writeBreakdown)
+            assert.equal(
+              metrics.counts.rowsWritten,
+              Object.values(
+                metrics.breakdown as Record<string, { rowsWritten: number }>,
+              ).reduce((n, c) => n + c.rowsWritten, 0),
+              "SQL write attribution mismatch",
+            );
           if (collecting) {
             collecting.invocations++;
             collecting.invocationWallMs += metrics.wallMs;
@@ -250,6 +266,15 @@ for (const fixture of fixtureNames) {
             )) {
               collecting.categories[name] ??= {};
               addNumbers(collecting.categories[name]!, values);
+            }
+            for (const [name, values] of Object.entries(
+              (metrics.breakdown ?? {}) as Record<
+                string,
+                Record<string, number>
+              >,
+            )) {
+              collecting.breakdown[name] ??= {};
+              addNumbers(collecting.breakdown[name]!, values);
             }
           }
           return payload;
@@ -276,6 +301,7 @@ for (const fixture of fixtureNames) {
           const counters = {
             counts: {} as Record<string, number>,
             categories: {} as Record<string, Record<string, number>>,
+            breakdown: {} as Record<string, Record<string, number>>,
             invocations: 0,
             invocationWallMs: 0,
           };
