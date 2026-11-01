@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["@cloudflare/workers-types", "node"],
+    "noEmit": true
+  },
+  "include": [
+    "scripts/benchmark-trigram.ts",
+    "test/trigram-benchmark-worker.ts",
+    "worker-configuration.d.ts"
+  ]
+}

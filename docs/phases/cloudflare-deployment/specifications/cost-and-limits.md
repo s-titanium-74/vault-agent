@@ -1,6 +1,6 @@
 # Cost and runtime limits (#35)
 
-Pricing assumptions dated 2026-10-29; workload evidence through 2026-10-31.
+Pricing assumptions dated 2026-10-29; workload evidence through 2026-11-01.
 Currency: USD before tax. Status: **measured with explicit limitations**.
 The [hosted Wrangler follow-up](remote-self-deployment-2026-10-29.md) validates
 isolated resource provisioning, clients, autonomous changes, rotation and teardown
@@ -9,6 +9,14 @@ and adds native CPU/V8-memory and selected 1/100-note counters. The later
 the button flow after manual prerequisites and original-size 100-note mutations.
 Paid capacity and optional semantic billing are not certified. Ordinary
 installation continues to require no Cloudflare account or services.
+
+The [local native-trigram comparison](trigram-write-comparison.md) measures an
+experimental replacement for the ordinary gram rows, without adopting a product
+change. With the historical 100-note/200-chunk fixture, initial writes fall from
+23,980 to 3,566 with native trigram only, or 3,768 retaining unicode61 as well.
+The one-note update falls from 502 to 366/368. Each repeats three times in local
+workerd; no remote D1 operations or daily quota are consumed. Hosted candidate
+billing, short-query handling and ranking parity remain unverified.
 
 ## Reproducible local operation measurements
 

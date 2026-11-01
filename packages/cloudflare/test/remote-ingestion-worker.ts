@@ -34,7 +34,10 @@ export function measured(env: Env) {
           return async (column?: string) => {
             counts.queries++;
             const r = result(await target.all());
-            const row = r.results[0] ?? null;
+            const row = (r.results[0] ?? null) as Record<
+              string,
+              unknown
+            > | null;
             return column && row ? row[column] : row;
           };
         if (key === "all" || key === "run")
