@@ -235,7 +235,27 @@ describe("local MCP file changes", () => {
         `resource_metadata="https://mcp.example.test${metadataPath}"`,
       );
 
+      const unauthenticatedHead = await app!.inject({
+        method: "HEAD",
+        url: "/mcp",
+      });
+      expect(unauthenticatedHead.statusCode).toBe(401);
+      expect(unauthenticatedHead.headers["www-authenticate"]).toBe(
+        unauthenticated.headers["www-authenticate"],
+      );
+      expect(unauthenticatedHead.headers["cache-control"]).toBe("no-store");
+      expect(unauthenticatedHead.body).toBe("");
+
       const writeToken = await token();
+      const authenticatedHead = await app!.inject({
+        method: "HEAD",
+        url: "/mcp",
+        headers: { authorization: `Bearer ${writeToken}` },
+      });
+      expect(authenticatedHead.statusCode).toBe(405);
+      expect(authenticatedHead.headers["allow"]).toBe("POST, DELETE");
+      expect(authenticatedHead.body).toBe("");
+
       const [header, payload, signature] = writeToken.split(".");
       const forgedToken = `${header}.${payload}.${signature![0] === "A" ? "B" : "A"}${signature!.slice(1)}`;
       const readToken = await token({ scope: "vault:read" });

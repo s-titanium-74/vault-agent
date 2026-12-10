@@ -173,7 +173,9 @@ export function registerMcpStreamableHttpRoute(
 
   app.route({
     url: options.endpoint,
-    method: ["GET", "POST", "DELETE"],
+    method: oauth
+      ? ["GET", "HEAD", "POST", "DELETE"]
+      : ["GET", "POST", "DELETE"],
     bodyLimit: options.writesEnabled ? MCP_WRITE_REQUEST_BYTES : 64 * 1024,
     onRequest: async (request, reply) => {
       if (oauth) {
@@ -188,7 +190,12 @@ export function registerMcpStreamableHttpRoute(
               oauth.challenge(authorization.error),
             );
           }
-          reply.code(authorization.status).send(
+          reply.code(authorization.status);
+          if (request.method === "HEAD") {
+            reply.send();
+            return;
+          }
+          reply.send(
             makeJsonRpcError(-32020, "Access denied.", null, {
               errorCode:
                 authorization.status === 401 ? "AUTH_REQUIRED" : "AUTH_FAILED",
@@ -350,7 +357,7 @@ export function registerMcpStreamableHttpRoute(
       return Readable.from([raw]);
     },
     handler: async (request: FastifyRequest, reply: FastifyReply) => {
-      if (oauth && request.method === "GET") {
+      if (oauth && (request.method === "GET" || request.method === "HEAD")) {
         reply.header("Allow", "POST, DELETE").code(405).send();
         return;
       }

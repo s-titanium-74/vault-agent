@@ -178,7 +178,8 @@ export async function createServer(
     if (
       appConfig.mcp.enabled &&
       mcpContext &&
-      ["GET", "POST", "DELETE"].includes(request.method) &&
+      (["GET", "POST", "DELETE"].includes(request.method) ||
+        (oauth && request.method === "HEAD")) &&
       pathname === appConfig.mcp.http.endpoint
     )
       return;
