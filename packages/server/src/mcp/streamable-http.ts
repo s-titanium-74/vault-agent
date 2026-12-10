@@ -17,6 +17,7 @@ import {
 import { constantTimeEqual } from "../http-utils.js";
 import { MUTATION_NAMES, MCP_WRITE_REQUEST_BYTES } from "./mutations.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { createMcpOAuth, type McpOAuthConfig } from "./oauth.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -102,6 +103,7 @@ export interface StreamableHttpOptions {
   credentials?: AccessCredentials | (() => AccessCredentials | undefined);
   writesEnabled?: boolean;
   transportOptions?: StreamableHTTPServerTransportOptions;
+  oauth?: McpOAuthConfig;
 }
 
 export function registerMcpStreamableHttpRoute(
@@ -109,12 +111,19 @@ export function registerMcpStreamableHttpRoute(
   options: StreamableHttpOptions,
 ): void {
   const sessions = new Map<string, ActiveSession>();
+  const oauth =
+    options.oauth && createMcpOAuth(options.oauth, !!options.writesEnabled);
+  if (oauth) {
+    app.get(oauth.metadataPath, async (_request, reply) => {
+      return reply.header("Cache-Control", "no-store").send(oauth.metadata);
+    });
+  }
   const credentialsNow = () =>
     typeof options.credentials === "function"
       ? options.credentials()
       : (options.credentials ??
         (options.apiKey ? { read: [], admin: [options.apiKey] } : undefined));
-  if (options.writesEnabled) {
+  if (options.writesEnabled && !oauth) {
     const credentials = credentialsNow();
     if (
       !credentials?.read.length ||
@@ -144,6 +153,7 @@ export function registerMcpStreamableHttpRoute(
         sessionId = id;
       },
       ...options.transportOptions,
+      ...(oauth && { enableJsonResponse: true }),
     });
     const server = options.createMcpServer();
     await server.connect(transport);
@@ -166,6 +176,34 @@ export function registerMcpStreamableHttpRoute(
     method: ["GET", "POST", "DELETE"],
     bodyLimit: options.writesEnabled ? MCP_WRITE_REQUEST_BYTES : 64 * 1024,
     onRequest: async (request, reply) => {
+      if (oauth) {
+        reply.raw.setHeader("Cache-Control", "no-store");
+        const authorization = await oauth.authorize(
+          request.headers.authorization,
+        );
+        if ("status" in authorization) {
+          if (authorization.status === 401 || authorization.error) {
+            reply.header(
+              "WWW-Authenticate",
+              oauth.challenge(authorization.error),
+            );
+          }
+          reply.code(authorization.status).send(
+            makeJsonRpcError(-32020, "Access denied.", null, {
+              errorCode:
+                authorization.status === 401 ? "AUTH_REQUIRED" : "AUTH_FAILED",
+            }),
+          );
+          return;
+        }
+        request.mcpRole = authorization.role;
+        (request.raw as typeof request.raw & { auth: AuthInfo }).auth = {
+          token: "",
+          clientId: oauth.clientId,
+          scopes: [authorization.role],
+        };
+        return;
+      }
       const credentials = credentialsNow();
       if (options.writesEnabled && !credentials) {
         reply.code(401).send(
@@ -268,6 +306,12 @@ export function registerMcpStreamableHttpRoute(
             MUTATION_NAMES.has(call?.params?.name),
         )
       ) {
+        if (oauth) {
+          reply.header(
+            "WWW-Authenticate",
+            oauth.challenge("insufficient_scope"),
+          );
+        }
         reply
           .code(403)
           .send(
@@ -306,6 +350,10 @@ export function registerMcpStreamableHttpRoute(
       return Readable.from([raw]);
     },
     handler: async (request: FastifyRequest, reply: FastifyReply) => {
+      if (oauth && request.method === "GET") {
+        reply.header("Allow", "POST, DELETE").code(405).send();
+        return;
+      }
       const body =
         request.method === "POST"
           ? ((request.mcpParsedBody ?? request.body) as unknown)
