@@ -8,6 +8,8 @@ index.lock
 index.lock.tmp
 .vault-agent-mutation-*.tmp
 .env
+*.mcp-oauth-owner.json
+*.mcp-oauth-owner.json.*.tmp
 coverage/
 logs/
 *.log

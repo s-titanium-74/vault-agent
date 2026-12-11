@@ -38,6 +38,7 @@
     "@vault-agent/core": "0.2.7",
     "@vault-agent/server": "0.2.7",
     "commander": "^13.1.0",
+    "jose": "^6.2.3",
     "zod": "^3.24.0"
   },
   "devDependencies": {

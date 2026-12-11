@@ -11,6 +11,7 @@ import { registerServeCommand } from "./commands/serve.js";
 import { registerStatusCommands } from "./commands/status.js";
 import { registerSyncCommands } from "./commands/sync.js";
 import { registerMcpCommand } from "./commands/mcp.js";
+import { registerOAuthCommands } from "./commands/oauth.js";
 import { createCliContext } from "./context.js";
 export {
   getCommandResultFromHttpResponse,
@@ -40,5 +41,6 @@ registerConfigCommands(program, context);
 registerStatusCommands(program, context);
 registerSyncCommands(program, context);
 registerMcpCommand(program, context);
+registerOAuthCommands(program, context);
 
 export { program as default };

@@ -173,6 +173,110 @@ Stdio MCP does not start the server. It uses the configured vault root and an
 existing usable local index, so start `vault-agent serve` once first or run
 `vault-agent index` before relying on stdio.
 
+## Remote MCP With OAuth
+
+Use this path when an agent connects to your Node `vault-agent serve` over HTTPS
+and supports OAuth for Streamable HTTP MCP. Use a build that includes MCP
+OAuth. To build from this repository, follow the
+[source checkout instructions](#1-install). For a same-machine client, the
+[local setup](#local-vault-with-automatic-indexing) works without an
+authorization server.
+
+The setup on the `vault-agent` side is shared across agents. The agent
+determines its callback URL, client registration method and how you enter its
+OAuth credentials. This setup binds the server to **one OAuth client ID**.
+Choose the agent you want to connect before registering it. Auth0 with Gemini
+Web is the combination exercised in the [connection verification](https://github.com/s-titanium-74/vault-agent/issues/97).
+For another agent, check that it supports a pre-registered OAuth client and
+can request tokens for the MCP resource. [MCP client registration](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#client-registration-approaches)
+describes the available methods.
+
+### 1. Choose The Public MCP URL
+
+Keep the Node server on `127.0.0.1:8787` and choose a fixed public HTTPS URL,
+such as `https://mcp.example.com/mcp`. Configure your HTTPS proxy or tunnel
+to forward exactly `/mcp` and `/.well-known/oauth-protected-resource/mcp` to
+the local server. Return `404` for all other paths on that hostname, including
+`/health`, `/status` and `/sync/webhook`. Preserve `HEAD` requests and
+`WWW-Authenticate` response headers, and disable caching on the forwarded paths.
+For Cloudflare Tunnel, see the
+[path routing configuration](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/).
+
+### 2. Configure The Authorization Server
+
+The authorization server handles browser login and issues RS256 JWT access
+tokens. Configure it to support authorization code with PKCE S256, publish
+discovery metadata and JWKS over HTTPS, and issue tokens with the exact public
+MCP URL as their audience (`aud`). The token must include the owner's
+`sub`, the agent's OAuth client ID as `azp` or `client_id`, and a `scope`
+that includes `vault:read`. Grant `vault:write` only when you want the agent to
+edit the vault. Enable refresh tokens if the agent uses them.
+
+For Auth0:
+
+1. Create a custom API with the public MCP URL as its **Identifier**, select
+   RS256, and define the scopes. If the agent requests the API by sending the
+   OAuth `resource` parameter, configure Auth0 to use that parameter as the
+   API Identifier. See [Auth0's MCP resource guidance](https://support.auth0.com/center/s/article/mcp-audience-error-with-auth0).
+2. Register an application for the agent and add its exact callback URL to
+   **Allowed Callback URLs**. Enable your login connection for that
+   application. For Gemini Web, get the callback URL from the custom app
+   setup screen and enter the registered client ID and client secret in
+   Gemini. Keep the client secret in the agent's private settings.
+   [Gemini developer mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage)
+3. Under the API's **Application Access Policy**, set **User-Delegated
+   Access** to **Per-app authorization**. In **Application Access**, authorize
+   the agent's application and grant its scopes explicitly.
+   [Auth0 application access settings](https://auth0.com/docs/get-started/applications/application-access-to-apis-client-grants)
+4. Sign in as the vault owner through the configured connection. In the Auth0
+   dashboard, open that user's record and copy its **User ID** for the next
+   step. A Google login can use the
+   [Google Social Connection](https://developer.auth0.com/resources/labs/authentication/google-social-connection-to-login).
+   This path uses the agent's application and the user record you already have.
+
+An Auth0 Post-Login Action is optional. Use it if you also want Auth0 to
+refuse token issuance to other accounts for this application. Every MCP request
+passes the owner check in `vault-agent`, so a valid token issued to another
+user receives `403` and grants no vault access.
+
+### 3. Start The Server
+
+After [configuring a local vault](#2-configure-one-vault), put the OAuth settings
+in the server's private environment. Replace the example values with the
+issuer and `jwks_uri` from the authorization server's metadata, the owner ID
+from the dashboard and the OAuth client ID registered for the agent.
+
+```bash
+export VAULT_AGENT_MCP_OAUTH_ENABLED=true
+export VAULT_AGENT_MCP_OAUTH_RESOURCE='https://mcp.example.com/mcp'
+export VAULT_AGENT_MCP_OAUTH_ISSUER='https://auth.example.com/'
+export VAULT_AGENT_MCP_OAUTH_JWKS_URL='https://auth.example.com/.well-known/jwks.json'
+export VAULT_AGENT_MCP_OAUTH_SUBJECT='example-owner-id'
+export VAULT_AGENT_MCP_OAUTH_CLIENT_ID='example-agent-client-id'
+vault-agent serve --mcp-enabled
+```
+
+Writes also require `write.enabled` and distinct local read/admin keys.
+The agent receives write access through its OAuth scope. See
+[local write settings](#optional-local-mcp-file-changes) for review mode and
+key configuration.
+
+### 4. Check The Connection
+
+```bash
+curl -I https://mcp.example.com/mcp
+curl -fsS https://mcp.example.com/.well-known/oauth-protected-resource/mcp
+curl -I https://mcp.example.com/status
+```
+
+Expect `401` with a `WWW-Authenticate` header pointing to the metadata, a
+metadata response with the configured resource and issuer, and `404` for
+`/status`. In the agent, add the public MCP URL, sign in as the owner and try
+a search against a synthetic vault. Try a second account to confirm that it
+cannot use the vault. If login succeeds but MCP reports `403`, check the owner
+ID and registered client ID first. For `403 insufficient_scope`, check the
+scopes granted to the application and any API role assignments.
+
 ## pCloud Vault With Local Indexing
 
 Install the CLI using the [local install steps](#1-install). Start with a

@@ -1,6 +1,7 @@
 import type { AccessRole } from "@vault-agent/core/access";
 import type { Config } from "@vault-agent/core";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { loadOAuthAuthority, loadOAuthOwner } from "./oauth-owner.js";
 
 const READ_SCOPE = "vault:read";
 const WRITE_SCOPE = "vault:write";
@@ -13,7 +14,10 @@ export interface McpOAuthConfig {
   clientId: string;
 }
 
-export function loadMcpOAuthConfig(config: Config): McpOAuthConfig | undefined {
+export function loadMcpOAuthConfig(
+  config: Config,
+  configPath?: string,
+): McpOAuthConfig | undefined {
   const prefix = "VAULT_AGENT_MCP_OAUTH_";
   const enabled = process.env[`${prefix}ENABLED`];
   if (enabled === undefined || enabled === "false") return;
@@ -63,12 +67,20 @@ export function loadMcpOAuthConfig(config: Config): McpOAuthConfig | undefined {
       "CONFIG_INVALID: MCP OAuth resource must be a canonical URL for the MCP endpoint.",
     );
   }
-  httpsUrl("ISSUER");
+  const authority = loadOAuthAuthority();
+  const subject =
+    process.env[`${prefix}SUBJECT`] === undefined
+      ? loadOAuthOwner(authority, configPath)
+      : required("SUBJECT");
+  if (!subject) {
+    throw new Error(
+      `CONFIG_INVALID: Register an MCP OAuth owner or set ${prefix}SUBJECT.`,
+    );
+  }
   return {
     resource,
-    issuer: required("ISSUER"),
-    jwks: httpsUrl("JWKS_URL"),
-    subject: required("SUBJECT"),
+    ...authority,
+    subject,
     clientId: required("CLIENT_ID"),
   };
 }

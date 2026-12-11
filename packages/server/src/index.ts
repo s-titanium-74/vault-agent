@@ -57,14 +57,20 @@ export {
 };
 export type { PrepareServerAccessOptions, StartupIndexState };
 export { createMcpServer } from "./mcp/adapter.js";
+export {
+  loadOAuthAuthority,
+  loadOAuthOwner,
+  saveOAuthOwner,
+} from "./mcp/oauth-owner.js";
 export type { McpAdapterContext } from "./mcp/adapter.js";
 
 export async function createServer(
   appConfig: Config,
   mcpContext?: McpAdapterContext,
+  configPath?: string,
 ): Promise<ReturnType<typeof Fastify>> {
   validateServerAccessConfig(appConfig);
-  const oauth = loadMcpOAuthConfig(appConfig);
+  const oauth = loadMcpOAuthConfig(appConfig, configPath);
   if (oauth && !mcpContext) {
     throw new Error(
       "CONFIG_INVALID: MCP OAuth requires the MCP server context.",
@@ -285,12 +291,16 @@ export async function startServer(
       ? new EmbeddingProvider(preparedConfig)
       : null;
 
-  const app = await createServer(preparedConfig, {
-    store: appStore,
-    config: preparedConfig,
-    embeddingProvider: mcpEmbeddingProvider,
-    freshnessMachine,
-  });
+  const app = await createServer(
+    preparedConfig,
+    {
+      store: appStore,
+      config: preparedConfig,
+      embeddingProvider: mcpEmbeddingProvider,
+      freshnessMachine,
+    },
+    options.configPath,
+  );
 
   let watcher: VaultWatcher | null = null;
   if (preparedConfig.watch.enabled && !preparedConfig.vault.pcloud) {
