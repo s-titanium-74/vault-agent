@@ -173,6 +173,159 @@ Stdio MCP does not start the server. It uses the configured vault root and an
 existing usable local index, so start `vault-agent serve` once first or run
 `vault-agent index` before relying on stdio.
 
+## Remote MCP With OAuth
+
+Use this setup when an OAuth-capable Streamable HTTP MCP client needs to
+connect over the internet. Cloudflare Access handles OAuth and permits only
+the vault owner. Cloudflare Tunnel validates the Access JWT before passing
+traffic to nginx. nginx forwards only `/mcp` to the local `vault-agent` using a
+dedicated Vault API key. Same-machine agents can use the
+[local setup](#local-vault-with-automatic-indexing).
+
+### 1. Configure Access And Tunnel
+
+1. Choose a dedicated hostname, such as `mcp.example.com`. Create a self-hosted
+   Cloudflare Access application for the hostname. Add an **Allow** policy
+   that names only the owner in the chosen identity provider.
+2. Under **Advanced settings**, enable **Managed OAuth**. For dynamic client
+   registration, enable it and add the exact redirect URI supplied by the
+   agent to **Allowed redirect URIs**. Cloudflare serves the OAuth discovery
+   and registration endpoints. [Cloudflare Managed OAuth settings](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)
+3. Create a remotely managed Cloudflare Tunnel and route the hostname to
+   `http://mcp-proxy:8080` on the private connector network. Enable
+   **Protect with Access** on that route and use the team name and audience
+   tag of the same Access application. This makes `cloudflared` verify the
+   signed Access JWT before nginx can add the Vault credential.
+   [Tunnel origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access)
+
+### 2. Run The Private Origin
+
+Start with a synthetic, read-only vault. Run the following from a local
+directory with a `synthetic-vault/` folder. The repository's
+[example vault](../examples/synthetic-vault) provides sample notes. Set the
+following variables in the shell and load the
+[tunnel token](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/)
+as `TUNNEL_TOKEN` from private storage before starting Compose.
+
+```bash
+export VAULT_AGENT_READ_KEY="$(openssl rand -hex 32)"
+export VAULT_AGENT_ADMIN_KEY="$(openssl rand -hex 32)"
+export VAULT_MCP_PROXY_KEY="$VAULT_AGENT_READ_KEY"
+```
+
+Keep these keys in a private environment or local secret store. Give nginx
+only the key it uses to forward MCP requests. The admin key stays with the
+Vault server.
+Save the following as `compose.yaml`:
+
+```yaml
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?Set the private Tunnel token}
+    networks: [connector]
+  mcp-proxy:
+    image: nginx:stable-alpine
+    environment:
+      VAULT_MCP_PROXY_KEY: ${VAULT_MCP_PROXY_KEY:?Set the proxy API key}
+    volumes:
+      - ./mcp.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks: [connector, vault]
+  vault-agent:
+    image: namka0703/vault-agent:0.2.7
+    command: ["serve", "--host", "0.0.0.0", "--mcp-enabled"]
+    environment:
+      VAULT_AGENT_VAULT_ROOT: /data/vault
+      VAULT_AGENT_READ_KEY: ${VAULT_AGENT_READ_KEY:?Set the Vault read key}
+      VAULT_AGENT_ADMIN_KEY: ${VAULT_AGENT_ADMIN_KEY:?Set the Vault admin key}
+    volumes:
+      - ./synthetic-vault:/data/vault:ro
+      - vault-index:/data/index
+    networks: [vault]
+
+networks:
+  connector: {}
+  vault:
+    internal: true
+
+volumes:
+  vault-index:
+```
+
+Save the following as `mcp.conf.template`. The nginx image substitutes the
+proxy key at startup. Use a key generated as shown above so its characters
+are safe to substitute into the nginx header value.
+
+```nginx
+server {
+    listen 8080;
+    access_log off;
+
+    location = /mcp {
+        client_max_body_size 32m;
+        proxy_pass http://vault-agent:8787/mcp;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Authorization "Bearer ${VAULT_MCP_PROXY_KEY}";
+        proxy_set_header Cf-Access-Jwt-Assertion "";
+        proxy_set_header Cookie "";
+        add_header Cache-Control no-store always;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+Run `docker compose up -d` after securing the Tunnel route. Keep the proxy
+and Vault ports unpublished and the two networks dedicated to these services.
+The Vault server binds to its container interfaces for nginx to reach it.
+
+### 3. Connect An Agent
+
+1. Add `https://mcp.example.com/mcp` as a Streamable HTTP MCP server in the
+   agent and sign in to Cloudflare Access as the owner. Registration and
+   callback settings depend on the agent.
+2. If Gemini Web reports **Automatic registration with this server failed**,
+   use **Copy redirect URI** in Gemini and allow that exact URI in Access.
+   Read `resource_metadata` from the unauthenticated MCP response's
+   `WWW-Authenticate` header and follow it to the authorization server
+   metadata. POST the client metadata to the advertised `registration_endpoint`
+   using the copied URI in `redirect_uris`, the advertised resource, and a
+   confidential client authentication method supported by Gemini and Access.
+   After a `201` response, enter the issued Client ID and Client Secret in
+   Gemini's manual OAuth fields and finish signing in. Keep the returned
+   credentials private. [Cloudflare OAuth discovery and registration](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/)
+3. If Gemini reports a duplicate custom app name when saving, use a unique
+   name. Confirm initialization, list tools, search the synthetic vault and
+   retrieve an explicitly selected note or chunk.
+
+### 4. Check The Access Boundary
+
+Request the public MCP URL without credentials and check for a `401` whose
+`WWW-Authenticate` header advertises a resource metadata URL. Check that
+the advertised metadata is accessible. Try signing in with another identity
+and confirm it cannot use MCP. With an authenticated owner session, verify that
+the same hostname returns `404` for `/status`, `/health`, and `/sync/webhook`.
+After the access token expires, confirm the agent can use MCP again through
+refresh without a new sign-in.
+
+To test writes, generate a separate `VAULT_AGENT_READWRITE_KEY` and pass it
+to the Vault container. Set `VAULT_AGENT_WRITE_ENABLED` to `true` and
+`VAULT_AGENT_WRITE_MODE` to `review` there, make the synthetic vault mount
+writable, and set `VAULT_MCP_PROXY_KEY` to the read/write key. Recreate the
+containers and reconnect the agent. Verify `preview_changes` followed by
+`apply_changes`. The proxy keeps using the read key until you opt in to this
+setup. [Local write settings](#optional-local-mcp-file-changes)
+
+The connection and manual registration workaround were exercised with Gemini
+Web in [#97](https://github.com/s-titanium-74/vault-agent/issues/97). Check that
+record for the remaining live verification items.
+
 ## pCloud Vault With Local Indexing
 
 Install the CLI using the [local install steps](#1-install). Start with a
