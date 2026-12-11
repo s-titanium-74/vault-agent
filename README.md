@@ -151,6 +151,8 @@ Most commands support `--json` for machine-readable output.
 
 - [Setup guide](docs/setup-guide.md): detailed local, Docker, MCP, sync,
   configuration, and embedding setup.
+- [Remote MCP with OAuth](docs/setup-guide.md#remote-mcp-with-oauth): connect
+  an OAuth-capable agent over HTTPS.
 - [Product plan](docs/product-plan.md): goals, non-goals, architecture, and
   roadmap.
 - [Phase 1 requirements](docs/phases/phase-1-retrieval-foundation/requirements.md)

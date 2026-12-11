@@ -6,6 +6,7 @@ import os from "node:os";
 import { once } from "node:events";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import {
   DEFAULT_CONFIG,
   IndexStore,
@@ -144,6 +145,7 @@ describe("local MCP file changes", () => {
     params: Record<string, unknown>,
     token = adminKey,
     session?: string,
+    protocolVersion = "2025-03-26",
   ) {
     return app!.inject({
       method: "POST",
@@ -151,7 +153,7 @@ describe("local MCP file changes", () => {
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        "mcp-protocol-version": "2025-03-26",
+        "mcp-protocol-version": protocolVersion,
         authorization: `Bearer ${token}`,
         ...(session ? { "mcp-session-id": session } : {}),
       },
@@ -171,6 +173,187 @@ describe("local MCP file changes", () => {
     expect(result.statusCode).toBe(200);
     return String(result.headers["mcp-session-id"]);
   }
+
+  it("authenticates the OAuth owner on every request and grants only scoped MCP writes", async () => {
+    const protocol = "2025-11-25";
+    const resource = "https://mcp.example.test/mcp";
+    const issuer = "https://auth.example.test/";
+    const jwks = `${issuer}jwks`;
+    const subject = "synthetic-owner";
+    const clientId = "synthetic-mcp-client";
+    const metadataPath = "/.well-known/oauth-protected-resource/mcp";
+    const { publicKey, privateKey } = await generateKeyPair("RS256", {
+      extractable: true,
+    });
+    const key = await exportJWK(publicKey);
+    const token = (claims: JWTPayload = {}) =>
+      new SignJWT({
+        iss: issuer,
+        aud: resource,
+        sub: subject,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        azp: clientId,
+        scope: "vault:read vault:write",
+        ...claims,
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "synthetic" })
+        .sign(privateKey);
+
+    for (const [key, value] of Object.entries({
+      ENABLED: "true",
+      RESOURCE: resource,
+      ISSUER: issuer,
+      JWKS_URL: jwks,
+      SUBJECT: subject,
+      CLIENT_ID: clientId,
+    })) {
+      vi.stubEnv(`VAULT_AGENT_MCP_OAUTH_${key}`, value);
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL) => {
+        expect(url.toString()).toBe(jwks);
+        return Response.json({ keys: [{ ...key, kid: "synthetic" }] });
+      }),
+    );
+
+    try {
+      await http();
+      const discovery = await app!.inject({ method: "GET", url: metadataPath });
+      expect(discovery.statusCode).toBe(200);
+      expect(discovery.json()).toMatchObject({
+        resource,
+        authorization_servers: [issuer],
+      });
+      const unauthenticated = await app!.inject({
+        method: "POST",
+        url: "/mcp",
+        payload: "invalid JSON",
+      });
+      expect(unauthenticated.statusCode).toBe(401);
+      expect(unauthenticated.headers["www-authenticate"]).toContain(
+        `resource_metadata="https://mcp.example.test${metadataPath}"`,
+      );
+
+      const unauthenticatedHead = await app!.inject({
+        method: "HEAD",
+        url: "/mcp",
+      });
+      expect(unauthenticatedHead.statusCode).toBe(401);
+      expect(unauthenticatedHead.headers["www-authenticate"]).toBe(
+        unauthenticated.headers["www-authenticate"],
+      );
+      expect(unauthenticatedHead.headers["cache-control"]).toBe("no-store");
+      expect(unauthenticatedHead.body).toBe("");
+
+      const writeToken = await token();
+      const authenticatedHead = await app!.inject({
+        method: "HEAD",
+        url: "/mcp",
+        headers: { authorization: `Bearer ${writeToken}` },
+      });
+      expect(authenticatedHead.statusCode).toBe(405);
+      expect(authenticatedHead.headers["allow"]).toBe("POST, DELETE");
+      expect(authenticatedHead.body).toBe("");
+
+      const [header, payload, signature] = writeToken.split(".");
+      const forgedToken = `${header}.${payload}.${signature![0] === "A" ? "B" : "A"}${signature!.slice(1)}`;
+      const readToken = await token({ scope: "vault:read" });
+      const init = await request(
+        "initialize",
+        {
+          protocolVersion: protocol,
+          capabilities: {},
+          clientInfo: { name: "synthetic", version: "1" },
+        },
+        writeToken,
+        undefined,
+        protocol,
+      );
+      expect(init.statusCode).toBe(200);
+      expect(init.headers["cache-control"]).toBe("no-store");
+      expect(rpc(init).result.protocolVersion).toBe(protocol);
+      const id = String(init.headers["mcp-session-id"]);
+
+      for (const [credential, status] of [
+        [await token({ exp: 1 }), 401],
+        [await token({ aud: "https://other.example.test/mcp" }), 401],
+        [await token({ iss: "https://other.example.test/" }), 401],
+        [forgedToken, 401],
+        [await token({ sub: "another-user" }), 403],
+        [await token({ azp: "another-client" }), 403],
+        [await token({ scope: "profile" }), 403],
+        [readToken, 403],
+        [adminKey, 401],
+      ] as const) {
+        const denied = await request(
+          "tools/list",
+          {},
+          credential,
+          id,
+          protocol,
+        );
+        expect(denied.statusCode).toBe(status);
+      }
+
+      const readId = await session(readToken);
+      const readList = await request("tools/list", {}, readToken, readId);
+      expect(
+        rpc(readList).result.tools.map((tool: { name: string }) => tool.name),
+      ).not.toContain("apply_changes");
+      const deniedWrite = await request(
+        "tools/call",
+        { name: "apply_changes", arguments: {} },
+        readToken,
+        readId,
+      );
+      expect(deniedWrite.statusCode).toBe(403);
+      expect(deniedWrite.headers["www-authenticate"]).toContain(
+        'error="insufficient_scope"',
+      );
+
+      const operations = [create("OAuth.md")];
+      const preview = await request(
+        "tools/call",
+        { name: "preview_changes", arguments: { operations } },
+        writeToken,
+        id,
+        protocol,
+      );
+      const plan = unpack(rpc(preview).result);
+      const refreshed = await token({ jti: "refreshed" });
+      const applied = await request(
+        "tools/call",
+        {
+          name: "apply_changes",
+          arguments: {
+            operations,
+            operation_id: plan.operation_id,
+            preview_binding: plan.preview_binding,
+          },
+        },
+        refreshed,
+        id,
+        protocol,
+      );
+      expect(unpack(rpc(applied).result).results[0].status).toBe("applied");
+      expect(
+        fs.readFileSync(path.join(config.vault.root, "OAuth.md"), "utf8"),
+      ).toContain("Synthetic");
+      expect(
+        (
+          await app!.inject({
+            method: "GET",
+            url: "/status",
+            headers: { authorization: `Bearer ${writeToken}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("uses guidance versions for patch/replace and rejects stale previews and applies", async () => {
     const path = "AGENTS.md";

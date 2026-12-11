@@ -78,7 +78,10 @@ export function setMcpToolTimeoutMs(ms: number): void {
 
 const NOTE_ID_PATTERN = /^[0-9a-f]{32}$/;
 
-export function createMcpServer(context: McpAdapterContext): Server {
+export function createMcpServer(
+  context: McpAdapterContext,
+  protocolVersion = LATEST_PROTOCOL_VERSION,
+): Server {
   const owned =
     context.config.write?.enabled && !context.mutations
       ? new LocalMutationRuntime(context.config, context.freshnessMachine)
@@ -113,12 +116,12 @@ export function createMcpServer(context: McpAdapterContext): Server {
         }>;
       }
     )._oninitialize(request);
-    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(
-      requestedVersion,
-    )
-      ? requestedVersion
-      : LATEST_PROTOCOL_VERSION;
-    return { ...sdkResult, protocolVersion };
+    return {
+      ...sdkResult,
+      protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
+        : protocolVersion,
+    };
   });
 
   const mayWrite = (auth?: { scopes: string[] }) =>

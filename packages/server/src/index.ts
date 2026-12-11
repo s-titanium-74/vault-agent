@@ -4,7 +4,7 @@ import { LocalMutationError } from "@vault-agent/core/local";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import {
   Config,
@@ -41,6 +41,7 @@ import { getAppState, initApp, resetApp } from "./state.js";
 import { createMcpServer, McpAdapterContext } from "./mcp/adapter.js";
 import { registerMcpStreamableHttpRoute } from "./mcp/streamable-http.js";
 import { LocalMutationRuntime } from "./mcp/mutations.js";
+import { loadMcpOAuthConfig } from "./mcp/oauth.js";
 
 declare module "fastify" {
   interface FastifyInstance {
@@ -56,13 +57,25 @@ export {
 };
 export type { PrepareServerAccessOptions, StartupIndexState };
 export { createMcpServer } from "./mcp/adapter.js";
+export {
+  loadOAuthAuthority,
+  loadOAuthOwner,
+  saveOAuthOwner,
+} from "./mcp/oauth-owner.js";
 export type { McpAdapterContext } from "./mcp/adapter.js";
 
 export async function createServer(
   appConfig: Config,
   mcpContext?: McpAdapterContext,
+  configPath?: string,
 ): Promise<ReturnType<typeof Fastify>> {
   validateServerAccessConfig(appConfig);
+  const oauth = loadMcpOAuthConfig(appConfig, configPath);
+  if (oauth && !mcpContext) {
+    throw new Error(
+      "CONFIG_INVALID: MCP OAuth requires the MCP server context.",
+    );
+  }
 
   if (appConfig.cors.enabled) {
     if (appConfig.cors.allowedOrigins.length === 0) {
@@ -76,6 +89,14 @@ export async function createServer(
   const app = Fastify({
     logger: {
       level: appConfig.server.logLevel,
+      ...(oauth && {
+        serializers: {
+          req: (request: FastifyRequest) => ({
+            method: request.method,
+            url: request.url.split("?", 1)[0],
+          }),
+        },
+      }),
     },
     bodyLimit: 64 * 1024,
   });
@@ -154,9 +175,17 @@ export async function createServer(
       new URL(request.url, "http://localhost").pathname;
     if (pathname === "/sync/webhook" && request.method === "POST") return;
     if (
+      oauth &&
+      ["GET", "HEAD"].includes(request.method) &&
+      pathname ===
+        `/.well-known/oauth-protected-resource${oauth.resource.pathname}`
+    )
+      return;
+    if (
       appConfig.mcp.enabled &&
       mcpContext &&
-      ["GET", "POST", "DELETE"].includes(request.method) &&
+      (["GET", "POST", "DELETE"].includes(request.method) ||
+        (oauth && request.method === "HEAD")) &&
       pathname === appConfig.mcp.http.endpoint
     )
       return;
@@ -194,7 +223,11 @@ export async function createServer(
     registerMcpStreamableHttpRoute(app, {
       endpoint: appConfig.mcp.http.endpoint,
       createMcpServer: () =>
-        createMcpServer({ ...mcpContext, config: appConfig, mutations }),
+        createMcpServer(
+          { ...mcpContext, config: appConfig, mutations },
+          oauth ? "2025-11-25" : undefined,
+        ),
+      oauth,
       apiKey: appConfig.server.apiKey,
       credentials: () => localAccessCredentials(appConfig.server) ?? undefined,
       writesEnabled: !!appConfig.write?.enabled,
@@ -258,12 +291,16 @@ export async function startServer(
       ? new EmbeddingProvider(preparedConfig)
       : null;
 
-  const app = await createServer(preparedConfig, {
-    store: appStore,
-    config: preparedConfig,
-    embeddingProvider: mcpEmbeddingProvider,
-    freshnessMachine,
-  });
+  const app = await createServer(
+    preparedConfig,
+    {
+      store: appStore,
+      config: preparedConfig,
+      embeddingProvider: mcpEmbeddingProvider,
+      freshnessMachine,
+    },
+    options.configPath,
+  );
 
   let watcher: VaultWatcher | null = null;
   if (preparedConfig.watch.enabled && !preparedConfig.vault.pcloud) {
