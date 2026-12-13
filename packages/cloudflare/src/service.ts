@@ -25,6 +25,15 @@ import {
   mutationSuppression,
 } from "./mutation-state.js";
 import { readMutationSource } from "./mutations.js";
+import {
+  isOrientationOperation,
+  readPCloudOrientation,
+} from "./pcloud-orientation.js";
+import {
+  isLinkGraphOperation,
+  readPCloudLinkGraph,
+} from "./pcloud-link-reports.js";
+import { readPCloudProfile } from "./pcloud-profile.js";
 
 const compatibility = { stale: false, incompatible: false, details: "" };
 function detectionFreshness(
@@ -239,14 +248,21 @@ export class RetrievalService {
       vectors: this.vectors,
     };
   }
-  async aggregate(detection: Awaited<ReturnType<typeof detectionStatus>>) {
+  private aggregateContext(
+    detection: Awaited<ReturnType<typeof detectionStatus>>,
+  ) {
     return {
-      store: await this.metadata.aggregate(),
       compatibility,
       config: this.settings,
       freshnessMachine: new core.FreshnessMachine(
         detectionFreshness(detection),
       ),
+    };
+  }
+  async aggregate(detection: Awaited<ReturnType<typeof detectionStatus>>) {
+    return {
+      ...this.aggregateContext(detection),
+      store: await this.metadata.aggregate(),
     };
   }
   async invoke(
@@ -635,6 +651,74 @@ export class RetrievalService {
           )
           .map((e) => this.guidance(e)),
       };
+    } else if (isPCloud(this.env) && isOrientationOperation(operation)) {
+      const params =
+        operation === "vault_overview"
+          ? {}
+          : parse(
+              operation === "vault_tree"
+                ? core.treeQuerySchema
+                : operation === "vault_tags"
+                  ? core.tagsQuerySchema
+                  : core.facetsQuerySchema,
+              args,
+            );
+      const result = await readPCloudOrientation(
+        this.metadata,
+        operation,
+        params,
+        this.aggregateContext(detection),
+      );
+      data = result.data;
+      warnings = result.warnings;
+    } else if (isPCloud(this.env) && isLinkGraphOperation(operation)) {
+      const request: core.LinkGraphRequest =
+        operation === "vault_links" || operation === "vault_backlinks"
+          ? { operation, noteId: parse(getSchema, args).noteId }
+          : {
+              operation,
+              params: parse(
+                operation === "vault_link_summary"
+                  ? core.linkSummaryQuerySchema
+                  : core.linkLimitQuerySchema,
+                args,
+              ),
+            };
+      const result = await readPCloudLinkGraph(this.metadata, request, {
+        ...this.aggregateContext(detection),
+        store: { getManifest: () => this.metadata.manifest },
+      });
+      data = result.data;
+      warnings = result.warnings;
+    } else if (
+      operation === "vault_metadata_profile" ||
+      operation === "vault_style_profile"
+    ) {
+      const p = parse(core.profileQuerySchema, args);
+      const params: core.ProfileParams = {
+        limit: p.limit,
+        pathPrefix: p.pathPrefix,
+        noteIds: p.noteId,
+        exampleSelection: p.exampleSelection,
+        filters: {
+          tags: p.tag,
+          frontmatter: { type: p.frontmatterType, status: p.frontmatterStatus },
+        },
+      };
+      const result = isPCloud(this.env)
+        ? await readPCloudProfile(
+            this.metadata,
+            operation,
+            params,
+            this.aggregateContext(detection),
+          )
+        : await this.aggregate(detection).then((ctx) =>
+            operation === "vault_metadata_profile"
+              ? core.getMetadataProfile(ctx, params)
+              : core.getStyleProfile(ctx, params),
+          );
+      data = result.data;
+      warnings = result.warnings;
     } else {
       const ctx = await this.aggregate(detection);
       let result: { data: unknown; warnings: core.WarningItem[] };
@@ -678,28 +762,6 @@ export class RetrievalService {
             parse(core.linkSummaryQuerySchema, args),
           );
           break;
-        case "vault_metadata_profile":
-        case "vault_style_profile": {
-          const p = parse(core.profileQuerySchema, args);
-          const params = {
-            limit: p.limit,
-            pathPrefix: p.pathPrefix,
-            noteIds: p.noteId,
-            exampleSelection: p.exampleSelection,
-            filters: {
-              tags: p.tag,
-              frontmatter: {
-                type: p.frontmatterType,
-                status: p.frontmatterStatus,
-              },
-            },
-          };
-          result =
-            operation === "vault_metadata_profile"
-              ? core.getMetadataProfile(ctx, params)
-              : core.getStyleProfile(ctx, params);
-          break;
-        }
         default:
           throw new CloudError("CAPABILITY_UNSUPPORTED", 501);
       }

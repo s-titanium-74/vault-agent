@@ -448,35 +448,43 @@ export function createWikilinkResolver(
     }
   }
 
-  return (link: WikilinkInfo, sourcePath?: string): WikilinkInfo => {
-    if (link.kind === "markdown" && link.targetPath) {
-      const targetPath = resolveMarkdownTargetPath(link.targetPath, sourcePath);
-      if (targetPath) {
-        const noteId = noteIdFromPath(targetPath);
-        if (knownNoteIds.has(noteId)) {
-          return { ...link, targetPath, resolved: noteId };
-        }
-      }
-    }
+  return (link: WikilinkInfo, sourcePath?: string): WikilinkInfo =>
+    resolveIndexedWikilink(
+      link,
+      sourcePath,
+      (path) => {
+        const noteId = noteIdFromPath(path);
+        return knownNoteIds.has(noteId) ? noteId : undefined;
+      },
+      (target) => [
+        ...(fileNameMap.get(target) ?? []),
+        ...(titleMap.get(target) ?? []),
+        ...(aliasMap.get(target) ?? []),
+      ],
+    );
+}
 
-    const target = link.target;
-    const candidates = new Set<string>();
+export function indexedWikilinkPath(link: WikilinkInfo, sourcePath?: string) {
+  return link.kind === "markdown" && link.targetPath
+    ? resolveMarkdownTargetPath(link.targetPath, sourcePath)
+    : null;
+}
 
-    for (const noteId of fileNameMap.get(target) ?? []) {
-      candidates.add(noteId);
-    }
-    for (const noteId of titleMap.get(target) ?? []) {
-      candidates.add(noteId);
-    }
-    for (const noteId of aliasMap.get(target) ?? []) {
-      candidates.add(noteId);
-    }
-
-    if (candidates.size === 1) {
-      return { ...link, resolved: Array.from(candidates)[0]! };
-    }
-
-    return { ...link, resolved: null };
+export function resolveIndexedWikilink(
+  link: WikilinkInfo,
+  sourcePath: string | undefined,
+  noteIdFromPath: (path: string) => string | undefined,
+  noteIdsFromName: (name: string) => Iterable<string>,
+): WikilinkInfo {
+  const targetPath = indexedWikilinkPath(link, sourcePath);
+  if (targetPath) {
+    const noteId = noteIdFromPath(targetPath);
+    if (noteId !== undefined) return { ...link, targetPath, resolved: noteId };
+  }
+  const candidates = new Set(noteIdsFromName(link.target));
+  return {
+    ...link,
+    resolved: candidates.size === 1 ? [...candidates][0]! : null,
   };
 }
 

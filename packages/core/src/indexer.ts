@@ -11,6 +11,7 @@ import path from "node:path";
 
 export interface IndexOptions {
   requireEmbeddings?: boolean;
+  pcloudPoll?: boolean;
 }
 
 export async function indexVault(
@@ -33,6 +34,7 @@ export async function indexVault(
       return await updateLocalIndex(store, config, {
         vaultIdentity: vid,
         requireEmbeddings: options?.requireEmbeddings,
+        pcloudPoll: options?.pcloudPoll,
       });
     } finally {
       store.close();

@@ -41,28 +41,13 @@ export function mutationPath(env: Env, path: string) {
 /** Index membership never overrides a pending mutation, tombstone or newer generation. */
 export async function mutationSuppression(env: Env, store: string) {
   const rows = await env.DB.prepare(
-    "SELECT m.path,m.state,m.digest,m.object_version,s.digest AS indexed_digest,o.object_version AS indexed_version FROM r2_mutation_paths m JOIN sources s ON s.path=m.path AND s.revision=? LEFT JOIN source_observations o ON o.revision=s.revision AND o.path=s.path LIMIT 501",
+    `SELECT m.path FROM r2_mutation_paths m JOIN sources s ON s.path=m.path AND s.revision=?
+     LEFT JOIN source_observations o ON o.revision=s.revision AND o.path=s.path
+     WHERE m.state<>'saved' OR m.digest IS NOT s.digest OR (? AND m.object_version IS NOT o.object_version) LIMIT 501`,
   )
-    .bind(store)
-    .all<{
-      path: string;
-      state: string;
-      digest: string | null;
-      object_version: string | null;
-      indexed_digest: string;
-      indexed_version: string | null;
-    }>();
+    .bind(store, env.SOURCE_PROVIDER === "pcloud" ? 0 : 1)
+    .all<{ path: string }>();
   if (rows.results.length > 500)
     throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-  return new Set(
-    rows.results
-      .filter(
-        (r) =>
-          r.state !== "saved" ||
-          r.digest !== r.indexed_digest ||
-          (env.SOURCE_PROVIDER !== "pcloud" &&
-            r.object_version !== r.indexed_version),
-      )
-      .map((r) => r.path),
-  );
+  return new Set(rows.results.map((r) => r.path));
 }

@@ -85,6 +85,9 @@ export async function stageDeltaFile(
         );
         if (prepared.action !== "upsert")
           throw new CloudError("INDEX_INCOMPATIBLE", 409);
+        if (isPCloud(env))
+          prepared.note.profile_attachment_count =
+            core.profileAttachmentReferenceCount(prepared.note);
         if (
           jsonBytes(prepared.note) > 262144 ||
           prepared.chunks.some((c) => jsonBytes(c) > 262144) ||
@@ -119,6 +122,138 @@ export async function stageDeltaFile(
 }
 export const jsonBytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value)).length;
+
+export type DeltaFtsWrites = {
+  delete(id: string, removed: boolean): D1PreparedStatement[];
+  insert(
+    id: string,
+    lexicalText: string,
+    replacing: boolean,
+  ): D1PreparedStatement[];
+};
+
+export async function prepareDeltaChunkWrites(
+  env: Env,
+  job: string,
+  store: string,
+  manifest: core.IndexManifest,
+  semantic: boolean,
+  previous: readonly core.IndexRow[],
+  delta: ReturnType<typeof core.prepareIndexDelta>,
+  fts: DeltaFtsWrites = {
+    delete: (id) => [
+      env.DB.prepare(`DELETE FROM ${ftsName(store)} WHERE chunk_id=?`).bind(id),
+    ],
+    insert: (id, text) => [
+      env.DB.prepare(
+        `INSERT INTO ${ftsName(store)}(chunk_id,lexical_text) VALUES(?,?)`,
+      ).bind(id, text),
+    ],
+  },
+) {
+  const statements: D1PreparedStatement[] = [];
+  let grams = 0;
+  const lexicalInserts: D1PreparedStatement[] = [];
+  const vectors = new VectorizeStore(
+    env.VECTORS,
+    new D1MetadataStore(
+      env.DB,
+      env.VAULT_ID,
+      store,
+      manifest,
+      config(env).allowed,
+      true,
+    ),
+    env.EMBEDDING_MODEL_REVISION,
+  );
+  // Only rows with changed lexical input need FTS/gram writes.
+  const priorChunks = new Map(previous.map((r) => [String(r.chunk_id), r]));
+  const changedChunks = [...delta.removals, ...delta.upserts];
+  const work =
+    semantic && changedChunks.length
+      ? new Map(
+          (
+            await env.DB.prepare(
+              "SELECT chunk_id,vector_id FROM vector_work WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
+            )
+              .bind(
+                store,
+                JSON.stringify(changedChunks.map((row) => row.chunk_id)),
+              )
+              .all<{ chunk_id: string; vector_id: string }>()
+          ).results.map((row) => [row.chunk_id, row.vector_id]),
+        )
+      : new Map<string, string>();
+  for (const c of changedChunks) {
+    const id = String(c.chunk_id),
+      old = priorChunks.get(id);
+    const removed = delta.removals.includes(c);
+    if (removed || old?.lexical_text !== c.lexical_text) {
+      statements.push(
+        ...fts.delete(id, removed),
+        env.DB.prepare(
+          "DELETE FROM grams WHERE revision=? AND chunk_id=?",
+        ).bind(store, id),
+      );
+      if (!removed) {
+        const terms = core.textToTrigrams(String(c.lexical_text));
+        grams += terms.length;
+        lexicalInserts.push(
+          ...fts.insert(id, String(c.lexical_text), !!old),
+          env.DB.prepare(
+            "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
+          ).bind(store, id, JSON.stringify(terms)),
+        );
+      }
+    }
+    if (
+      semantic &&
+      (removed ||
+        !old ||
+        old.embedding_input_text !== c.embedding_input_text ||
+        old.content_hash !== c.content_hash)
+    ) {
+      if (old)
+        statements.push(
+          env.DB.prepare(
+            "INSERT OR REPLACE INTO retired_vectors VALUES(?,?)",
+          ).bind(work.get(id) ?? (await vectors.id(id)), Date.now()),
+        );
+      statements.push(
+        env.DB.prepare(
+          "DELETE FROM ingestion_vectors WHERE revision=? AND chunk_id=?",
+        ).bind(store, id),
+        env.DB.prepare(
+          "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
+        ).bind(store, id),
+      );
+      if (!removed) {
+        const key = await core.embeddingInputKey(
+          descriptor(env.EMBEDDING_MODEL_REVISION),
+          String(c.embedding_input_text),
+        );
+        statements.push(
+          env.DB.prepare(
+            "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'pending')",
+          ).bind(
+            store,
+            id,
+            key,
+            c.content_hash,
+            await vectors.id(id, key, job),
+          ),
+        );
+      }
+    }
+    if (removed)
+      statements.push(
+        env.DB.prepare(
+          "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
+        ).bind(store, id),
+      );
+  }
+  return { statements, lexicalInserts, grams };
+}
 
 /** Read staged inputs, build shared row deltas, then return a bounded publication batch. */
 export async function prepareDeltaCommit(
@@ -205,103 +340,23 @@ export async function prepareDeltaCommit(
     targetChunks.length > 2000 ||
     entries.size > 500 ||
     indexedBytes > 16 * 1024 * 1024
-  )
+  ) {
+    if (isPCloud(env))
+      return { fits: false, statements: [], changedNotes: 0, changedChunks: 0 };
     throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+  }
   manifest.noteCount = linked.length;
   manifest.chunkCount = targetChunks.length;
-  const statements: D1PreparedStatement[] = [];
-  let grams = 0,
-    bytes = 0;
-  const lexicalInserts: D1PreparedStatement[] = [];
-  const vectors = new VectorizeStore(
-    env.VECTORS,
-    new D1MetadataStore(
-      env.DB,
-      env.VAULT_ID,
-      store,
-      manifest,
-      config(env).allowed,
-      true,
-    ),
-    env.EMBEDDING_MODEL_REVISION,
+  const { statements, lexicalInserts, grams } = await prepareDeltaChunkWrites(
+    env,
+    job,
+    store,
+    manifest,
+    semantic,
+    beforeChunks,
+    cd,
   );
-  // Only rows with changed lexical input need FTS/gram writes.
-  const priorChunks = new Map(beforeChunks.map((r) => [String(r.chunk_id), r]));
-  for (const c of [...cd.removals, ...cd.upserts]) {
-    const id = String(c.chunk_id),
-      old = priorChunks.get(id);
-    const removed = cd.removals.includes(c);
-    if (removed || old?.lexical_text !== c.lexical_text) {
-      statements.push(
-        env.DB.prepare(`DELETE FROM fts_${store} WHERE chunk_id=?`).bind(id),
-        env.DB.prepare(
-          "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-      );
-      if (!removed) {
-        const terms = core.textToTrigrams(String(c.lexical_text));
-        grams += terms.length;
-        lexicalInserts.push(
-          env.DB.prepare(
-            `INSERT INTO fts_${store}(chunk_id,lexical_text) VALUES(?,?)`,
-          ).bind(id, c.lexical_text),
-          env.DB.prepare(
-            "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-          ).bind(store, id, JSON.stringify(terms)),
-        );
-      }
-    }
-    if (
-      semantic &&
-      (removed ||
-        !old ||
-        old.embedding_input_text !== c.embedding_input_text ||
-        old.content_hash !== c.content_hash)
-    ) {
-      const work = await env.DB.prepare(
-        "SELECT vector_id FROM vector_work WHERE revision=? AND chunk_id=?",
-      )
-        .bind(store, id)
-        .first<{ vector_id: string }>();
-      if (old)
-        statements.push(
-          env.DB.prepare(
-            "INSERT OR REPLACE INTO retired_vectors VALUES(?,?)",
-          ).bind(work?.vector_id ?? (await vectors.id(id)), Date.now()),
-        );
-      statements.push(
-        env.DB.prepare(
-          "DELETE FROM ingestion_vectors WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-        env.DB.prepare(
-          "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-      );
-      if (!removed) {
-        const key = await core.embeddingInputKey(
-          descriptor(env.EMBEDDING_MODEL_REVISION),
-          String(c.embedding_input_text),
-        );
-        statements.push(
-          env.DB.prepare(
-            "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'pending')",
-          ).bind(
-            store,
-            id,
-            key,
-            c.content_hash,
-            await vectors.id(id, key, job),
-          ),
-        );
-      }
-    }
-    if (removed)
-      statements.push(
-        env.DB.prepare(
-          "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-      );
-  }
+  let bytes = 0;
   for (const n of nd.removals)
     statements.push(
       env.DB.prepare("DELETE FROM notes WHERE revision=? AND note_id=?").bind(

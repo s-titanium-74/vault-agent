@@ -101,18 +101,19 @@ export class VectorizeStore implements VectorStore {
     )
       throw new EmbeddingProviderError("Cloud vectors are unavailable.");
     const { generation, namespace } = await this.identity();
+    const candidateLimit = filters ? 100 : Math.min(100, limit);
     this.operations.counts.vectorQueries++;
     const response = await this.operations.run(() =>
       this.index!.query(vector, {
         namespace,
-        topK: Math.min(100, Math.max(1, limit)),
+        topK: candidateLimit,
         returnValues: false,
         returnMetadata: "none",
       }),
     );
     if (!response || !Array.isArray(response.matches))
       throw new EmbeddingProviderError("Invalid vector response.");
-    const matches = response.matches.slice(0, Math.min(100, limit));
+    const matches = response.matches.slice(0, candidateLimit);
     this.operations.counts.vectorCandidates += matches.length;
     if (!matches.length) return [];
     const records = await this.operations.run(() =>
@@ -121,58 +122,58 @@ export class VectorizeStore implements VectorStore {
     if (!Array.isArray(records))
       throw new EmbeddingProviderError("Invalid vector response.");
     const byId = new Map(records.map((record) => [record.id, record]));
-    const results: { chunk_id: string; distance: number }[] = [];
-    const seen = new Set<string>();
-    for (const match of matches) {
+    const eligible = matches.flatMap((match) => {
       const record = byId.get(match.id);
       const meta = record?.metadata;
-      const work =
-        this.metadata.incremental && typeof meta?.chunkId === "string"
-          ? await this.metadata.db
-              .prepare(
-                "SELECT vector_id,input_key FROM vector_work WHERE revision=? AND chunk_id=?",
-              )
-              .bind(this.metadata.revision, meta.chunkId)
-              .first<{ vector_id: string; input_key: string }>()
-          : null;
       if (
-        !record ||
-        record.namespace !== namespace ||
+        record?.namespace !== namespace ||
         meta?.generation !== generation ||
         typeof meta.chunkId !== "string" ||
         typeof meta.contentHash !== "string" ||
         !Number.isFinite(match.score) ||
         match.score < -1 ||
-        match.score > 1 ||
+        match.score > 1
+      )
+        return [];
+      return [
+        {
+          match,
+          chunkId: meta.chunkId,
+          contentHash: meta.contentHash,
+          inputKey: meta.inputKey,
+        },
+      ];
+    });
+    if (!eligible.length) return [];
+    const rows = await this.metadata.vectorCandidates(
+      [...new Set(eligible.map(({ chunkId }) => chunkId))],
+      filters,
+    );
+    const results: { chunk_id: string; distance: number }[] = [];
+    const seen = new Set<string>();
+    for (const { match, chunkId, contentHash, inputKey } of eligible) {
+      const row = rows.get(chunkId);
+      if (
+        !row ||
+        row.chunk_hash !== contentHash ||
+        !this.metadata.searchable(row.chunk_path) ||
+        !this.metadata.searchable(row.note_path) ||
         seen.has(match.id) ||
-        match.id !== (work?.vector_id ?? (await this.id(meta.chunkId))) ||
-        (work && meta.inputKey !== work.input_key)
+        match.id !== (row.vector_id ?? (await this.id(chunkId))) ||
+        (row.vector_id !== null && inputKey !== row.input_key) ||
+        (filters &&
+          !noteMatchesSearchFilters(JSON.parse(String(row.note_data)), filters))
       )
         continue;
-      let chunk;
-      try {
-        chunk = await this.metadata.getChunkById(meta.chunkId);
-      } catch (error) {
-        if (error instanceof CloudError && error.code === "SOURCE_EXCLUDED")
-          continue;
-        throw error;
-      }
-      if (!chunk || chunk.content_hash !== meta.contentHash) continue;
-      const note = await this.metadata.getNote(String(chunk.note_id));
-      if (!note || (filters && !noteMatchesSearchFilters(note, filters)))
-        continue;
-      const source = await this.metadata.db
-        .prepare(
-          "SELECT digest FROM sources WHERE revision=? AND path=? AND kind='note'",
-        )
-        .bind(this.metadata.revision, String(note.path))
-        .first<{ digest: string }>();
-      if (!source || source.digest !== note.content_hash)
+      if (
+        typeof row.source_digest !== "string" ||
+        row.source_digest !== row.note_hash
+      )
         throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
       seen.add(match.id);
-      results.push({ chunk_id: meta.chunkId, distance: 1 - match.score });
+      results.push({ chunk_id: chunkId, distance: 1 - match.score });
     }
-    return results;
+    return results.slice(0, limit);
   }
   async upsert(entries: readonly VectorEntry[]): Promise<VectorMutation> {
     if (!this.index || !entries.length || entries.length > 100)
@@ -240,33 +241,36 @@ export class VectorizeStore implements VectorStore {
     if (!this.index || !entries.length || entries.length > 16)
       throw new EmbeddingProviderError("Invalid visibility batch.");
     const { namespace, generation } = await this.identity();
-    for (const entry of entries) {
-      if (!validVector(entry.values)) return false;
-      const id = await this.id(entry.chunkId);
-      this.operations.counts.vectorQueries++;
-      const response = await this.operations.run(() =>
-        this.index!.query(entry.values, {
-          namespace,
-          topK: 1,
-          filter: { chunkId: entry.chunkId },
-          returnMetadata: "all",
-          returnValues: false,
-        }),
-      );
-      if (!response || !Array.isArray(response.matches))
-        throw new EmbeddingProviderError("Invalid vector response.");
-      this.operations.counts.vectorCandidates += response.matches.length;
-      // A visibility check must identify the exact vector, not a nearby match.
-      if (
-        !response.matches.some(
+    if (entries.some((entry) => !validVector(entry.values))) return false;
+    const results = await Promise.allSettled(
+      entries.map(async (entry) => {
+        const id = await this.id(entry.chunkId);
+        this.operations.counts.vectorQueries++;
+        const response = await this.operations.run(() =>
+          this.index!.query(entry.values, {
+            namespace,
+            topK: 1,
+            filter: { chunkId: entry.chunkId },
+            returnMetadata: "all",
+            returnValues: false,
+          }),
+        );
+        if (!response || !Array.isArray(response.matches))
+          throw new EmbeddingProviderError("Invalid vector response.");
+        this.operations.counts.vectorCandidates += response.matches.length;
+        return response.matches.some(
           (m) =>
             m.id === id &&
             m.metadata?.contentHash === entry.contentHash &&
             m.metadata?.generation === generation,
-        )
-      )
-        return false;
+        );
+      }),
+    );
+    let visible = true;
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+      visible &&= result.value;
     }
-    return true;
+    return visible;
   }
 }

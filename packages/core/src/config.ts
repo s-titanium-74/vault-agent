@@ -9,6 +9,7 @@ const pcloudConfigSchema = z
     access_token: z.string().default(""),
     includes: z.array(z.string()).min(1),
     poll_seconds: z.number().int().min(60).max(86400).default(300),
+    diff_enabled: z.boolean().optional(),
   })
   .strict();
 export const vaultConfigSchema = z.object({

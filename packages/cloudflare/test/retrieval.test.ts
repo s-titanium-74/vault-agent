@@ -104,6 +104,11 @@ beforeAll(async () => {
     await db.prepare(sql).run();
   seed = await fixture();
   for (const sql of seed.statements) await db.prepare(sql).run();
+  const fallbackIndex = await readFile(
+    "migrations/0009_search_fallback_notes.sql",
+    "utf8",
+  );
+  await db.prepare(fallbackIndex).run();
   for (const o of seed.objects) await bucket.put(o.key, o.content);
 });
 afterAll(async () => {
@@ -111,6 +116,61 @@ afterAll(async () => {
 });
 
 describe("authenticated workerd D1/R2 retrieval", () => {
+  it("applies structured and exclusion filters before filling lexical candidate pages", async () => {
+    const distractors = Object.fromEntries(
+      Array.from({ length: 40 }, (_, i) => [
+        `A/Distractor-${i}.md`,
+        "---\ntags: [discard]\n---\n# Quartz\nQuartz quartz.\n",
+      ]),
+    );
+    const path = "Z/Target.md";
+    const corpus = await fixture({
+      ...distractors,
+      [path]:
+        "---\ntags: [keep]\ntype: [guide, reference]\n---\n# Quartz\nQuartz layers.\n",
+      "Z/Fallback.md": "---\ntitle: Quartz\ntags: [fallback]\n---\n",
+    });
+    try {
+      for (let i = 0; i < corpus.statements.length; i += 75) {
+        await db.batch(
+          corpus.statements.slice(i, i + 75).map((sql) => db.prepare(sql)),
+        );
+      }
+      const filters = {
+        excludeTags: ["discard"],
+        frontmatter: { type: ["guide"] },
+      };
+      for (const query of ["quartz", "quarx"]) {
+        const response = await json("/search", {
+          query,
+          filters,
+          mode: "lexical",
+          limit: 1,
+        });
+        expect(response.status).toBe(200);
+        expect(
+          ((await response.json()) as any).data.results.map(
+            (row: { path: string }) => row.path,
+          ),
+        ).toEqual([path]);
+      }
+      const response = await json("/search", {
+        query: "Quartz",
+        mode: "lexical",
+        filters: { tags: ["fallback"] },
+      });
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as any).data.results).toMatchObject([
+        { path: "Z/Fallback.md", type: "note" },
+      ]);
+    } finally {
+      await db
+        .prepare("UPDATE deployment SET revision=? WHERE id=1")
+        .bind(seed.revision)
+        .run();
+    }
+  });
+
   it.each(accessCases)(
     "shared auth table: $name",
     async ({ header, role, failure }) => {

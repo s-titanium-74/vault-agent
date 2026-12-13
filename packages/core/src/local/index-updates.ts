@@ -1,5 +1,11 @@
 import { pcloudSource } from "./source.js";
 import {
+  capturePCloudCursor,
+  probePCloudCursor,
+  type PCloudDiffBaseline,
+} from "../portable/pcloud-diff.js";
+import { contentRevision } from "../portable/identifiers.js";
+import {
   mutationSequence,
   reconcilePCloudVisibility,
   withMutationPublication,
@@ -44,6 +50,7 @@ export interface LocalIndexUpdateOptions {
   requireEmbeddings?: boolean;
   cacheSource?: IndexStore;
   publishStagedIndex?: () => void;
+  pcloudPoll?: boolean;
 }
 /** Runtime adapter: asynchronous preparation, then one synchronous SQLite publication. */
 export async function updateLocalIndex(
@@ -54,6 +61,55 @@ export async function updateLocalIndex(
   const sourceSequence = mutationSequence(store.getDbPath());
   const priorManifest = store.getManifest();
   const priorSignature = JSON.stringify(priorManifest);
+  const remote = config.vault.pcloud ? pcloudSource(config) : null;
+  let diffBaseline: PCloudDiffBaseline | null = null;
+  if (remote && config.vault.pcloud?.diff_enabled !== false) {
+    const db = store.getDb();
+    const scope = (sequence: number) =>
+      contentRevision(
+        JSON.stringify([
+          "local-pcloud-diff-v1",
+          options.vaultIdentity,
+          INDEX_SCHEMA_VERSION,
+          TARGET_CHUNK_SIZE,
+          MAX_CHUNK_SIZE,
+          config.embedding,
+          sequence,
+          config.vault.pcloud!.access_token,
+        ]),
+      );
+    const readHead = (signal?: AbortSignal) => remote.readDiffHead(signal);
+    if (
+      options.pcloudPoll &&
+      !options.full &&
+      !options.requireEmbeddings &&
+      priorManifest?.vaultIdentity === options.vaultIdentity
+    ) {
+      const previous = db
+        .prepare(
+          "SELECT cursor,scope,captured_at FROM pcloud_diff_baseline WHERE id=1",
+        )
+        .get() as PCloudDiffBaseline | undefined;
+      const probe = await probePCloudCursor(
+        previous ?? null,
+        () => scope(mutationSequence(store.getDbPath())),
+        readHead,
+        Date.now() + 15000,
+      );
+      if (probe.result === "unchanged")
+        return {
+          mode: "incremental",
+          notesIndexed: 0,
+          chunksIndexed: 0,
+          notesSkipped: priorManifest.noteCount,
+          warnings: [],
+        };
+    }
+    diffBaseline = await capturePCloudCursor(
+      readHead,
+      await scope(sourceSequence),
+    );
+  }
   const previousRows = store.getAllNotesForUpdate();
   const previous = new Map(previousRows.map((row) => [String(row.path), row]));
   const before: IndexedSource[] = previousRows.map((row) => ({
@@ -92,7 +148,6 @@ export async function updateLocalIndex(
       ...(size === undefined ? {} : { size }),
     });
   };
-  const remote = config.vault.pcloud ? pcloudSource(config) : null;
   const unchanged = new Set<string>();
   const requestedPaths = new Set(options.paths);
   const remoteObserved = remote ? await remote.observe() : null;
@@ -303,6 +358,7 @@ export async function updateLocalIndex(
       : "Embedding model is required.";
     const unavailable = !store.isVecAvailable();
     if (unavailable || endpointError) {
+      diffBaseline = null;
       const code = unavailable
         ? "EMBEDDING_UNAVAILABLE"
         : model
@@ -411,6 +467,7 @@ export async function updateLocalIndex(
             publicIndexErrorCode(error, "EMBEDDING_FAILED"),
             "Embedding preparation failed; the previous index was preserved.",
           );
+        diffBaseline = null;
         dimension ??= store.getEmbeddingDimension();
         warnings.push({
           code: publicIndexErrorCode(error, "EMBEDDING_FAILED"),
@@ -473,6 +530,16 @@ export async function updateLocalIndex(
       }
       if (remoteObserved) {
         const db = store.getDb();
+        if (diffBaseline)
+          db.prepare(
+            `INSERT INTO pcloud_diff_baseline(id,cursor,scope,captured_at) VALUES(1,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,scope=excluded.scope,captured_at=excluded.captured_at`,
+          ).run(
+            diffBaseline.cursor,
+            diffBaseline.scope,
+            diffBaseline.captured_at,
+          );
+        else db.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1").run();
         const verified = new Map<string, { noteId: string; digest: string }>();
         const forget = db.prepare(
           "DELETE FROM pcloud_observations WHERE path=?",

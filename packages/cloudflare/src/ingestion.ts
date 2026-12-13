@@ -1,4 +1,23 @@
-import { isPCloud, pcloudEntries, readPCloudEntry } from "./source.js";
+import { isPCloud, readPCloudEntry } from "./source.js";
+import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
+import { resolvePCloudLinks, stagePCloudLinkNames } from "./pcloud-links.js";
+import {
+  capturePCloudDiffBaseline,
+  pcloudDiffBaselineStatements,
+  pcloudDiffEnabled,
+  probePCloudDiff,
+  type PCloudDiffBaseline,
+} from "./pcloud-diff.js";
+import {
+  planSelectivePCloudDiff,
+  validateSelectivePCloudDiff,
+  type PCloudSelectivePlan,
+} from "./pcloud-selective.js";
+import {
+  pcloudFtsInsert,
+  planPCloudDelta,
+  preparePCloudDeltaCommit,
+} from "./pcloud-delta.js";
 import { cloudSourceLimit } from "./source-limits.js";
 import {
   maintainMutations,
@@ -14,6 +33,7 @@ import { config, type Env } from "./config.js";
 import { CloudError, boundedBytes } from "./errors.js";
 import { D1MetadataStore } from "./d1.js";
 import { VectorizeStore } from "./vectorize.js";
+import { buildVectorBatch } from "./build-vectors.js";
 import {
   publication,
   stageDeltaFile,
@@ -25,10 +45,10 @@ import {
   cleanupIncremental,
 } from "./semantic-work.js";
 import {
-  WorkersAIEmbeddingProvider,
   descriptor,
   MODEL,
   DIMENSION,
+  TemporaryEmbeddingError,
 } from "./provider.js";
 
 type Data = {
@@ -52,6 +72,21 @@ type Data = {
   embeddingError?: boolean;
   chunkCursor?: string;
   linkCursor?: string;
+  linkCatalogCursor?: string;
+  linkCatalogReady?: boolean;
+  planCursor?: string;
+  planHash?: string;
+  pcloudDiffBaseline?: PCloudDiffBaseline | null;
+  pcloudSelective?: PCloudSelectivePlan;
+  pcloudDeltaPaths?: string[];
+  pcloudFtsLookup?: boolean;
+  sizes?: {
+    notesCursor: string | null;
+    chunksCursor: string | null;
+    notes: number;
+    chunks: number;
+    bytes: number;
+  };
   vectorCursor?: string;
   validateCursor?: string;
   validateSeen?: string[];
@@ -61,6 +96,8 @@ type Data = {
   chunksProcessed?: number;
   notesSkipped?: number;
   removedPaths?: string[];
+  sourceRetryAt?: number;
+  sourceRetryCount?: number;
 };
 type Job = {
   id: string;
@@ -83,6 +120,20 @@ type Entry = {
   updated: string;
   processed: number;
   object_version?: string | null;
+};
+type SelectiveAdmission = {
+  plan: PCloudSelectivePlan;
+  job: string;
+  store: string;
+  snapshot: string;
+  epoch: number;
+  policy: string;
+};
+type SourceProbe = {
+  result: "unchanged" | "changed" | "deferred";
+  pages: number;
+  files: number;
+  selective?: SelectiveAdmission;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -142,14 +193,24 @@ export async function getJob(env: Env, id: string) {
 }
 function publicJob(row: Job) {
   const d = JSON.parse(row.data) as Data;
+  const recovery =
+    row.error === "INDEX_STORAGE_FULL"
+      ? "Free D1 storage or increase available capacity, then start a new scan."
+      : row.error === "SOURCE_FOLDER_TOO_LARGE"
+        ? "Reduce the number of direct children in the folder, then start a new scan."
+        : row.error === "SOURCE_TOO_LARGE" && row.kind === "scan"
+          ? "Reduce the source file size, then start a new scan."
+          : undefined;
   return {
     jobId: row.id,
     state: row.state,
     checkpoint: row.checkpoint,
     parentRevision: d.parentSnapshot ?? d.parent,
     targetRevision: d.revision,
-    retryAfterMs: 1000,
-    error: row.error ? { code: row.error } : null,
+    retryAfterMs: Math.max(1000, (d.sourceRetryAt ?? 0) - Date.now()),
+    error: row.error
+      ? { code: row.error, ...(recovery ? { recovery } : {}) }
+      : null,
     cleanupPending: true,
     filesAccepted: d.filesAccepted ?? 0,
     filesProcessed: d.filesProcessed ?? 0,
@@ -220,16 +281,58 @@ async function sourceSignature(env: Env, entries: Entry[]) {
   );
 }
 
+function stagingSnapshot(env: Env, data: Data) {
+  return [
+    env.DB.prepare(
+      "INSERT INTO snapshots(revision,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes,created) VALUES(?,?,?,0,0,0,0,?)",
+    ).bind(
+      data.revision,
+      env.VAULT_ID,
+      JSON.stringify(data.manifest),
+      Date.now(),
+    ),
+    env.DB.prepare(
+      `CREATE VIRTUAL TABLE fts_${data.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
+    ),
+  ];
+}
+
+function requiresReparse(manifest: core.IndexManifest) {
+  return (
+    manifest.schemaVersion !== core.INDEX_SCHEMA_VERSION ||
+    manifest.targetChunkSize !== core.TARGET_CHUNK_SIZE ||
+    manifest.maxChunkSize !== core.MAX_CHUNK_SIZE
+  );
+}
+
+async function pcloudSizePage(
+  env: Env,
+  revision: string,
+  table: "notes" | "chunks",
+  cursor: string,
+) {
+  const id = table === "notes" ? "note_id" : "chunk_id";
+  return (await env.DB.prepare(
+    `SELECT max(id) AS last,count(*) AS n,coalesce(sum(bytes),0) AS bytes FROM (
+       SELECT ${id} AS id,length(CAST(data AS BLOB)) AS bytes FROM ${table}
+       WHERE revision=? AND ${id}>? ORDER BY ${id} LIMIT 64
+     )`,
+  )
+    .bind(revision, cursor)
+    .first<{ last: string | null; n: number; bytes: number }>())!;
+}
+
 // One statement captures the durable reader/writer state on either side of LIST.
 async function detectionFence(env: Env) {
   return env.DB.prepare(
-    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
+    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.pcloudDiffBaseline.captured_at') AS diff_captured_at,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
   ).first<{
     job: string | null;
     signature: string | null;
     error: string | null;
     state: string | null;
     checkpoint: number | null;
+    diff_captured_at: number | null;
     store: string | null;
     snapshot: string | null;
     epoch: number | null;
@@ -237,9 +340,60 @@ async function detectionFence(env: Env) {
   }>();
 }
 
-async function probeSources(env: Env, deadline: number) {
-  // pCloud requires body digests; R2 metadata-only equality cannot prove reuse.
-  if (isPCloud(env)) return { result: "changed" as const, pages: 0, files: 0 };
+async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
+  if (isPCloud(env)) {
+    const changed = { result: "changed" as const, pages: 0, files: 0 };
+    if (!pcloudDiffEnabled(env)) return changed;
+    const before = await detectionFence(env);
+    if (
+      !before?.store ||
+      !before.signature ||
+      before.error ||
+      before.state !== "complete" ||
+      before.diff_captured_at === null ||
+      before.upload
+    )
+      return changed;
+    const policy = await policyDigest(env);
+    const result = await probePCloudDiff(env, policy, deadline);
+    const summary = {
+      result: result.result,
+      pages: result.pages,
+      files: result.files,
+    };
+    if (!result.nextHead && result.result !== "unchanged") return summary;
+    const after = await detectionFence(env);
+    if (JSON.stringify(before) !== JSON.stringify(after)) return changed;
+    if (
+      result.nextHead &&
+      before.job &&
+      before.snapshot &&
+      before.epoch !== null
+    ) {
+      const plan = await planSelectivePCloudDiff(
+        env,
+        {
+          store: before.store,
+          policy,
+          nextHead: result.nextHead,
+        },
+        deadline,
+      );
+      if (plan)
+        return {
+          ...summary,
+          selective: {
+            plan,
+            job: before.job,
+            store: before.store,
+            snapshot: before.snapshot,
+            epoch: before.epoch,
+            policy,
+          },
+        };
+    }
+    return summary;
+  }
   const bucket = env.SOURCE;
   if (!bucket) throw new CloudError("CONFIG_INVALID", 503);
   const before = await detectionFence(env);
@@ -625,6 +779,9 @@ async function fenced(
       "INSERT OR REPLACE INTO ingestion_guard VALUES(1,COALESCE((SELECT 1 FROM ingestion_jobs WHERE id=? AND lease=? AND checkpoint=? AND lease_until>?),0))",
     ).bind(job.id, token, job.checkpoint, Date.now()),
     ...statements,
+    ...(state === "complete" && job.kind === "scan" && isPCloud(env)
+      ? pcloudDiffBaselineStatements(env, data.pcloudDiffBaseline ?? undefined)
+      : []),
     env.DB.prepare(
       "UPDATE ingestion_jobs SET state=?,data=?,checkpoint=checkpoint+1,lease=NULL,lease_until=0,error=NULL,attempts=0 WHERE id=? AND lease=?",
     ).bind(state, JSON.stringify(data), job.id, token),
@@ -635,6 +792,7 @@ async function startScan(
   force = false,
   requireEmbeddings = false,
   newScan = false,
+  selective?: SelectiveAdmission,
 ) {
   if (requireEmbeddings && !config(env).semantic)
     throw new CloudError("EMBEDDING_UNAVAILABLE", 503);
@@ -657,7 +815,24 @@ async function startScan(
   const data = await newData(env, await active(env));
   data.force = force;
   data.requireEmbeddings = requireEmbeddings;
-  await insertJob(env, id, id, "scan", "scanning", data);
+  if (
+    selective &&
+    existing?.job === selective.job &&
+    data.parent === selective.store &&
+    data.parentSnapshot === selective.snapshot &&
+    data.parentEpoch === selective.epoch &&
+    data.policy === selective.policy
+  ) {
+    data.pcloudSelective = selective.plan;
+  }
+  await insertJob(
+    env,
+    id,
+    id,
+    "scan",
+    data.pcloudSelective ? "pcloud_selective" : "scanning",
+    data,
+  );
   const won = await env.DB.prepare(
     "UPDATE ingestion_state SET job=?,error=NULL WHERE id=1 AND job IS ?",
   )
@@ -689,6 +864,24 @@ export async function requestIndex(
     await startScan(env, force, requireEmbeddings, newScan),
   );
 }
+function ingestionErrorCode(error: unknown) {
+  if (error instanceof CloudError || error instanceof core.SourceError)
+    return error.code;
+  if (error instanceof TemporaryEmbeddingError)
+    return "EMBEDDING_TEMPORARY_UNAVAILABLE";
+  if (error instanceof core.EmbeddingProviderError)
+    return "EMBEDDING_UNAVAILABLE";
+  if (error instanceof Error) {
+    const capacity =
+      /\bSQLITE_FULL\b|Exceeded maximum DB size\.|exceeded D1's maximum account storage limit/i;
+    if (
+      capacity.test(error.message) ||
+      (error.cause instanceof Error && capacity.test(error.cause.message))
+    )
+      return "INDEX_STORAGE_FULL";
+  }
+  return "INGESTION_FAILED";
+}
 export async function advance(env: Env, id: string, checkpoint?: number) {
   let job = await getJob(env, id);
   if (job.state === "complete") {
@@ -705,6 +898,8 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     return publicJob(job);
   if (checkpoint !== undefined && checkpoint !== job.checkpoint)
     return publicJob(job);
+  const d = JSON.parse(job.data) as Data;
+  if ((d.sourceRetryAt ?? 0) > Date.now()) return publicJob(job);
   const attempts = await env.DB.prepare(
     "SELECT attempts,lease_until FROM ingestion_jobs WHERE id=?",
   )
@@ -736,14 +931,31 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     .bind(token, Date.now() + 120000, id, job.checkpoint, Date.now())
     .run();
   if (!lock.meta.changes) return publicJob(await getJob(env, id));
-  const d = JSON.parse(job.data) as Data;
   try {
+    delete d.sourceRetryAt;
+    delete d.sourceRetryCount;
     await step(env, job, token, d);
   } catch (error) {
-    const code =
-      error instanceof CloudError || error instanceof core.SourceError
-        ? error.code
-        : "INGESTION_FAILED";
+    const code = ingestionErrorCode(error);
+    if (
+      job.kind === "scan" &&
+      isPCloud(env) &&
+      [
+        "SOURCE_RATE_LIMITED",
+        "SOURCE_TEMPORARY_UNAVAILABLE",
+        "EMBEDDING_TEMPORARY_UNAVAILABLE",
+      ].includes(code)
+    ) {
+      const retry = JSON.parse(job.data) as Data;
+      retry.sourceRetryCount = Math.min((retry.sourceRetryCount ?? 0) + 1, 7);
+      retry.sourceRetryAt = Date.now() + 1000 * 2 ** retry.sourceRetryCount;
+      await env.DB.prepare(
+        "UPDATE ingestion_jobs SET data=?,error=?,attempts=0,lease=NULL,lease_until=0 WHERE id=? AND lease=?",
+      )
+        .bind(JSON.stringify(retry), code, id, token)
+        .run();
+      return jobStatus(env, id);
+    }
     await env.DB.batch([
       ...(d.incremental &&
       job.state === "publishing" &&
@@ -775,6 +987,98 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     throw new CloudError("CONFIGURATION_CHANGED", 409);
   const save = (state: string, sql: D1PreparedStatement[] = []) =>
     fenced(env, job, token, sql, state, d);
+  const fallbackToFullScan = () => {
+    d.pcloudSelective = undefined;
+    d.pcloudDeltaPaths = undefined;
+    d.pcloudDiffBaseline = undefined;
+    d.incremental = false;
+    d.signature = undefined;
+    d.updatePath = undefined;
+    d.filesAccepted = 0;
+    d.filesProcessed = 0;
+    d.notesSkipped = 0;
+    d.chunksProcessed = 0;
+    d.manifest = emptyManifest(env);
+    return save("pcloud_scan_baseline", [
+      env.DB.prepare("DELETE FROM prepared_deltas WHERE job=?").bind(job.id),
+      env.DB.prepare("DELETE FROM ingestion_entries WHERE job=?").bind(job.id),
+    ]);
+  };
+  const prepareDelta = () =>
+    d.pcloudDeltaPaths === undefined
+      ? prepareDeltaCommit(env, job.id, d.parent!, d.manifest, !!d.semantic)
+      : preparePCloudDeltaCommit(
+          env,
+          job.id,
+          d.parent!,
+          d.manifest,
+          !!d.semantic,
+          d.pcloudDeltaPaths,
+        );
+  if (job.state === "pcloud_scan_baseline") {
+    d.pcloudDiffBaseline = await capturePCloudDiffBaseline(env, d.policy!);
+    await save("scanning");
+    return;
+  }
+  if (job.state === "pcloud_selective") {
+    const plan = d.pcloudSelective;
+    if (!plan || !pcloudDiffEnabled(env)) {
+      await fallbackToFullScan();
+      return;
+    }
+    d.pcloudDeltaPaths = plan.entries.map(({ path }) => path);
+    d.pcloudDiffBaseline = plan.baseline;
+    d.signature = await core.contentRevision(
+      JSON.stringify([
+        "pcloud-selective-v1",
+        plan.baseline.scope,
+        plan.baseline.cursor,
+      ]),
+    );
+    d.incremental = true;
+    d.updatePath = "incremental";
+    d.manifest.embeddingModel = plan.manifest.embeddingModel;
+    d.manifest.embeddingDimension = plan.manifest.embeddingDimension;
+    d.filesAccepted = plan.total;
+    d.filesProcessed = plan.total - plan.entries.length;
+    d.notesSkipped = d.filesProcessed;
+    await save(
+      "delta_files",
+      plan.entries.map((entry) =>
+        env.DB.prepare(
+          "INSERT INTO ingestion_entries(job,path,kind,size,etag,updated,object_version) VALUES(?,?,'note',?,?,?,?)",
+        ).bind(
+          job.id,
+          entry.path,
+          entry.size,
+          entry.version,
+          entry.updated,
+          entry.version,
+        ),
+      ),
+    );
+    return;
+  }
+  if (
+    d.pcloudSelective &&
+    (job.state === "validating" || job.state === "publishing")
+  ) {
+    if (
+      !(await validateSelectivePCloudDiff(
+        env,
+        d.pcloudSelective,
+        d.policy!,
+        Date.now() + 15000,
+      ))
+    ) {
+      await fallbackToFullScan();
+      return;
+    }
+    if (job.state === "validating") {
+      await save("publishing");
+      return;
+    }
+  }
   if (job.state === "applying") {
     const entry = await env.DB.prepare(
       "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT 1",
@@ -835,26 +1139,38 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     ]);
     return;
   }
-  if (job.state === "scanning" && isPCloud(env)) {
-    const entries = await pcloudEntries(env);
-    d.filesAccepted = entries.length;
-    await save(
-      "planning",
-      entries.map((e) =>
-        env.DB.prepare(
-          "INSERT OR REPLACE INTO ingestion_entries(job,path,kind,size,etag,updated,object_version) VALUES(?,?,?,?,?,?,?)",
-        ).bind(
-          job.id,
-          e.path,
-          e.kind,
-          e.size,
-          e.etag,
-          e.updated,
-          e.object_version,
-        ),
-      ),
-    );
-    return;
+  if (
+    isPCloud(env) &&
+    !d.pcloudSelective &&
+    (job.state === "scanning" ||
+      job.state === "validating" ||
+      job.state === "publishing")
+  ) {
+    if (
+      job.state === "scanning" &&
+      job.checkpoint === 0 &&
+      pcloudDiffEnabled(env) &&
+      d.pcloudDiffBaseline === undefined
+    ) {
+      d.pcloudDiffBaseline = await capturePCloudDiffBaseline(
+        env,
+        d.policy ?? (await policyDigest(env)),
+      );
+      await save("scanning");
+      return;
+    }
+    const folder = await scanPCloudFolder(env, job.id, job.state);
+    if (folder) {
+      if (job.state === "scanning")
+        d.filesAccepted = (d.filesAccepted ?? 0) + folder.noteCount;
+      await save(job.state, folder.statements);
+      return;
+    }
+    await assertPCloudScanComplete(env, job.id, job.state);
+    if (job.state !== "publishing") {
+      await save(job.state === "scanning" ? "planning" : "publishing");
+      return;
+    }
   }
   if (job.state === "pcloud_observing") {
     if (!isPCloud(env)) throw new CloudError("CONFIGURATION_CHANGED", 409);
@@ -898,6 +1214,96 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "planning") {
+    if (
+      isPCloud(env) &&
+      ((d.filesAccepted ?? 0) > 500 ||
+        (d.parent &&
+          (await env.DB.prepare(
+            "SELECT 1 FROM pcloud_snapshot_sizes WHERE revision=?",
+          )
+            .bind(d.parent)
+            .first())))
+    ) {
+      const { results } = await env.DB.prepare(
+        "SELECT path,size,etag,updated FROM ingestion_entries WHERE job=? AND path>? ORDER BY path LIMIT 100",
+      )
+        .bind(job.id, d.planCursor ?? "")
+        .all<{ path: string; size: number; etag: string; updated: string }>();
+      const seed = ["pcloud-source-signature-v1", d.policy];
+      if (results.length) {
+        d.planCursor = results.at(-1)!.path;
+        d.planHash = await core.contentRevision(
+          JSON.stringify([
+            d.planHash ?? seed,
+            results.map((entry) => [
+              entry.path,
+              entry.size,
+              entry.etag,
+              entry.updated,
+            ]),
+          ]),
+        );
+        await save("planning");
+        return;
+      }
+      d.signature =
+        d.planHash ?? (await core.contentRevision(JSON.stringify(seed)));
+      const previous = await env.DB.prepare(
+        "SELECT i.signature,s.manifest FROM ingestion_state i LEFT JOIN snapshots s ON s.revision=? WHERE i.id=1",
+      )
+        .bind(d.parent)
+        .first<{ signature: string | null; manifest: string | null }>();
+      const parentManifest: core.IndexManifest | null = previous?.manifest
+        ? JSON.parse(previous.manifest)
+        : null;
+      if (parentManifest && requiresReparse(parentManifest)) d.force = true;
+      if (
+        !d.force &&
+        !d.requireEmbeddings &&
+        d.signature === previous?.signature &&
+        parentManifest
+      ) {
+        d.revision = d.parentSnapshot ?? d.parent!;
+        d.manifest = parentManifest;
+        d.notesSkipped = d.manifest.noteCount;
+        await save("complete", [
+          env.DB.prepare(
+            "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
+          ).bind(Date.now(), job.id),
+        ]);
+        return;
+      }
+      if (!d.force && !d.requireEmbeddings && d.parent) {
+        const failed = await env.DB.prepare(
+          "SELECT 1 FROM delta_fallbacks WHERE signature=?",
+        )
+          .bind(d.signature)
+          .first();
+        if (!failed) {
+          const delta = await planPCloudDelta(
+            env,
+            job.id,
+            d.parent,
+            d.filesAccepted ?? 0,
+            !!d.semantic,
+          );
+          if (delta) {
+            d.incremental = true;
+            d.pcloudDeltaPaths = delta.paths;
+            d.updatePath = "incremental";
+            d.manifest.embeddingModel = delta.manifest.embeddingModel;
+            d.manifest.embeddingDimension = delta.manifest.embeddingDimension;
+            d.filesProcessed = (d.filesAccepted ?? 0) - delta.paths.length;
+            d.notesSkipped = d.filesProcessed;
+            await save("delta_files");
+            return;
+          }
+        }
+      }
+      d.updatePath = "rebuild-budget";
+      await save("files", stagingSnapshot(env, d));
+      return;
+    }
     const entries = (
       await env.DB.prepare(
         "SELECT path,kind,size,etag,object_version,updated,digest FROM ingestion_entries WHERE job=? ORDER BY path LIMIT 501",
@@ -915,13 +1321,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     const parentManifest: core.IndexManifest | null = parentRow
       ? JSON.parse(parentRow.manifest)
       : null;
-    if (
-      parentManifest &&
-      (parentManifest.schemaVersion !== core.INDEX_SCHEMA_VERSION ||
-        parentManifest.targetChunkSize !== core.TARGET_CHUNK_SIZE ||
-        parentManifest.maxChunkSize !== core.MAX_CHUNK_SIZE)
-    )
-      d.force = true;
+    if (parentManifest && requiresReparse(parentManifest)) d.force = true;
 
     const previousSources = d.parent
       ? (
@@ -1025,27 +1425,41 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       }
     }
     d.updatePath = fallback ? "rebuild-recovery" : "rebuild";
-    await save("files", [
-      env.DB.prepare(
-        "INSERT INTO snapshots(revision,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes,created) VALUES(?,?,?,0,0,0,0,?)",
-      ).bind(d.revision, env.VAULT_ID, JSON.stringify(d.manifest), Date.now()),
-      env.DB.prepare(
-        `CREATE VIRTUAL TABLE fts_${d.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
-      ),
-    ]);
+    await save("files", stagingSnapshot(env, d));
     return;
   }
   if (job.state === "delta_files") {
-    const entry = await env.DB.prepare(
-      "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT 1",
-    )
-      .bind(job.id)
-      .first<Entry>();
+    const entry = await (
+      d.pcloudDeltaPaths === undefined
+        ? env.DB.prepare(
+            "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT 1",
+          ).bind(job.id)
+        : env.DB.prepare(
+            `SELECT e.* FROM json_each(?) selected JOIN ingestion_entries e ON e.job=? AND e.path=selected.value
+          WHERE e.processed=0 ORDER BY e.path LIMIT 1`,
+          ).bind(JSON.stringify(d.pcloudDeltaPaths), job.id)
+    ).first<Entry>();
     if (!entry) {
       await save("delta_prepare");
       return;
     }
-    const prepared = await stageDeltaFile(env, job.id, d.parent!, entry);
+    let prepared;
+    try {
+      prepared = await stageDeltaFile(env, job.id, d.parent!, entry);
+    } catch (error) {
+      if (
+        !d.pcloudSelective ||
+        ![
+          "SOURCE_REVISION_MISMATCH",
+          "SOURCE_NOT_FOUND",
+          "SOURCE_EXCLUDED",
+          "REVISION_CONFLICT",
+        ].includes(ingestionErrorCode(error))
+      )
+        throw error;
+      await fallbackToFullScan();
+      return;
+    }
     d.filesProcessed = (d.filesProcessed ?? 0) + 1;
     if (prepared.reused && entry.kind === "note")
       d.notesSkipped = (d.notesSkipped ?? 0) + 1;
@@ -1053,15 +1467,14 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "delta_prepare") {
-    const delta = await prepareDeltaCommit(
-      env,
-      job.id,
-      d.parent!,
-      d.manifest,
-      !!d.semantic,
-    );
+    const delta = await prepareDelta();
     if (!delta.fits) {
+      if (d.pcloudSelective) {
+        await fallbackToFullScan();
+        return;
+      }
       d.incremental = false;
+      d.pcloudDeltaPaths = undefined;
       d.updatePath = "rebuild-budget";
       d.filesProcessed = 0;
       d.notesSkipped = 0;
@@ -1070,17 +1483,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         env.DB.prepare(
           "UPDATE ingestion_entries SET processed=0 WHERE job=?",
         ).bind(job.id),
-        env.DB.prepare(
-          "INSERT INTO snapshots(revision,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes,created) VALUES(?,?,?,0,0,0,0,?)",
-        ).bind(
-          d.revision,
-          env.VAULT_ID,
-          JSON.stringify(d.manifest),
-          Date.now(),
-        ),
-        env.DB.prepare(
-          `CREATE VIRTUAL TABLE fts_${d.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
-        ),
+        ...stagingSnapshot(env, d),
       ]);
       return;
     }
@@ -1196,6 +1599,9 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         );
       } else {
         const { note, chunks } = prepared;
+        if (isPCloud(env))
+          note.profile_attachment_count =
+            core.profileAttachmentReferenceCount(note);
         if (
           jsonSize(note) > 262144 ||
           chunks.some((c) => jsonSize(c) > 262144) ||
@@ -1254,33 +1660,53 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "chunks") {
-    const row = await env.DB.prepare(
-      "SELECT chunk_id,data FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 1",
+    if (isPCloud(env)) d.pcloudFtsLookup ??= d.chunkCursor === undefined;
+    const { results: rows } = await env.DB.prepare(
+      "SELECT chunk_id,json_extract(data,'$.lexical_text') AS text FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 4",
     )
       .bind(d.revision, d.chunkCursor ?? "")
-      .first<{ chunk_id: string; data: string }>();
-    if (!row) {
+      .all<{ chunk_id: string; text: string }>();
+    if (!rows.length) {
       await save("links");
       return;
     }
-    const c = JSON.parse(row.data) as core.IndexRow;
-    d.chunkCursor = row.chunk_id;
-    d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
-    await save("chunks", [
-      env.DB.prepare(
-        `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
-      ).bind(row.chunk_id, c.lexical_text),
-      env.DB.prepare(
-        "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-      ).bind(
-        d.revision,
-        row.chunk_id,
-        JSON.stringify(core.textToTrigrams(String(c.lexical_text))),
-      ),
-    ]);
+    const statements: D1PreparedStatement[] = [];
+    let gramCount = 0;
+    for (const row of rows) {
+      const grams = core.textToTrigrams(row.text);
+      if (statements.length && gramCount + grams.length > 8000) break;
+      statements.push(
+        ...(d.pcloudFtsLookup
+          ? pcloudFtsInsert(env, d.revision, row.chunk_id, row.text)
+          : [
+              env.DB.prepare(
+                `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
+              ).bind(row.chunk_id, row.text),
+            ]),
+        env.DB.prepare(
+          "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
+        ).bind(d.revision, row.chunk_id, JSON.stringify(grams)),
+      );
+      gramCount += grams.length;
+      d.chunkCursor = row.chunk_id;
+      d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
+    }
+    await save("chunks", statements);
     return;
   }
   if (job.state === "links") {
+    if (isPCloud(env) && !d.linkCatalogReady) {
+      const catalog = await stagePCloudLinkNames(
+        env,
+        job.id,
+        d.revision,
+        d.linkCatalogCursor ?? "",
+      );
+      d.linkCatalogCursor = catalog.cursor;
+      d.linkCatalogReady = catalog.cursor === undefined;
+      await save("links", catalog.statements);
+      return;
+    }
     const row = await env.DB.prepare(
       "SELECT note_id,data FROM notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 1",
     )
@@ -1290,15 +1716,21 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       await save("counting");
       return;
     }
-    const all = (
-      await env.DB.prepare(
-        "SELECT note_id,path,json_extract(data,'$.title') AS title,json_extract(data,'$.aliases_json') AS aliases_json FROM notes WHERE revision=? LIMIT 501",
-      )
-        .bind(d.revision)
-        .all<core.IndexRow>()
-    ).results;
-    if (all.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-    const n = core.createIndexLinkResolver(all)(JSON.parse(row.data));
+    const note: core.IndexRow = JSON.parse(row.data);
+    let n: core.IndexRow;
+    if (isPCloud(env))
+      n = await resolvePCloudLinks(env, job.id, d.revision, note);
+    else {
+      const all = (
+        await env.DB.prepare(
+          "SELECT note_id,path,json_extract(data,'$.title') AS title,json_extract(data,'$.aliases_json') AS aliases_json FROM notes WHERE revision=? LIMIT 501",
+        )
+          .bind(d.revision)
+          .all<core.IndexRow>()
+      ).results;
+      if (all.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+      n = core.createIndexLinkResolver(all)(note);
+    }
     d.linkCursor = row.note_id;
     await save("links", [
       env.DB.prepare(
@@ -1308,6 +1740,35 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "counting") {
+    const pcloud = isPCloud(env);
+    if (pcloud) {
+      const sizes = (d.sizes ??= {
+        notesCursor: "",
+        chunksCursor: "",
+        notes: 0,
+        chunks: 0,
+        bytes: 0,
+      });
+      if (sizes.notesCursor !== null || sizes.chunksCursor !== null) {
+        for (const table of ["notes", "chunks"] as const) {
+          const cursor = `${table}Cursor` as const;
+          if (sizes[cursor] === null) continue;
+          const page = await pcloudSizePage(
+            env,
+            d.revision,
+            table,
+            sizes[cursor],
+          );
+          sizes[cursor] = page.last;
+          sizes[table] += page.n;
+          sizes.bytes += page.bytes;
+        }
+        await save("counting");
+        return;
+      }
+      if (sizes.notes !== d.filesAccepted || sizes.notes !== d.filesProcessed)
+        throw new CloudError("REVISION_CONFLICT", 409);
+    }
     const revoked = await env.DB.prepare(
       "SELECT (SELECT count(*) FROM sources WHERE revision=? AND path IN (SELECT value FROM json_each(?)))+(SELECT count(*) FROM notes WHERE revision=? AND path IN (SELECT value FROM json_each(?))) AS n",
     )
@@ -1320,25 +1781,26 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       .first<{ n: number }>();
     if (revoked!.n) throw new CloudError("REVISION_CONFLICT", 409);
 
-    const counts = await env.DB.prepare(
-      "SELECT (SELECT count(*) FROM notes WHERE revision=?) AS notes,(SELECT count(*) FROM chunks WHERE revision=?) AS chunks,(SELECT count(*) FROM sources WHERE revision=?) AS entries,(SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM notes WHERE revision=?)+(SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM chunks WHERE revision=?) AS bytes",
-    )
-      .bind(d.revision, d.revision, d.revision, d.revision, d.revision)
-      .first<{
-        notes: number;
-        chunks: number;
-        entries: number;
-        bytes: number;
-      }>();
-    if (
-      counts!.notes > 500 ||
-      counts!.chunks > 2000 ||
-      counts!.entries > 500 ||
-      counts!.bytes > 16777216
-    )
-      throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-    d.manifest.noteCount = counts!.notes;
-    d.manifest.chunkCount = counts!.chunks;
+    const counts = pcloud
+      ? { ...d.sizes!, entries: d.filesAccepted! }
+      : (await env.DB.prepare(
+          "SELECT (SELECT count(*) FROM notes WHERE revision=?) AS notes,(SELECT count(*) FROM chunks WHERE revision=?) AS chunks,(SELECT count(*) FROM sources WHERE revision=?) AS entries,(SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM notes WHERE revision=?)+(SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM chunks WHERE revision=?) AS bytes",
+        )
+          .bind(d.revision, d.revision, d.revision, d.revision, d.revision)
+          .first<{
+            notes: number;
+            chunks: number;
+            entries: number;
+            bytes: number;
+          }>())!;
+    const extended =
+      counts.notes > 500 ||
+      counts.chunks > 2000 ||
+      counts.entries > 500 ||
+      counts.bytes > 16777216;
+    if (extended && !pcloud) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+    d.manifest.noteCount = counts.notes;
+    d.manifest.chunkCount = counts.chunks;
     if (d.semantic) {
       d.manifest.embeddingModel = MODEL;
       d.manifest.embeddingDimension = DIMENSION;
@@ -1348,13 +1810,26 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         "UPDATE snapshots SET manifest=?,note_count=?,chunk_count=?,entry_count=?,indexed_bytes=? WHERE revision=?",
       ).bind(
         JSON.stringify(d.manifest),
-        counts!.notes,
-        counts!.chunks,
-        counts!.entries,
-        counts!.bytes,
+        Math.min(counts.notes, 500),
+        Math.min(counts.chunks, 2000),
+        Math.min(counts.entries, 500),
+        Math.min(counts.bytes, 16777216),
         d.revision,
       ),
     ];
+    if (extended)
+      sql.push(
+        env.DB.prepare(
+          "INSERT INTO pcloud_snapshot_sizes(revision,note_count,chunk_count,entry_count,indexed_bytes,fts_lookup) VALUES(?,?,?,?,?,?)",
+        ).bind(
+          d.revision,
+          counts.notes,
+          counts.chunks,
+          counts.entries,
+          counts.bytes,
+          d.pcloudFtsLookup ? 1 : 0,
+        ),
+      );
     if (d.semantic)
       sql.push(
         env.DB.prepare(
@@ -1371,145 +1846,47 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "vectors") {
-    const row = await env.DB.prepare(
-      "SELECT chunk_id,data FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 1",
-    )
-      .bind(d.revision, d.vectorCursor ?? "")
-      .first<{ chunk_id: string; data: string }>();
-    if (!row) {
-      await save("validating", [
-        env.DB.prepare(
-          "UPDATE embedding_generations SET state=? WHERE revision=?",
-        ).bind(d.embeddingError ? "unavailable" : "ready", d.revision),
-      ]);
-      return;
-    }
-    const c = JSON.parse(row.data) as core.IndexRow;
     try {
-      const [prepared] = await core.prepareEmbeddingBatch(
-        [
-          {
-            chunkId: row.chunk_id,
-            contentHash: String(c.content_hash),
-            text: String(c.embedding_input_text),
-          },
-        ],
-        {
-          enabled: config(env).semantic,
-          provider: new WorkersAIEmbeddingProvider(
-            env.AI!,
-            env.EMBEDDING_MODEL_REVISION,
-          ),
-          cache: {
-            get: async (key) => {
-              const cached = await env.DB.prepare(
-                "SELECT values_json FROM embedding_cache WHERE key=?",
-              )
-                .bind(key)
-                .first<{ values_json: string }>();
-              try {
-                return cached
-                  ? Float32Array.from(JSON.parse(cached.values_json))
-                  : null;
-              } catch {
-                return null;
-              }
-            },
-          },
-        },
+      const batch = await buildVectorBatch(
+        env,
+        d.revision,
+        d.manifest,
+        d.vectorCursor ?? "",
       );
-      if (!prepared) throw new CloudError("EMBEDDING_UNAVAILABLE", 503);
-      const cacheKey = prepared.cacheKey;
-      if (prepared.generated) {
-        await fenced(
-          env,
-          job,
-          token,
-          [
-            env.DB.prepare(
-              "INSERT OR REPLACE INTO embedding_cache VALUES(?,?,?)",
-            ).bind(
-              cacheKey,
-              JSON.stringify(Array.from(prepared.values)),
-              Date.now(),
-            ),
-          ],
-          "vectors",
-          d,
-        );
+      if (batch) {
+        d.vectorCursor = batch.cursor;
+        await save("vectors", batch.statements);
         return;
       }
-      const vectors = new VectorizeStore(
-        env.VECTORS,
-        new D1MetadataStore(
-          env.DB,
-          env.VAULT_ID,
-          d.revision,
-          d.manifest,
-          config(env).allowed,
-        ),
-        env.EMBEDDING_MODEL_REVISION,
-      );
-      const entry = {
-        chunkId: row.chunk_id,
-        contentHash: String(c.content_hash),
-        values: prepared.values,
-      };
-      const receipt = await env.DB.prepare(
-        "SELECT receipt FROM ingestion_vectors WHERE revision=? AND chunk_id=?",
-      )
-        .bind(d.revision, row.chunk_id)
-        .first<{ receipt: string | null }>();
-      if (!receipt) {
-        // Deterministic IDs make replay after a lost receipt harmless.
-        const result = await vectors.upsert([entry]);
-        await save("vectors", [
-          env.DB.prepare(
-            "INSERT OR REPLACE INTO ingestion_vectors VALUES(?,?,?,?,0)",
-          ).bind(d.revision, row.chunk_id, cacheKey, result.id),
-        ]);
-        return;
-      }
-      if (!(await vectors.visible([entry]))) {
-        await save("vectors");
-        return;
-      }
-      d.vectorCursor = row.chunk_id;
-      await save("vectors", [
-        env.DB.prepare(
-          "UPDATE ingestion_vectors SET visible=1 WHERE revision=? AND chunk_id=?",
-        ).bind(d.revision, row.chunk_id),
-      ]);
-      return;
     } catch (error) {
-      if (d.requireEmbeddings) throw error;
+      if (
+        d.requireEmbeddings ||
+        !(error instanceof core.EmbeddingProviderError) ||
+        (isPCloud(env) && error instanceof TemporaryEmbeddingError)
+      )
+        throw error;
       d.embeddingError = true;
-      await save("validating", [
-        env.DB.prepare(
-          "UPDATE embedding_generations SET state='unavailable' WHERE revision=?",
-        ).bind(d.revision),
-      ]);
-      return;
     }
+    await save("validating", [
+      env.DB.prepare(
+        "UPDATE embedding_generations SET state=? WHERE revision=?",
+      ).bind(d.embeddingError ? "unavailable" : "ready", d.revision),
+    ]);
+    return;
   }
   if (job.state === "validating") {
-    const remote = isPCloud(env) ? await pcloudEntries(env) : null;
-    const page = remote
-      ? { objects: [], truncated: false, cursor: undefined }
-      : await env.SOURCE!.list({
-          prefix: sourcePrefix(env),
-          limit: 100,
-          cursor: d.validateCursor,
-          include: ["customMetadata"],
-        });
+    const page = await env.SOURCE!.list({
+      prefix: sourcePrefix(env),
+      limit: 100,
+      cursor: d.validateCursor,
+      include: ["customMetadata"],
+    });
     const allowed = config(env).allowed;
-    const actual =
-      remote ??
-      (
-        await Promise.all(
-          page.objects.map((o) => admitObservedObject(env, o, allowed)),
-        )
-      ).filter((e): e is Entry => e !== null);
+    const actual = (
+      await Promise.all(
+        page.objects.map((o) => admitObservedObject(env, o, allowed)),
+      )
+    ).filter((e): e is Entry => e !== null);
     const expected = (
       await env.DB.prepare(
         "SELECT * FROM ingestion_entries WHERE job=? AND path IN (SELECT value FROM json_each(?))",
@@ -1563,26 +1940,6 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "publishing") {
-    if (isPCloud(env)) {
-      const actual = await pcloudEntries(env);
-      const expected = (
-        await env.DB.prepare(
-          "SELECT path,kind,size,etag,updated,object_version FROM ingestion_entries WHERE job=? ORDER BY path",
-        )
-          .bind(job.id)
-          .all<Entry>()
-      ).results;
-      const signature = (e: Entry) => [
-        e.path,
-        e.kind,
-        e.size,
-        e.etag,
-        e.updated,
-        e.object_version,
-      ];
-      if (!core.indexRowsEqual(actual.map(signature), expected.map(signature)))
-        throw new CloudError("REVISION_CONFLICT", 409);
-    }
     const current = await publication(env);
     if (
       (current?.store ?? null) !== d.parent ||
@@ -1594,13 +1951,11 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       "INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN coalesce((SELECT epoch FROM publications WHERE store=?),0)=? AND (SELECT revision FROM deployment WHERE id=1) IS ? THEN 1 ELSE 0 END)",
     ).bind(d.parent, d.parentEpoch, d.parent);
     if (d.incremental) {
-      const delta = await prepareDeltaCommit(
-        env,
-        job.id,
-        d.parent!,
-        d.manifest,
-        !!d.semantic,
-      );
+      const delta = await prepareDelta();
+      if (!delta.fits && d.pcloudSelective) {
+        await fallbackToFullScan();
+        return;
+      }
       if (!delta.fits) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
       await save("complete", [
         guard,
@@ -1655,6 +2010,9 @@ const logCodes = new Set([
   "EMBEDDING_UNAVAILABLE",
   "SOURCE_REVISION_MISMATCH",
   "SOURCE_UNAVAILABLE",
+  "SOURCE_FOLDER_TOO_LARGE",
+  "SOURCE_TOO_LARGE",
+  "INDEX_STORAGE_FULL",
 ]);
 function logCode(code: string) {
   return logCodes.has(code) ? code : "INGESTION_FAILED";
@@ -1700,19 +2058,35 @@ export async function tick(
       ? { result: "resumed" as const, files: 0, pages: 0 }
       : await probeSources(env, deadline);
     let failure: string | undefined;
-    if (probe.result !== "unchanged") {
-      const id = resumed ?? (await startScan(env));
+    if (
+      probe.result !== "unchanged" &&
+      !(isPCloud(env) && probe.result === "deferred")
+    ) {
+      const id =
+        resumed ??
+        (await startScan(
+          env,
+          false,
+          false,
+          false,
+          "selective" in probe ? probe.selective : undefined,
+        ));
       for (let n = 0; n < 8 && Date.now() < deadline; n++) {
         const result = await advance(env, id);
         if (result.state === "failed")
           failure = logCode(result.error?.code ?? "");
-        if (["complete", "failed"].includes(result.state)) break;
+        if (
+          ["complete", "failed"].includes(result.state) ||
+          result.error !== null
+        )
+          break;
       }
     }
     if (Date.now() < deadline) await advanceSemantic(env);
     log({
       event: "reconciliation",
-      ...probe,
+      files: probe.files,
+      pages: probe.pages,
       result: failure ? "failed" : probe.result,
       elapsedMs: Date.now() - start,
       ...(failure ? { errorCode: failure } : {}),
@@ -1841,6 +2215,13 @@ async function cleanupStep(env: Env) {
       }
       await env.DB.batch(
         chunks.flatMap((c) => [
+          ...(isPCloud(env)
+            ? [
+                env.DB.prepare(
+                  "DELETE FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?",
+                ).bind(old.revision, c.chunk_id),
+              ]
+            : []),
           env.DB.prepare(
             "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
@@ -1863,6 +2244,36 @@ async function cleanupStep(env: Env) {
     if (objects.objects.length) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
+    }
+    if (isPCloud(env)) {
+      const fts = `fts_${old.revision}`;
+      const hasFts = await env.DB.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+      )
+        .bind(fts)
+        .first();
+      if (hasFts) {
+        const trimmed = await env.DB.prepare(
+          `DELETE FROM ${fts} WHERE rowid IN (SELECT rowid FROM ${fts} ORDER BY rowid LIMIT 256)`,
+        ).run();
+        if ((trimmed.meta.changes ?? 0) >= 256) return;
+      }
+      const notes = await env.DB.prepare(
+        "SELECT path FROM notes WHERE revision=? ORDER BY path LIMIT 64",
+      )
+        .bind(old.revision)
+        .all<{ path: string }>();
+      if (notes.results.length) {
+        const paths = JSON.stringify(notes.results.map((note) => note.path));
+        await env.DB.batch(
+          ["notes", "sources", "source_observations"].map((table) =>
+            env.DB.prepare(
+              `DELETE FROM ${table} WHERE revision=? AND path IN (SELECT value FROM json_each(?))`,
+            ).bind(old.revision, paths),
+          ),
+        );
+        return;
+      }
     }
     await env.DB.batch([
       env.DB.prepare(`DROP TABLE IF EXISTS fts_${old.revision}`),
@@ -1936,6 +2347,17 @@ async function cleanupStep(env: Env) {
     if (objects.objects.length) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
+    }
+    if (isPCloud(env) && abandoned.kind === "scan") {
+      const pruned = await env.DB.batch(
+        ["pcloud_scan_nodes", "pcloud_link_names", "ingestion_entries"].map(
+          (table) =>
+            env.DB.prepare(
+              `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE job=? LIMIT 500)`,
+            ).bind(abandoned.id),
+        ),
+      );
+      if (pruned.some((result) => (result.meta.changes ?? 0) >= 500)) return;
     }
     await env.DB.batch([
       env.DB.prepare("DELETE FROM prepared_deltas WHERE job=?").bind(

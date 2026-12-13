@@ -1,6 +1,7 @@
 import type {
   AggregateIndexView,
   IndexCompatibility,
+  IndexRow,
 } from "./portable/contracts.js";
 import { SearchError } from "./errors.js";
 import { FreshnessMachine, type FreshnessState } from "./freshness.js";
@@ -38,14 +39,40 @@ export interface LinkGraphOutput<T> {
   warnings: WarningItem[];
 }
 
-interface NoteInfo {
-  noteId: string;
-  path: string;
-  title: string | null;
-  links: WikilinkInfo[];
-}
+export type LinkGraphMetadataContext = Omit<LinkGraphContext, "store"> & {
+  store: Pick<AggregateIndexView, "getManifest">;
+};
 
-function resolveFreshnessState(ctx: LinkGraphContext): FreshnessState {
+type LinkGraphResults = {
+  vault_links: LinkNoteResult;
+  vault_backlinks: BacklinksResult;
+  vault_broken_links: BrokenLinksResult;
+  vault_orphans: OrphanNotesResult;
+  vault_link_summary: LinkSummaryResult;
+};
+
+type LinkGraphOperation = keyof LinkGraphResults;
+
+export type LinkGraphRequest = {
+  [Operation in LinkGraphOperation]: {
+    operation: Operation;
+  } & (Operation extends "vault_links" | "vault_backlinks"
+    ? { noteId: string }
+    : { params: LinkGraphParams });
+}[LinkGraphOperation];
+
+type LinkGraphAccumulator<Result> = {
+  addNote(row: IndexRow): void;
+  addLinks(row: IndexRow): void;
+  finish(): LinkGraphOutput<Result>;
+};
+
+type LinkGraphBudget = {
+  visitLink?: () => void;
+  retainEdge?: (edge: LinkEdge, replaced?: LinkEdge) => void;
+};
+
+function resolveFreshnessState(ctx: LinkGraphMetadataContext): FreshnessState {
   if (ctx.freshnessMachine) {
     return ctx.freshnessMachine.state;
   }
@@ -55,7 +82,7 @@ function resolveFreshnessState(ctx: LinkGraphContext): FreshnessState {
   return "fresh";
 }
 
-function assertUsableIndex(ctx: LinkGraphContext): void {
+function assertUsableIndex(ctx: LinkGraphMetadataContext): void {
   const manifest = ctx.store.getManifest();
   if (!manifest) {
     throw new SearchError(
@@ -101,224 +128,294 @@ function freshnessWarning(state: FreshnessState): WarningItem | null {
   }
 }
 
-export function getNoteLinks(
-  ctx: LinkGraphContext,
-  noteId: string,
-): LinkGraphOutput<LinkNoteResult> {
-  assertUsableIndex(ctx);
-  const graph = buildGraph(ctx.store);
-  const note = graph.notesById.get(noteId);
-  if (!note) {
-    throw new SearchError("NOTE_NOT_FOUND", "Note not found.");
-  }
-
-  const freshness = resolveFreshnessState(ctx);
-  const warnings = warningsForFreshness(freshness);
-  return {
-    data: {
-      noteId: note.noteId,
-      path: note.path,
-      title: note.title,
-      outlinks: graph.outlinksByNoteId.get(noteId) ?? [],
-      backlinks: graph.backlinksByNoteId.get(noteId) ?? [],
-      indexFreshness: freshness,
-    },
-    warnings,
-  };
+export function getNoteLinks(ctx: LinkGraphContext, noteId: string) {
+  return collect(
+    ctx,
+    createLinkGraphAccumulator<"vault_links">(ctx, {
+      operation: "vault_links",
+      noteId,
+    }),
+  );
 }
 
-export function getBacklinks(
-  ctx: LinkGraphContext,
-  noteId: string,
-): LinkGraphOutput<BacklinksResult> {
-  assertUsableIndex(ctx);
-  const graph = buildGraph(ctx.store);
-  const note = graph.notesById.get(noteId);
-  if (!note) {
-    throw new SearchError("NOTE_NOT_FOUND", "Note not found.");
-  }
-
-  const freshness = resolveFreshnessState(ctx);
-  return {
-    data: {
-      noteId: note.noteId,
-      path: note.path,
-      title: note.title,
-      backlinks: graph.backlinksByNoteId.get(noteId) ?? [],
-      indexFreshness: freshness,
-    },
-    warnings: warningsForFreshness(freshness),
-  };
+export function getBacklinks(ctx: LinkGraphContext, noteId: string) {
+  return collect(
+    ctx,
+    createLinkGraphAccumulator<"vault_backlinks">(ctx, {
+      operation: "vault_backlinks",
+      noteId,
+    }),
+  );
 }
 
 export function getBrokenLinks(
   ctx: LinkGraphContext,
   params: LinkGraphParams = {},
-): LinkGraphOutput<BrokenLinksResult> {
-  assertUsableIndex(ctx);
-  const limit = clampLimit(
-    params.limit,
-    DEFAULT_LINK_RESULT_LIMIT,
-    MAX_LINK_RESULT_LIMIT,
+) {
+  return collect(
+    ctx,
+    createLinkGraphAccumulator<"vault_broken_links">(ctx, {
+      operation: "vault_broken_links",
+      params,
+    }),
   );
-  const graph = buildGraph(ctx.store);
-  const freshness = resolveFreshnessState(ctx);
-  const links = graph.edges.filter((edge) => !edge.resolved).sort(compareEdges);
-
-  return {
-    data: {
-      links: links.slice(0, limit),
-      limit,
-      total: links.length,
-      indexFreshness: freshness,
-    },
-    warnings: [
-      ...truncationWarning("BROKEN_LINKS_TRUNCATED", links.length, limit),
-      ...warningsForFreshness(freshness),
-    ],
-  };
 }
 
 export function getOrphanNotes(
   ctx: LinkGraphContext,
   params: LinkGraphParams = {},
-): LinkGraphOutput<OrphanNotesResult> {
-  assertUsableIndex(ctx);
-  const limit = clampLimit(
-    params.limit,
-    DEFAULT_LINK_RESULT_LIMIT,
-    MAX_LINK_RESULT_LIMIT,
+) {
+  return collect(
+    ctx,
+    createLinkGraphAccumulator<"vault_orphans">(ctx, {
+      operation: "vault_orphans",
+      params,
+    }),
   );
-  const graph = buildGraph(ctx.store);
-  const freshness = resolveFreshnessState(ctx);
-  const notes = getOrphans(graph).sort(compareLinkedNotes);
-
-  return {
-    data: {
-      notes: notes.slice(0, limit),
-      limit,
-      total: notes.length,
-      indexFreshness: freshness,
-    },
-    warnings: [
-      ...truncationWarning("ORPHAN_NOTES_TRUNCATED", notes.length, limit),
-      ...warningsForFreshness(freshness),
-    ],
-  };
 }
 
 export function getLinkSummary(
   ctx: LinkGraphContext,
   params: LinkGraphParams = {},
-): LinkGraphOutput<LinkSummaryResult> {
+) {
+  return collect(
+    ctx,
+    createLinkGraphAccumulator<"vault_link_summary">(ctx, {
+      operation: "vault_link_summary",
+      params,
+    }),
+  );
+}
+
+function collect<T>(
+  ctx: LinkGraphContext,
+  accumulator: LinkGraphAccumulator<T>,
+) {
+  const rows = ctx.store.getAllNotes();
+  for (const row of rows) accumulator.addNote(row);
+  for (const row of rows) accumulator.addLinks(row);
+  return accumulator.finish();
+}
+
+export function createLinkGraphAccumulator<
+  Operation extends LinkGraphOperation,
+>(
+  ctx: LinkGraphMetadataContext,
+  request: Extract<LinkGraphRequest, { operation: Operation }>,
+  budget?: LinkGraphBudget,
+): LinkGraphAccumulator<LinkGraphResults[Operation]>;
+export function createLinkGraphAccumulator(
+  ctx: LinkGraphMetadataContext,
+  request: LinkGraphRequest,
+  budget?: LinkGraphBudget,
+): LinkGraphAccumulator<LinkGraphResults[LinkGraphOperation]> {
   assertUsableIndex(ctx);
+  const operation = request.operation;
+  const noteId = "noteId" in request ? request.noteId : null;
   const limit = clampLimit(
-    params.limit,
-    DEFAULT_LINK_SUMMARY_LIMIT,
-    MAX_LINK_SUMMARY_LIMIT,
+    "params" in request ? request.params.limit : undefined,
+    operation === "vault_link_summary"
+      ? DEFAULT_LINK_SUMMARY_LIMIT
+      : DEFAULT_LINK_RESULT_LIMIT,
+    operation === "vault_link_summary"
+      ? MAX_LINK_SUMMARY_LIMIT
+      : MAX_LINK_RESULT_LIMIT,
   );
-  const graph = buildGraph(ctx.store);
-  const freshness = resolveFreshnessState(ctx);
-  const pathPrefix = normalizePathPrefix(params.pathPrefix);
-  const scopedNotes = pathPrefix
-    ? Array.from(graph.notesById.values()).filter((note) =>
-        isUnderPathPrefix(note.path, pathPrefix),
-      )
-    : Array.from(graph.notesById.values());
-  const scopedNoteIds = new Set(scopedNotes.map((note) => note.noteId));
-  const scopedEdges = graph.edges.filter((edge) =>
-    scopedNoteIds.has(edge.sourceNoteId),
-  );
-
-  const summaries = scopedNotes.map((note) =>
-    makeLinkedNoteSummary(note, graph),
-  );
-  const topLinkedNotes = summaries
-    .filter((note) => note.inboundCount > 0 || note.outboundCount > 0)
-    .sort((a, b) => {
-      const aTotal = a.inboundCount + a.outboundCount;
-      const bTotal = b.inboundCount + b.outboundCount;
-      if (bTotal !== aTotal) return bTotal - aTotal;
-      return a.path.localeCompare(b.path);
-    });
+  const pathPrefix =
+    operation === "vault_link_summary"
+      ? normalizePathPrefix(request.params.pathPrefix)
+      : null;
+  const notes = new Map<string, LinkedNoteSummary>();
+  const outlinks: LinkEdge[] = [];
+  const backlinks: LinkEdge[] = [];
+  const broken: LinkEdge[] = [];
+  let resolvedCount = 0;
+  let unresolvedCount = 0;
 
   return {
-    data: {
-      noteCount: scopedNotes.length,
-      resolvedLinkCount: scopedEdges.filter((edge) => edge.resolved).length,
-      unresolvedLinkCount: scopedEdges.filter((edge) => !edge.resolved).length,
-      orphanNoteCount: summaries.filter(
-        (note) => note.inboundCount === 0 && note.outboundCount === 0,
-      ).length,
-      topLinkedNotes: topLinkedNotes.slice(0, limit),
-      limit,
-      pathPrefix,
-      indexFreshness: freshness,
+    addNote(row) {
+      const id = String(row.note_id);
+      notes.set(id, {
+        noteId: id,
+        path: String(row.path),
+        title: (row.title as string) ?? null,
+        inboundCount: 0,
+        outboundCount: 0,
+      });
     },
-    warnings: [
-      ...truncationWarning(
-        "TOP_LINKED_NOTES_TRUNCATED",
-        topLinkedNotes.length,
-        limit,
-      ),
-      ...warningsForFreshness(freshness),
-    ],
-  };
-}
-
-function buildGraph(store: AggregateIndexView): {
-  notesById: Map<string, NoteInfo>;
-  edges: LinkEdge[];
-  outlinksByNoteId: Map<string, LinkEdge[]>;
-  backlinksByNoteId: Map<string, LinkEdge[]>;
-} {
-  const notesById = new Map<string, NoteInfo>();
-  for (const row of store.getAllNotes()) {
-    const note = noteInfoFromRow(row);
-    notesById.set(note.noteId, note);
-  }
-
-  const edges: LinkEdge[] = [];
-  const outlinksByNoteId = new Map<string, LinkEdge[]>();
-  const backlinksByNoteId = new Map<string, LinkEdge[]>();
-
-  for (const source of notesById.values()) {
-    for (const link of source.links) {
-      const target = link.resolved ? notesById.get(link.resolved) : undefined;
-      const edge: LinkEdge = {
-        sourceNoteId: source.noteId,
-        sourcePath: source.path,
-        sourceTitle: source.title,
-        targetNoteId: target?.noteId ?? null,
-        targetPath: target?.path ?? null,
-        targetTitle: target?.title ?? null,
-        rawTarget: link.target,
-        targetHeading: link.heading,
-        display: link.display,
-        kind: link.kind === "markdown" ? "markdown" : "wiki",
-        resolved: Boolean(target),
-      };
-      edges.push(edge);
-      pushMap(outlinksByNoteId, source.noteId, edge);
-      if (target) {
-        pushMap(backlinksByNoteId, target.noteId, edge);
+    addLinks(row) {
+      const source = notes.get(String(row.note_id));
+      if (!source) return;
+      for (const link of parseLinks(row.links_json)) {
+        budget?.visitLink?.();
+        const target = link.resolved ? notes.get(link.resolved) : undefined;
+        if (operation === "vault_links" || operation === "vault_backlinks") {
+          if (operation === "vault_links" && source.noteId === noteId) {
+            const edge = linkEdge(source, target, link);
+            budget?.retainEdge?.(edge);
+            outlinks.push(edge);
+          }
+          if (target?.noteId === noteId) {
+            const edge = linkEdge(source, target, link);
+            budget?.retainEdge?.(edge);
+            backlinks.push(edge);
+          }
+        } else if (operation === "vault_broken_links") {
+          if (!target) {
+            unresolvedCount++;
+            const edge = linkEdge(source, target, link);
+            retainLeading(
+              broken,
+              edge,
+              limit,
+              compareEdges,
+              budget?.retainEdge,
+            );
+          }
+        } else {
+          if (target) {
+            source.outboundCount++;
+            target.inboundCount++;
+          }
+          if (!pathPrefix || isUnderPathPrefix(source.path, pathPrefix)) {
+            if (target) resolvedCount++;
+            else unresolvedCount++;
+          }
+        }
       }
-    }
-  }
+    },
+    finish() {
+      const freshness = resolveFreshnessState(ctx);
+      const warnings = warningsForFreshness(freshness);
+      if (operation === "vault_links" || operation === "vault_backlinks") {
+        const note = notes.get(request.noteId);
+        if (!note) throw new SearchError("NOTE_NOT_FOUND", "Note not found.");
+        return {
+          data: {
+            noteId: note.noteId,
+            path: note.path,
+            title: note.title,
+            ...(operation === "vault_links"
+              ? { outlinks: outlinks.sort(compareEdges) }
+              : {}),
+            backlinks: backlinks.sort(compareEdges),
+            indexFreshness: freshness,
+          },
+          warnings,
+        };
+      }
+      if (operation === "vault_broken_links") {
+        return {
+          data: {
+            links: broken,
+            limit,
+            total: unresolvedCount,
+            indexFreshness: freshness,
+          },
+          warnings: [
+            ...truncationWarning(
+              "BROKEN_LINKS_TRUNCATED",
+              unresolvedCount,
+              limit,
+            ),
+            ...warnings,
+          ],
+        };
+      }
 
-  for (const links of outlinksByNoteId.values()) links.sort(compareEdges);
-  for (const links of backlinksByNoteId.values()) links.sort(compareEdges);
-
-  return { notesById, edges, outlinksByNoteId, backlinksByNoteId };
+      const results: LinkedNoteSummary[] = [];
+      let noteCount = 0;
+      let orphanCount = 0;
+      let linkedCount = 0;
+      for (const note of notes.values()) {
+        if (pathPrefix && !isUnderPathPrefix(note.path, pathPrefix)) continue;
+        noteCount++;
+        const orphan = note.inboundCount === 0 && note.outboundCount === 0;
+        if (orphan) orphanCount++;
+        if (operation === "vault_orphans" && orphan) {
+          retainLeading(results, note, limit, compareLinkedNotes);
+        } else if (operation === "vault_link_summary" && !orphan) {
+          linkedCount++;
+          retainLeading(results, note, limit, compareSummaryRank);
+        }
+      }
+      if (operation === "vault_orphans") {
+        return {
+          data: {
+            notes: results,
+            limit,
+            total: orphanCount,
+            indexFreshness: freshness,
+          },
+          warnings: [
+            ...truncationWarning("ORPHAN_NOTES_TRUNCATED", orphanCount, limit),
+            ...warnings,
+          ],
+        };
+      }
+      return {
+        data: {
+          noteCount,
+          resolvedLinkCount: resolvedCount,
+          unresolvedLinkCount: unresolvedCount,
+          orphanNoteCount: orphanCount,
+          topLinkedNotes: results,
+          limit,
+          pathPrefix,
+          indexFreshness: freshness,
+        },
+        warnings: [
+          ...truncationWarning(
+            "TOP_LINKED_NOTES_TRUNCATED",
+            linkedCount,
+            limit,
+          ),
+          ...warnings,
+        ],
+      };
+    },
+  };
 }
 
-function noteInfoFromRow(row: Record<string, unknown>): NoteInfo {
+function linkEdge(
+  source: LinkedNoteSummary,
+  target: LinkedNoteSummary | undefined,
+  link: WikilinkInfo,
+): LinkEdge {
   return {
-    noteId: row.note_id as string,
-    path: row.path as string,
-    title: (row.title as string) ?? null,
-    links: parseLinks(row.links_json),
+    sourceNoteId: source.noteId,
+    sourcePath: source.path,
+    sourceTitle: source.title,
+    targetNoteId: target?.noteId ?? null,
+    targetPath: target?.path ?? null,
+    targetTitle: target?.title ?? null,
+    rawTarget: link.target,
+    targetHeading: link.heading,
+    display: link.display,
+    kind: link.kind === "markdown" ? "markdown" : "wiki",
+    resolved: Boolean(target),
   };
+}
+
+function retainLeading<T>(
+  results: T[],
+  value: T,
+  limit: number,
+  compare: (a: T, b: T) => number,
+  retain?: (value: T, replaced?: T) => void,
+) {
+  if (results.length === limit && compare(value, results[limit - 1]!) >= 0)
+    return;
+  let lo = 0;
+  let hi = results.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compare(value, results[mid]!) < 0) hi = mid;
+    else lo = mid + 1;
+  }
+  retain?.(value, results.length === limit ? results[limit - 1] : undefined);
+  results.splice(lo, 0, value);
+  if (results.length > limit) results.pop();
 }
 
 function parseLinks(linksJson: unknown): WikilinkInfo[] {
@@ -346,37 +443,6 @@ function parseLinks(linksJson: unknown): WikilinkInfo[] {
   } catch {
     return [];
   }
-}
-
-function getOrphans(graph: ReturnType<typeof buildGraph>): LinkedNoteSummary[] {
-  return Array.from(graph.notesById.values())
-    .map((note) => makeLinkedNoteSummary(note, graph))
-    .filter((note) => note.inboundCount === 0 && note.outboundCount === 0);
-}
-
-function makeLinkedNoteSummary(
-  note: NoteInfo,
-  graph: ReturnType<typeof buildGraph>,
-): LinkedNoteSummary {
-  return {
-    noteId: note.noteId,
-    path: note.path,
-    title: note.title,
-    inboundCount: graph.backlinksByNoteId.get(note.noteId)?.length ?? 0,
-    outboundCount:
-      graph.outlinksByNoteId.get(note.noteId)?.filter((edge) => edge.resolved)
-        .length ?? 0,
-  };
-}
-
-function pushMap(
-  map: Map<string, LinkEdge[]>,
-  key: string,
-  edge: LinkEdge,
-): void {
-  const values = map.get(key) ?? [];
-  values.push(edge);
-  map.set(key, values);
 }
 
 function clampLimit(
@@ -419,6 +485,12 @@ function compareLinkedNotes(
   b: LinkedNoteSummary,
 ): number {
   return a.path.localeCompare(b.path);
+}
+
+function compareSummaryRank(a: LinkedNoteSummary, b: LinkedNoteSummary) {
+  const difference =
+    b.inboundCount + b.outboundCount - a.inboundCount - a.outboundCount;
+  return difference || compareLinkedNotes(a, b);
 }
 
 function normalizePathPrefix(value: string | undefined): string | null {

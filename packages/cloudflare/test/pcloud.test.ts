@@ -14,7 +14,10 @@ it.each(["review", "direct"] as const)(
   "indexes the same pCloud corpus in SQLite and D1 without an R2 binding with %s writes",
   async (mode) => {
     const api = new SyntheticPCloud();
-    api.set("Notes/Apple.md", "# Apple\n\nSynthetic orchard. [[Pear]]\n");
+    api.set(
+      "Notes/Apple.md",
+      "# Apple\n\nSynthetic orchard. [[Pear]] [Pear](Pear.md)\n",
+    );
     api.set("Notes/Pear.md", "# Pear\n\nSynthetic fruit.\n");
     api.set("Private/Skip.md", "# Excluded synthetic note\n");
     api.set("Notes/AGENTS.md", "# Synthetic rule");
@@ -30,6 +33,8 @@ it.each(["review", "direct"] as const)(
     });
     const admin = "a".repeat(64);
     let loseUploadResponse = false;
+    let rateLimitFolder = false;
+    let diffEdit: { path: string; parentId: string } | undefined;
     const mf = new Miniflare(
       convertV4MiniflareOptions({
         modules: true,
@@ -38,15 +43,57 @@ it.each(["review", "direct"] as const)(
         d1Databases: { DB: "pcloud-synthetic" },
         // Deliberately no r2Buckets option.
         outboundService: async (request) => {
+          const body = request.headers
+            .get("Content-Type")
+            ?.startsWith("multipart/form-data")
+            ? await request.formData()
+            : request.method === "POST"
+              ? await request.text()
+              : undefined;
+          const params = new URLSearchParams(String(body));
+          if (
+            diffEdit &&
+            new URL(request.url).pathname === "/diff" &&
+            params.has("diffid")
+          ) {
+            const head = (await api
+              .fetch(request.url, { method: "POST", body: "last=0" })
+              .then((r) => r.json())) as { diffid: number };
+            const file = api.files.get(diffEdit.path)!;
+            return Response.json({
+              result: 0,
+              diffid: head.diffid,
+              entries: [
+                {
+                  diffid: head.diffid,
+                  event: "modifyfile",
+                  time: "Mon, 02 Nov 2026 00:00:00 +0000",
+                  metadata: {
+                    isfolder: false,
+                    ismine: true,
+                    isshared: false,
+                    fileid: file.fileid,
+                    parentfolderid: diffEdit.parentId,
+                    name: diffEdit.path.split("/").at(-1),
+                    hash: file.hash,
+                    size: new TextEncoder().encode(file.text).length,
+                    modified: "Mon, 02 Nov 2026 00:00:00 +0000",
+                  },
+                },
+              ],
+            });
+          }
+          if (
+            rateLimitFolder &&
+            new URL(request.url).pathname === "/listfolder" &&
+            new URLSearchParams(String(body)).get("folderid") !== "1"
+          ) {
+            rateLimitFolder = false;
+            return new Response(null, { status: 429 });
+          }
           const response = await api.fetch(request.url, {
             method: request.method,
-            body: request.headers
-              .get("Content-Type")
-              ?.startsWith("multipart/form-data")
-              ? await request.formData()
-              : request.method === "POST"
-                ? await request.text()
-                : undefined,
+            body,
           });
           if (
             loseUploadResponse &&
@@ -81,6 +128,7 @@ it.each(["review", "direct"] as const)(
           PCLOUD_REGION: "eu",
           PCLOUD_FOLDER_ID: "1",
           PCLOUD_ACCESS_TOKEN: "synthetic-token",
+          ...(mode === "direct" ? { PCLOUD_DIFF_ENABLED: "false" } : {}),
         },
       }),
     );
@@ -167,8 +215,8 @@ it.each(["review", "direct"] as const)(
           },
         },
       });
-      const run = async () => {
-        let job = (await request("/index", {})).data;
+      const run = async (started?: any) => {
+        let job = started ?? (await request("/index", {})).data;
         for (
           let n = 0;
           n < 100 && !["complete", "failed"].includes(job.state);
@@ -215,11 +263,79 @@ it.each(["review", "direct"] as const)(
             .map(normalize),
         );
       };
-      const initial = await run();
+      api.requests.length = 0;
+      let resumed = (await request("/index", {})).data;
+      const advance = async (job: { jobId: string; checkpoint: number }) =>
+        (
+          await request(`/jobs/${job.jobId}/advance`, {
+            checkpoint: job.checkpoint,
+          })
+        ).data;
+      if (mode === "review") {
+        resumed = await advance(resumed);
+        expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
+        api.requests.length = 0;
+      }
+      resumed = await advance(resumed);
+      expect(resumed).toMatchObject({ state: "scanning", filesAccepted: 0 });
+      expect(api.requests.map((r) => r.params.get("folderid"))).toEqual(["1"]);
+      rateLimitFolder = true;
+      const retry = await advance(resumed);
+      expect(retry).toMatchObject({
+        state: "scanning",
+        checkpoint: resumed.checkpoint,
+        error: { code: "SOURCE_RATE_LIMITED" },
+      });
+      expect(retry.retryAfterMs).toBeGreaterThan(1000);
+      expect((await advance(retry)).checkpoint).toBe(resumed.checkpoint);
+      expect(api.requests.map((r) => r.params.get("folderid"))).toEqual(["1"]);
+      await db
+        .prepare(
+          "UPDATE ingestion_jobs SET data=json_remove(data,'$.sourceRetryAt') WHERE id=?",
+        )
+        .bind(retry.jobId)
+        .run();
+      const initial = await run(retry);
       expect(initial.error).toBeNull();
       expect(initial.state).toBe("complete");
+      const scanningRequests = api.requests.filter(
+        (r) => r.method === "/listfolder",
+      );
+      expect(scanningRequests.every((r) => !r.params.has("recursive"))).toBe(
+        true,
+      );
+      if (mode === "review") {
+        api.requests.length = 0;
+        expect((await request("/__tick")).status).toBe(200);
+        expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
+        expect(
+          await db
+            .prepare("SELECT job FROM ingestion_state WHERE id=1")
+            .first(),
+        ).toEqual({ job: initial.jobId });
+      }
       await compare();
       const id = await core.noteIdFromPath("Notes/Apple.md");
+      expect(await request(`/links/notes/${id}`)).toMatchObject({
+        status: 200,
+        data: {
+          outlinks: [
+            expect.objectContaining({ resolved: true }),
+            expect.objectContaining({ resolved: true }),
+          ],
+        },
+      });
+      expect(await request("/links/summary")).toMatchObject({
+        status: 200,
+        data: { noteCount: 2, resolvedLinkCount: 2, unresolvedLinkCount: 0 },
+      });
+      expect(
+        await request("/profiles/metadata?pathPrefix=Notes"),
+      ).toMatchObject({ status: 200, data: { scope: { noteCount: 2 } } });
+      expect(await request("/profiles/style?pathPrefix=Notes")).toMatchObject({
+        status: 200,
+        data: { scope: { noteCount: 2 }, headings: { h1MatchesTitleCount: 2 } },
+      });
       const searchStart = api.requests.length;
       expect(
         (await request("/search", { query: "orchard", mode: "lexical" }))
@@ -287,8 +403,12 @@ it.each(["review", "direct"] as const)(
       expect(await run()).toMatchObject({ state: "complete" });
       await compare();
       const prior = (await request("/status")).data.deployment.activeRevision;
+      let partial = await advance((await request("/index", {})).data);
+      if (mode === "review") partial = await advance(partial);
+      expect(partial.state).toBe("scanning");
       api.partial = true;
-      expect((await run()).state).toBe("failed");
+      partial = await advance(partial);
+      expect(partial.state).toBe("failed");
       expect((await request("/status")).data.deployment.activeRevision).toBe(
         prior,
       );
@@ -311,17 +431,158 @@ it.each(["review", "direct"] as const)(
         ).data;
       expect(job.state).toBe("publishing");
       api.set("Notes/Race.md", "# Race\n");
-      job = (
-        await request(`/jobs/${job.jobId}/advance`, {
-          checkpoint: job.checkpoint,
-        })
-      ).data;
+      job = await run(job);
       expect(job.state).toBe("failed");
       expect((await request("/status")).data.deployment.activeRevision).toBe(
         prior,
       );
       expect(await run()).toMatchObject({ state: "complete" });
       await compare();
+      if (mode === "review") {
+        const published = (await request("/status")).data.deployment
+          .activeRevision;
+        await db
+          .prepare(
+            "CREATE TRIGGER synthetic_full BEFORE INSERT ON ingestion_entries BEGIN SELECT raise(ABORT, 'Exceeded maximum DB size.'); END",
+          )
+          .run();
+        try {
+          expect(await run()).toMatchObject({
+            state: "failed",
+            error: {
+              code: "INDEX_STORAGE_FULL",
+              recovery: expect.stringContaining("Free D1 storage"),
+            },
+          });
+          expect(
+            (await request("/status")).data.deployment.activeRevision,
+          ).toBe(published);
+        } finally {
+          await db.prepare("DROP TRIGGER synthetic_full").run();
+        }
+        expect(await run()).toMatchObject({ state: "complete" });
+
+        let large = (await request("/reindex", {})).data;
+        for (let n = 0; n < 100; n++) {
+          if (large.state === "counting") {
+            const row = await db
+              .prepare("SELECT data FROM ingestion_jobs WHERE id=?")
+              .bind(large.jobId)
+              .first<{ data: string }>();
+            const sizes = JSON.parse(row!.data).sizes;
+            if (sizes?.notesCursor === null && sizes.chunksCursor === null)
+              break;
+          }
+          large = await advance(large);
+        }
+        expect(large.state).toBe("counting");
+        // Exercise the old aggregate byte ceiling without loading a large fixture.
+        const indexedBytes = 16 * 1024 * 1024 + 1;
+        await db
+          .prepare(
+            "UPDATE ingestion_jobs SET data=json_set(data,'$.sizes.bytes',?) WHERE id=?",
+          )
+          .bind(indexedBytes, large.jobId)
+          .run();
+        large = await run(large);
+        expect(large.state).toBe("complete");
+        expect(
+          await db
+            .prepare(
+              "SELECT indexed_bytes FROM pcloud_snapshot_sizes WHERE revision=?",
+            )
+            .bind(large.targetRevision)
+            .first(),
+        ).toEqual({ indexed_bytes: indexedBytes });
+        expect(
+          (await request("/search", { query: "gardens", mode: "lexical" })).data
+            .results.length,
+        ).toBeGreaterThan(0);
+        api.set(
+          "Notes/Apple.md",
+          "# Apple\n\nSynthetic citrus gardens. [[Pear]]\n",
+        );
+        const observed = await db
+          .prepare(
+            "SELECT object_version FROM source_observations WHERE revision=? AND path='Notes/Apple.md'",
+          )
+          .bind(large.targetRevision)
+          .first<{ object_version: string }>();
+        diffEdit = {
+          path: "Notes/Apple.md",
+          parentId: JSON.parse(observed!.object_version)[4],
+        };
+        const baseline = await db
+          .prepare(
+            "SELECT cursor,captured_at FROM pcloud_diff_baseline WHERE id=1",
+          )
+          .first<{ cursor: string; captured_at: number }>();
+        expect((await request("/__tick")).status).toBe(200);
+        const scan = await db
+          .prepare("SELECT job FROM ingestion_state WHERE id=1")
+          .first<{ job: string }>();
+        expect(scan!.job).not.toBe(large.jobId);
+        const delta = await run((await request(`/jobs/${scan!.job}`)).data);
+        diffEdit = undefined;
+        expect(delta).toMatchObject({
+          state: "complete",
+          updatePath: "incremental",
+        });
+        expect(delta.targetRevision).not.toBe(large.targetRevision);
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(delta.jobId)
+            .first(),
+        ).toEqual({ n: 0 });
+        expect(
+          await db
+            .prepare(
+              "SELECT cursor,captured_at FROM pcloud_diff_baseline WHERE id=1",
+            )
+            .first(),
+        ).toEqual({
+          cursor: expect.not.stringMatching(`^${baseline!.cursor}$`),
+          captured_at: baseline!.captured_at,
+        });
+        expect(
+          await db
+            .prepare("SELECT revision FROM deployment WHERE id=1")
+            .first(),
+        ).toEqual({ revision: large.targetRevision });
+        expect(
+          (await request("/search", { query: "citrus", mode: "lexical" })).data
+            .results.length,
+        ).toBeGreaterThan(0);
+        await compare();
+        api.set(
+          "Notes/Apple.md",
+          "---\naliases: [Citrus]\n---\n# Apple\n\nSynthetic citrus gardens. [[Pear]]\n",
+        );
+        diffEdit = {
+          path: "Notes/Apple.md",
+          parentId: JSON.parse(observed!.object_version)[4],
+        };
+        expect((await request("/__tick")).status).toBe(200);
+        const fallback = await db
+          .prepare("SELECT job FROM ingestion_state WHERE id=1")
+          .first<{ job: string }>();
+        expect(fallback!.job).not.toBe(delta.jobId);
+        expect(
+          await run((await request(`/jobs/${fallback!.job}`)).data),
+        ).toMatchObject({
+          state: "complete",
+          updatePath: "rebuild-budget",
+        });
+        diffEdit = undefined;
+        expect(
+          (await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(fallback!.job)
+            .first<{ n: number }>())!.n,
+        ).toBeGreaterThan(0);
+        await compare();
+      }
       expect(
         (await db.prepare("SELECT count(*) AS n FROM source_objects").first())!
           .n,

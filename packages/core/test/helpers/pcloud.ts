@@ -17,6 +17,8 @@ export class SyntheticPCloud {
   private serial = 10;
   private readonly folderIds = new Map([["", 1]]);
   private readonly emptyFolders = new Set<string>();
+  private diffHead = 0;
+  private diffState = "";
   set(path: string, text: string) {
     this.files.set(path, {
       text,
@@ -49,6 +51,27 @@ export class SyntheticPCloud {
         result: this.failure,
         error: "synthetic private provider text",
       });
+    if (url.pathname === "/diff") {
+      if (
+        params.get("last") !== "0" ||
+        params.has("block") ||
+        params.has("diffid")
+      )
+        throw new Error("The synthetic API supports only cursor polling");
+      const state = JSON.stringify([
+        [...this.files].map(([path, value]) => [
+          path,
+          value.fileid,
+          value.hash,
+        ]),
+        [...this.emptyFolders],
+      ]);
+      if (state !== this.diffState) {
+        this.diffState = state;
+        this.diffHead++;
+      }
+      return Response.json({ result: 0, diffid: this.diffHead });
+    }
     if (url.host === "c1.pcloud.com") {
       const file = [...this.files.values()].find(
         (f) => f.fileid === Number(url.pathname.slice(1)),
@@ -100,8 +123,13 @@ export class SyntheticPCloud {
       recursive: boolean,
     ): Record<string, unknown> => ({
       isfolder: true,
+      ismine: true,
+      isshared: false,
       folderid: folderId(prefix),
       name: prefix.split("/").at(-1),
+      ...(prefix
+        ? { parentfolderid: folderId(prefix.split("/").slice(0, -1).join("/")) }
+        : {}),
       contents: [
         ...folders
           .filter((p) => p && p.split("/").slice(0, -1).join("/") === prefix)
@@ -110,6 +138,8 @@ export class SyntheticPCloud {
               ? build(p, true)
               : {
                   isfolder: true,
+                  ismine: true,
+                  isshared: false,
                   folderid: folderId(p),
                   name: p.split("/").at(-1),
                 }),
@@ -119,6 +149,8 @@ export class SyntheticPCloud {
           .filter(([p]) => p.split("/").slice(0, -1).join("/") === prefix)
           .map(([p, f]) => ({
             isfolder: false,
+            ismine: true,
+            isshared: false,
             name: p.split("/").at(-1),
             parentfolderid: folderId(prefix),
             fileid: f.fileid,

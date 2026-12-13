@@ -337,7 +337,7 @@ export async function startServer(
       try {
         freshnessMachine.changesDetected(0);
         freshnessMachine.writerStarted();
-        await indexVault(preparedConfig);
+        await indexVault(preparedConfig, { pcloudPoll: true });
         freshnessMachine.writerSucceeded();
       } catch (error) {
         freshnessMachine.writerFailed(

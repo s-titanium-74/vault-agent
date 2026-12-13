@@ -55,7 +55,8 @@ segments, encrypted entries, malformed/partial listings, duplicate paths/IDs,
 invalid UTF-8, excessive sizes, timeouts and cancellation with fixed errors.
 Never interpret failed listing as an empty vault. Do not follow note links.
 
-Observe membership again after preparation and before publication. A source
+Observe membership again after preparation and before publication. Workers
+advance these observations by folder as specified in [pCloud scale](pcloud-scale.md). A source
 change aborts publication and retains the prior complete index. D1 fencing and
 publication CAS remain in force. Remote APIs cannot provide a transaction with
 SQLite/D1: a change after the final observation is detected on the next poll
@@ -85,10 +86,12 @@ This avoids inheriting connection-level authentication/formatting state. The
 `nofiles` presence flag is never sent: even a zero value may request a folders-only
 listing. No application token is forwarded to content download servers.
 
-Scope budgets are explicit and fail closed rather than publishing a truncated
-vault. The note-count ceiling is 10,000 locally and 500 on Workers.
-A recursive listing remains limited to 10,000 entries and a 4 MiB response,
-so folders and metadata size can reduce the usable note count.
+Scope budgets fail closed before a truncated vault can publish. The local
+note-count ceiling is 10,000. Workers support extended pCloud snapshots through
+the [staged build path](pcloud-scale.md#indexes-beyond-the-original-admission-budgets).
+A recursive listing remains limited to 10,000 entries and a 4 MiB response.
+Workers indexing applies the response budget to each non-recursive folder
+listing, so the number of direct children can limit an individual folder.
 The per-note limit is 2 MiB. Large delta fallback follows existing Worker
 rebuild rules.
 Ordinary reconciliation trusts the complete provider observation (file ID,
@@ -235,6 +238,6 @@ bucket. Source credentials are not vault bearer tokens. Removing this deployment
 removes neither the pCloud originals nor provider backups; revoke its pCloud
 token and delete D1/Vectorize and Worker resources separately.
 
-Worker cron advances up to eight checkpoints per invocation; a large folder can
-require many scheduled invocations per scan. This initial correctness-first
-path lists metadata each scan and reads changed originals. Local source data and staged derived rows remain private.
+Worker cron advances up to eight checkpoints per invocation. Each scan lists
+metadata and reads changed originals. Local source data and staged derived
+rows remain private.

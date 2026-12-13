@@ -35,6 +35,11 @@ export function usage() {
 export type Usage = ReturnType<typeof usage>;
 const unavailable = () =>
   new EmbeddingProviderError("Cloud embeddings are unavailable.");
+export class TemporaryEmbeddingError extends EmbeddingProviderError {
+  constructor() {
+    super("Cloud embeddings are temporarily unavailable.");
+  }
+}
 export class ProviderOperations {
   constructor(readonly counts: Usage = usage()) {}
   async run<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -42,14 +47,17 @@ export class ProviderOperations {
     for (let attempt = 0; attempt < 3; attempt++) {
       signal?.throwIfAborted();
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw unavailable();
+      if (remaining <= 0) throw new TemporaryEmbeddingError();
       let timer: ReturnType<typeof setTimeout> | undefined;
       this.counts.attempts++;
       try {
         return await Promise.race([
           operation(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(unavailable()), remaining);
+            timer = setTimeout(
+              () => reject(new TemporaryEmbeddingError()),
+              remaining,
+            );
           }),
         ]);
       } catch (error) {
@@ -63,7 +71,9 @@ export class ProviderOperations {
         const transient =
           status === 429 ||
           (typeof status === "number" && status >= 500 && status <= 599);
-        if (!transient || attempt === 2) throw unavailable();
+        if (error instanceof TemporaryEmbeddingError) throw error;
+        if (!transient) throw unavailable();
+        if (attempt === 2) throw new TemporaryEmbeddingError();
         const header = e.headers?.get("Retry-After");
         const seconds = header
           ? /^\d+(\.\d+)?$/.test(header)
@@ -77,7 +87,7 @@ export class ProviderOperations {
           delay < 0 ||
           delay >= deadline - Date.now()
         )
-          throw unavailable();
+          throw new TemporaryEmbeddingError();
         this.counts.retries++;
         await new Promise((resolve) => setTimeout(resolve, delay));
       } finally {

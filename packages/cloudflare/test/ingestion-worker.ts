@@ -186,7 +186,9 @@ export default {
             ).first<{ fail: number }>();
             if (state?.fail)
               throw new Error("synthetic-private-provider-error");
-            await env.DB.prepare("UPDATE synthetic_usage SET calls=calls+?")
+            await env.DB.prepare(
+              "UPDATE synthetic_usage SET calls=calls+?,runs=runs+1",
+            )
               .bind(input.text.length)
               .run();
             return {

@@ -349,6 +349,10 @@ and set `includes` to the Markdown paths you want indexed, relative to that
 folder. The include list limits indexing scope. The OAuth token may have
 broader permissions.
 
+Scheduled pCloud polling checks the change cursor first. Set
+`diff_enabled = false` in `[vault.pcloud]` to reconcile the full folder on each
+poll. Manual indexing always reconciles the full folder.
+
 Supply the token through your secret manager or a hidden Bash prompt:
 
 ```bash

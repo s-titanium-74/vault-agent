@@ -39,6 +39,8 @@ export {
   getTree,
   getTags,
   getFacets,
+  orientationAccumulators,
+  type OrientationContext,
 } from "../orientation-shared.js";
 export {
   getNoteLinks,
@@ -46,16 +48,34 @@ export {
   getBrokenLinks,
   getOrphanNotes,
   getLinkSummary,
+  createLinkGraphAccumulator,
+  type LinkGraphRequest,
+  type LinkGraphMetadataContext,
 } from "../link-graph-shared.js";
-export { getMetadataProfile, getStyleProfile } from "../profile-shared.js";
+export {
+  getMetadataProfile,
+  getStyleProfile,
+  createMetadataProfileAccumulator,
+  createStyleProfileAccumulator,
+  parseProfileHeadingPath,
+  profileAttachmentReferenceCount,
+  type ProfileMetadataContext,
+} from "../profile-shared.js";
 
 export { prepareSourceNote, uploadKind, uploadLimit } from "./ingestion.js";
 export {
   prepareIndexRows,
   createIndexLinkResolver,
   indexLinkInputs,
+  indexLinkNames,
+  indexLinkLookupKeys,
+  resolveIndexLinkRow,
   type IndexNote,
 } from "./index-data.js";
+export {
+  indexedWikilinkPath,
+  resolveIndexedWikilink,
+} from "../markdown-shared.js";
 export {
   planSourceChanges,
   prepareNoteUpdate,
@@ -63,6 +83,7 @@ export {
   embeddingInputKey,
   indexRowsEqual,
   prepareIndexDelta,
+  reuseResolvedIndexLinks,
   type IndexedSource,
   type SourceObservation,
   type SourceChange,
@@ -72,6 +93,7 @@ export {
 } from "./index-updates.js";
 
 export * from "./pcloud.js";
+export * from "./pcloud-diff.js";
 export * from "./mutation-schemas.js";
 export {
   prepareMutationBatch,

@@ -128,7 +128,11 @@ export async function search(
     usedMode = "lexical";
   }
 
-  if (normalizedFilters && !(await store.hasMatchingNotes(normalizedFilters))) {
+  if (
+    normalizedFilters &&
+    store.hasMatchingNotes &&
+    !(await store.hasMatchingNotes(normalizedFilters))
+  ) {
     return {
       requestedMode,
       usedMode,
