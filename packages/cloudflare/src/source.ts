@@ -28,19 +28,6 @@ export function pcloudSource(env: Env, writesEnabled = false) {
     excludes: JSON.parse(env.EXCLUDE_PATHS),
   });
 }
-export async function pcloudEntries(env: Env) {
-  const observed = await pcloudSource(env).observe();
-  return observed.map((e) => ({
-    path: e.path,
-    kind: e.kind,
-    size: e.size,
-    updated: e.updated,
-    etag: e.version,
-    object_version: e.version,
-    digest: null,
-    processed: 0,
-  }));
-}
 export async function readPCloudEntry(
   env: Env,
   entry: {

@@ -67,10 +67,10 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
       .run();
     await db
       .prepare(
-        "CREATE TABLE synthetic_usage(calls INTEGER,visible INTEGER,fail INTEGER)",
+        "CREATE TABLE synthetic_usage(calls INTEGER,visible INTEGER,fail INTEGER,runs INTEGER)",
       )
       .run();
-    await db.prepare("INSERT INTO synthetic_usage VALUES(0,0,0)").run();
+    await db.prepare("INSERT INTO synthetic_usage VALUES(0,0,0,0)").run();
     const req = async (
       route: string,
       input?: unknown,
@@ -132,6 +132,16 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
       if (count!.n) break;
     }
     expect(job.state).toBe("vectors");
+    expect(
+      await db
+        .prepare(
+          "SELECT count(*) AS n,count(DISTINCT receipt) AS receipts FROM ingestion_vectors",
+        )
+        .first(),
+    ).toMatchObject({ n: 2, receipts: 1 });
+    expect(
+      await db.prepare("SELECT calls,runs FROM synthetic_usage").first(),
+    ).toMatchObject({ calls: 2, runs: 1 });
     const checkpoint = job.checkpoint;
     job = await step(job);
     expect(job.checkpoint).toBeGreaterThan(checkpoint);

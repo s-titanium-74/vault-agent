@@ -1,9 +1,10 @@
 import type { Note, WikilinkInfo } from "../types.js";
 import type { IndexRow } from "./contracts.js";
 import {
-  createWikilinkResolver,
   generateEmbeddingInputText,
   generateLexicalIndexText,
+  indexedWikilinkPath,
+  resolveIndexedWikilink,
 } from "../markdown-shared.js";
 import { MAX_MARKDOWN_SIZE_FOR_INDEXING } from "../schemas.js";
 
@@ -95,39 +96,62 @@ export function prepareIndexRows(
 /** Resolve against final membership, including unchanged sources and removed targets. */
 export function createIndexLinkResolver(rows: Iterable<IndexRow>) {
   const paths = new Map<string, string>();
-  const stems = new Map<
-    string,
-    { noteId: string; title: string | null; aliases: string[] }[]
-  >();
+  const names = new Map<string, Set<string>>();
   for (const row of rows) {
-    const path = String(row.path),
-      noteId = String(row.note_id);
-    paths.set(path, noteId);
-    const stem = path
-      .split("/")
-      .at(-1)!
-      .replace(/\.(md|markdown)$/i, "");
-    stems.set(stem, [
-      ...(stems.get(stem) ?? []),
-      {
-        noteId,
-        title: row.title as string | null,
-        aliases: JSON.parse(String(row.aliases_json ?? "[]")),
-      },
-    ]);
+    const noteId = String(row.note_id);
+    paths.set(String(row.path), noteId);
+    for (const name of indexLinkNames(row)) {
+      const ids = names.get(name) ?? new Set<string>();
+      ids.add(noteId);
+      names.set(name, ids);
+    }
   }
-  const resolve = createWikilinkResolver(
-    stems,
-    (path) => paths.get(path) ?? "",
-  );
-  return (row: IndexRow) => {
-    const raw = indexLinkInputs(row);
-    return {
-      ...row,
-      wikilinks_json: JSON.stringify(raw),
-      links_json: JSON.stringify(
-        raw.map((link) => resolve(link, String(row.path))),
+  return (row: IndexRow) => resolveIndexLinkRow(row, paths, names);
+}
+
+export function indexLinkNames(row: IndexRow): string[] {
+  const stem = String(row.path)
+    .split("/")
+    .at(-1)!
+    .replace(/\.(md|markdown)$/i, "");
+  const aliases: string[] = JSON.parse(String(row.aliases_json ?? "[]"));
+  return row.title ? [stem, ...aliases, String(row.title)] : [stem, ...aliases];
+}
+
+export function indexLinkLookupKeys(
+  row: IndexRow,
+  links: readonly WikilinkInfo[],
+) {
+  const names = new Set<string>();
+  const paths = new Set<string>();
+  const sourcePath = String(row.path);
+  for (const link of links) {
+    names.add(link.target);
+    const path = indexedWikilinkPath(link, sourcePath);
+    if (path) paths.add(path);
+  }
+  return { names: [...names], paths: [...paths] };
+}
+
+export function resolveIndexLinkRow(
+  row: IndexRow,
+  paths: ReadonlyMap<string, string>,
+  names: ReadonlyMap<string, Iterable<string>>,
+  links: readonly WikilinkInfo[] = indexLinkInputs(row),
+): IndexRow {
+  const sourcePath = String(row.path);
+  return {
+    ...row,
+    wikilinks_json: JSON.stringify(links),
+    links_json: JSON.stringify(
+      links.map((link) =>
+        resolveIndexedWikilink(
+          link,
+          sourcePath,
+          (path) => paths.get(path),
+          (name) => names.get(name) ?? [],
+        ),
       ),
-    };
+    ),
   };
 }

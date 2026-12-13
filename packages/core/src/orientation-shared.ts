@@ -1,6 +1,7 @@
 import type {
   AggregateIndexView,
   IndexCompatibility,
+  IndexRow,
 } from "./portable/contracts.js";
 import { SearchError } from "./errors.js";
 import {
@@ -35,12 +36,25 @@ export interface OrientationContext {
   freshnessMachine?: FreshnessMachine | null;
 }
 
+type OrientationMetadataContext = Omit<OrientationContext, "store"> & {
+  store: Pick<AggregateIndexView, "getManifest">;
+};
+
+type OrientationAccumulator<T> = {
+  add(note: IndexRow): void;
+  finish(): OrientationOutput<T>;
+};
+
+type RetainOrientationKey = (key: string) => void;
+
 export interface OrientationOutput<T> {
   data: T;
   warnings: WarningItem[];
 }
 
-function resolveFreshnessState(ctx: OrientationContext): FreshnessState {
+function resolveFreshnessState(
+  ctx: OrientationMetadataContext,
+): FreshnessState {
   if (ctx.freshnessMachine) {
     return ctx.freshnessMachine.state;
   }
@@ -50,7 +64,7 @@ function resolveFreshnessState(ctx: OrientationContext): FreshnessState {
   return "fresh";
 }
 
-function assertUsableIndex(ctx: OrientationContext): void {
+function assertUsableIndex(ctx: OrientationMetadataContext) {
   const manifest = ctx.store.getManifest();
   if (!manifest) {
     throw new SearchError(
@@ -66,6 +80,7 @@ function assertUsableIndex(ctx: OrientationContext): void {
       `Index is incompatible and must be rebuilt. ${staleness.details}`,
     );
   }
+  return manifest;
 }
 
 function freshnessWarning(state: FreshnessState): WarningItem | null {
@@ -157,7 +172,8 @@ function parseAliasesJson(aliasesJson: unknown): string[] {
 
 interface FieldCounts {
   fieldCounts: Map<string, number>;
-  valueCounts: Map<string, Map<string, number>>;
+  valueCounts?: Map<string, Map<string, number>>;
+  retain?: RetainOrientationKey;
 }
 
 function countFrontmatterFields(
@@ -201,9 +217,9 @@ function incrementFieldCount(
   rawValue: unknown,
   counts: FieldCounts,
 ): void {
-  counts.fieldCounts.set(name, (counts.fieldCounts.get(name) ?? 0) + 1);
+  incrementCount(counts.fieldCounts, name, counts.retain);
 
-  if (!facetValueAllowlistSet.has(name)) return;
+  if (!counts.valueCounts || !facetValueAllowlistSet.has(name)) return;
 
   let values: unknown[];
   if (Array.isArray(rawValue)) {
@@ -220,7 +236,7 @@ function incrementFieldCount(
     seenValues.add(normalized);
 
     const fieldMap = counts.valueCounts.get(name) ?? new Map<string, number>();
-    fieldMap.set(normalized, (fieldMap.get(normalized) ?? 0) + 1);
+    incrementCount(fieldMap, normalized, counts.retain);
     counts.valueCounts.set(name, fieldMap);
   }
 }
@@ -239,323 +255,293 @@ function sortByCountThenName<T extends { noteCount: number }>(
   });
 }
 
-export function getOverview(
+function incrementCount(
+  counts: Map<string, number>,
+  name: string,
+  retain?: RetainOrientationKey,
+) {
+  const count = counts.get(name);
+  if (count === undefined) retain?.(name);
+  counts.set(name, (count ?? 0) + 1);
+}
+
+function countTags(
+  note: IndexRow,
+  tagCounts: Map<string, number>,
+  retain?: RetainOrientationKey,
+) {
+  for (const tag of new Set(parseTagsJson(note.tags_json))) {
+    incrementCount(tagCounts, tag, retain);
+  }
+}
+
+function sortedEntries<K extends "path" | "tag" | "name" | "value">(
+  counts: Map<string, number>,
+  key: K,
+) {
+  return sortByCountThenName(
+    Array.from(
+      counts,
+      ([name, noteCount]) =>
+        ({
+          [key]: name,
+          noteCount,
+        }) as { noteCount: number } & Record<K, string>,
+    ),
+    key,
+  );
+}
+
+function collect<T>(
   ctx: OrientationContext,
-): OrientationOutput<OverviewResult> {
-  assertUsableIndex(ctx);
+  accumulator: OrientationAccumulator<T>,
+) {
+  for (const row of ctx.store.getAllNotes()) accumulator.add(row);
+  return accumulator.finish();
+}
 
-  const notes = ctx.store.getAllNotes();
-  const manifest = ctx.store.getManifest();
-  const noteCount = notes.length;
-  const chunkCount = manifest?.chunkCount ?? ctx.store.getAllChunkIds().length;
+export function getOverview(ctx: OrientationContext) {
+  const result = collect(ctx, overviewAccumulator(ctx, {}));
+  result.data.chunkCount ??= ctx.store.getAllChunkIds().length;
+  return result;
+}
 
+function overviewAccumulator(
+  ctx: OrientationMetadataContext,
+  _params: OrientationParams,
+  retain?: RetainOrientationKey,
+): OrientationAccumulator<OverviewResult> {
+  const manifest = assertUsableIndex(ctx);
   const folderCounts = new Map<string, number>();
   const tagCounts = new Map<string, number>();
   const fieldCounts = new Map<string, number>();
-
-  for (const note of notes) {
-    const path = note.path as string;
-
-    const firstSlash = path.indexOf("/");
-    if (firstSlash > 0) {
-      const topFolder = path.slice(0, firstSlash);
-      folderCounts.set(topFolder, (folderCounts.get(topFolder) ?? 0) + 1);
-    }
-
-    const tags = parseTagsJson(note.tags_json);
-    const seenTags = new Set<string>();
-    for (const tag of tags) {
-      if (!seenTags.has(tag)) {
-        seenTags.add(tag);
-        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
-      }
-    }
-
-    countFrontmatterFields(note, { fieldCounts, valueCounts: new Map() });
-  }
-
-  const topLevelFolders: TopLevelFolderEntry[] = sortByCountThenName(
-    Array.from(folderCounts.entries()).map(([path, noteCount]) => ({
-      path,
-      noteCount,
-    })),
-    "path",
-  ).slice(0, DEFAULT_OVERVIEW_TOP_FOLDERS_LIMIT);
-
-  const topTags: TagEntry[] = sortByCountThenName(
-    Array.from(tagCounts.entries()).map(([tag, noteCount]) => ({
-      tag,
-      noteCount,
-    })),
-    "tag",
-  ).slice(0, DEFAULT_OVERVIEW_TOP_TAGS_LIMIT);
-
-  const frontmatterFields: FrontmatterFieldEntry[] = sortByCountThenName(
-    Array.from(fieldCounts.entries()).map(([name, noteCount]) => ({
-      name,
-      noteCount,
-    })),
-    "name",
-  ).slice(0, DEFAULT_OVERVIEW_FRONTMATTER_FIELDS_LIMIT);
-
-  const warnings: WarningItem[] = [];
-  if (topLevelFolders.length < folderCounts.size) {
-    warnings.push({
-      code: "TOP_LEVEL_FOLDERS_TRUNCATED",
-      message: `Top-level folders list was truncated to ${DEFAULT_OVERVIEW_TOP_FOLDERS_LIMIT} entries.`,
-    });
-  }
-  if (topTags.length < tagCounts.size) {
-    warnings.push({
-      code: "TOP_TAGS_TRUNCATED",
-      message: `Top tags list was truncated to ${DEFAULT_OVERVIEW_TOP_TAGS_LIMIT} entries.`,
-    });
-  }
-  if (frontmatterFields.length < fieldCounts.size) {
-    warnings.push({
-      code: "FRONTMATTER_FIELDS_TRUNCATED",
-      message: `Frontmatter fields list was truncated to ${DEFAULT_OVERVIEW_FRONTMATTER_FIELDS_LIMIT} entries.`,
-    });
-  }
-
-  const freshness = resolveFreshnessState(ctx);
-  const fw = freshnessWarning(freshness);
-  if (fw) warnings.push(fw);
+  let noteCount = 0;
 
   return {
-    data: {
-      noteCount,
-      chunkCount,
-      topLevelFolders,
-      topTags,
-      frontmatterFields,
-      indexFreshness: freshness,
+    add(note) {
+      noteCount++;
+      const path = note.path as string;
+      const firstSlash = path.indexOf("/");
+      if (firstSlash > 0) {
+        incrementCount(folderCounts, path.slice(0, firstSlash), retain);
+      }
+      countTags(note, tagCounts, retain);
+      countFrontmatterFields(note, { fieldCounts, retain });
     },
-    warnings,
+    finish() {
+      const topLevelFolders: TopLevelFolderEntry[] = sortedEntries(
+        folderCounts,
+        "path",
+      ).slice(0, DEFAULT_OVERVIEW_TOP_FOLDERS_LIMIT);
+      const topTags: TagEntry[] = sortedEntries(tagCounts, "tag").slice(
+        0,
+        DEFAULT_OVERVIEW_TOP_TAGS_LIMIT,
+      );
+      const frontmatterFields: FrontmatterFieldEntry[] = sortedEntries(
+        fieldCounts,
+        "name",
+      ).slice(0, DEFAULT_OVERVIEW_FRONTMATTER_FIELDS_LIMIT);
+
+      const warnings: WarningItem[] = [];
+      if (topLevelFolders.length < folderCounts.size) {
+        warnings.push({
+          code: "TOP_LEVEL_FOLDERS_TRUNCATED",
+          message: `Top-level folders list was truncated to ${DEFAULT_OVERVIEW_TOP_FOLDERS_LIMIT} entries.`,
+        });
+      }
+      if (topTags.length < tagCounts.size) {
+        warnings.push({
+          code: "TOP_TAGS_TRUNCATED",
+          message: `Top tags list was truncated to ${DEFAULT_OVERVIEW_TOP_TAGS_LIMIT} entries.`,
+        });
+      }
+      if (frontmatterFields.length < fieldCounts.size) {
+        warnings.push({
+          code: "FRONTMATTER_FIELDS_TRUNCATED",
+          message: `Frontmatter fields list was truncated to ${DEFAULT_OVERVIEW_FRONTMATTER_FIELDS_LIMIT} entries.`,
+        });
+      }
+
+      const freshness = resolveFreshnessState(ctx);
+      const fw = freshnessWarning(freshness);
+      if (fw) warnings.push(fw);
+
+      return {
+        data: {
+          noteCount,
+          chunkCount: manifest.chunkCount,
+          topLevelFolders,
+          topTags,
+          frontmatterFields,
+          indexFreshness: freshness,
+        },
+        warnings,
+      };
+    },
   };
 }
 
-export function getTree(
-  ctx: OrientationContext,
-  params: OrientationParams,
-): OrientationOutput<TreeResult> {
-  assertUsableIndex(ctx);
+interface FolderSummary {
+  path: string;
+  recursiveCount: number;
+  directCount: number;
+  children: Map<string, FolderSummary>;
+}
 
+function folderSummary(path: string): FolderSummary {
+  return { path, recursiveCount: 0, directCount: 0, children: new Map() };
+}
+
+export function getTree(ctx: OrientationContext, params: OrientationParams) {
+  return collect(ctx, treeAccumulator(ctx, params));
+}
+
+function treeAccumulator(
+  ctx: OrientationMetadataContext,
+  params: OrientationParams,
+  retain?: RetainOrientationKey,
+): OrientationAccumulator<TreeResult> {
+  assertUsableIndex(ctx);
   const depth = params.depth ?? DEFAULT_TREE_DEPTH;
   const limit = params.limit ?? DEFAULT_TREE_LIMIT;
   const directOnly = params.directOnly ?? false;
+  const root = folderSummary("");
 
-  const notes = ctx.store.getAllNotes();
-  const paths = notes.map((n) => n.path as string).sort();
-
-  const allFolders = new Set<string>();
-  for (const p of paths) {
-    let slash = p.indexOf("/");
-    while (slash > 0) {
-      allFolders.add(p.slice(0, slash));
-      slash = p.indexOf("/", slash + 1);
-    }
-  }
-
-  const directNoteCounts = new Map<string, number>();
-  for (const p of paths) {
-    const folder = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
-    directNoteCounts.set(folder, (directNoteCounts.get(folder) ?? 0) + 1);
-  }
-
-  function recursiveCount(folder: string): number {
-    let count = directNoteCounts.get(folder) ?? 0;
-    if (folder === "") {
-      for (const f of allFolders) {
-        count += directNoteCounts.get(f) ?? 0;
-      }
-    } else {
-      for (const f of allFolders) {
-        if (f.startsWith(folder + "/")) {
-          count += directNoteCounts.get(f) ?? 0;
-        }
-      }
-    }
-    return count;
-  }
-
-  function buildNode(folder: string): FolderNode {
-    const childFolders: string[] = [];
-    for (const f of allFolders) {
-      if (folder === "") {
-        if (!f.includes("/")) {
-          childFolders.push(f);
-        }
-      } else if (f.startsWith(folder + "/")) {
-        const remaining = f.slice(folder.length + 1);
-        if (!remaining.includes("/")) {
-          childFolders.push(f);
-        }
-      }
-    }
-    childFolders.sort();
-
+  function buildNode(folder: FolderSummary): FolderNode {
     return {
-      path: folder,
-      noteCount: directOnly
-        ? (directNoteCounts.get(folder) ?? 0)
-        : recursiveCount(folder),
-      childFolders: childFolders.length,
+      path: folder.path,
+      noteCount: directOnly ? folder.directCount : folder.recursiveCount,
+      childFolders: folder.children.size,
       children: [],
     };
   }
 
-  const warnings: WarningItem[] = [];
-
-  const root = buildNode("");
-  const queue: { node: FolderNode; depth: number }[] = [
-    { node: root, depth: 1 },
-  ];
-  let nodesCount = 1;
-  let truncated = false;
-
-  while (queue.length > 0) {
-    const { node, depth: nodeDepth } = queue.shift()!;
-    if (nodeDepth >= depth) {
-      continue;
-    }
-
-    const childFolders: string[] = [];
-    if (node.path === "") {
-      for (const f of allFolders) {
-        if (!f.includes("/")) childFolders.push(f);
+  return {
+    add(note) {
+      const path = note.path as string;
+      let parent = root;
+      let slash = path.indexOf("/");
+      parent.recursiveCount++;
+      // The last level is counted for childFolders on the visible depth boundary.
+      for (let level = 1; slash > 0 && level <= depth; level++) {
+        const prefix = path.slice(0, slash);
+        let folder = parent.children.get(prefix);
+        if (!folder) {
+          retain?.(prefix);
+          folder = folderSummary(prefix);
+          parent.children.set(prefix, folder);
+        }
+        parent = folder;
+        parent.recursiveCount++;
+        slash = path.indexOf("/", slash + 1);
       }
-    } else {
-      for (const f of allFolders) {
-        if (f.startsWith(node.path + "/")) {
-          const remaining = f.slice(node.path.length + 1);
-          if (!remaining.includes("/")) childFolders.push(f);
+      if (slash < 0) parent.directCount++;
+    },
+    finish() {
+      const warnings: WarningItem[] = [];
+      const tree = buildNode(root);
+      const queue = [{ summary: root, node: tree, depth: 1 }];
+      let nodesCount = 1;
+      let truncated = false;
+
+      for (const { summary, node, depth: nodeDepth } of queue) {
+        if (nodeDepth >= depth) continue;
+        const childPaths = [...summary.children.keys()].sort();
+        for (const path of childPaths) {
+          if (nodesCount >= limit) {
+            truncated = true;
+            break;
+          }
+          const child = summary.children.get(path)!;
+          const childNode = buildNode(child);
+          node.children.push(childNode);
+          nodesCount++;
+          queue.push({ summary: child, node: childNode, depth: nodeDepth + 1 });
         }
       }
-    }
-    childFolders.sort();
 
-    for (const childFolder of childFolders) {
-      if (nodesCount >= limit) {
-        truncated = true;
-        break;
+      if (truncated) {
+        warnings.push({
+          code: "TREE_LIMIT_EXCEEDED",
+          message: `Tree output was truncated to ${limit} nodes.`,
+        });
       }
-      const childNode = buildNode(childFolder);
-      node.children.push(childNode);
-      nodesCount++;
-      queue.push({ node: childNode, depth: nodeDepth + 1 });
-    }
-  }
 
-  if (truncated) {
-    warnings.push({
-      code: "TREE_LIMIT_EXCEEDED",
-      message: `Tree output was truncated to ${limit} nodes.`,
-    });
-  }
-
-  const freshness = resolveFreshnessState(ctx);
-  const fw = freshnessWarning(freshness);
-  if (fw) warnings.push(fw);
-
-  return {
-    data: {
-      tree: root,
-      indexFreshness: freshness,
+      const freshness = resolveFreshnessState(ctx);
+      const fw = freshnessWarning(freshness);
+      if (fw) warnings.push(fw);
+      return { data: { tree, indexFreshness: freshness }, warnings };
     },
-    warnings,
   };
 }
 
-export function getTags(
-  ctx: OrientationContext,
-  params: OrientationParams,
-): OrientationOutput<TagsResult> {
-  assertUsableIndex(ctx);
+export function getTags(ctx: OrientationContext, params: OrientationParams) {
+  return collect(ctx, tagsAccumulator(ctx, params));
+}
 
+function tagsAccumulator(
+  ctx: OrientationMetadataContext,
+  params: OrientationParams,
+  retain?: RetainOrientationKey,
+): OrientationAccumulator<TagsResult> {
+  assertUsableIndex(ctx);
   const limit = params.limit ?? DEFAULT_TAGS_LIMIT;
-  const notes = ctx.store.getAllNotes();
-
   const tagCounts = new Map<string, number>();
-  for (const note of notes) {
-    const tags = parseTagsJson(note.tags_json);
-    const seenTags = new Set<string>();
-    for (const tag of tags) {
-      if (!seenTags.has(tag)) {
-        seenTags.add(tag);
-        tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
-      }
-    }
-  }
-
-  const tags: TagEntry[] = sortByCountThenName(
-    Array.from(tagCounts.entries()).map(([tag, noteCount]) => ({
-      tag,
-      noteCount,
-    })),
-    "tag",
-  ).slice(0, limit);
-
-  const freshness = resolveFreshnessState(ctx);
-  const warnings: WarningItem[] = [];
-  const fw = freshnessWarning(freshness);
-  if (fw) warnings.push(fw);
-
   return {
-    data: {
-      tags,
-      indexFreshness: freshness,
+    add(note) {
+      countTags(note, tagCounts, retain);
     },
-    warnings,
+    finish() {
+      const tags = sortedEntries(tagCounts, "tag").slice(0, limit);
+      const freshness = resolveFreshnessState(ctx);
+      const fw = freshnessWarning(freshness);
+      return {
+        data: { tags, indexFreshness: freshness },
+        warnings: fw ? [fw] : [],
+      };
+    },
   };
 }
 
-export function getFacets(
-  ctx: OrientationContext,
+export function getFacets(ctx: OrientationContext, params: OrientationParams) {
+  return collect(ctx, facetsAccumulator(ctx, params));
+}
+
+function facetsAccumulator(
+  ctx: OrientationMetadataContext,
   params: OrientationParams,
-): OrientationOutput<FacetsResult> {
+  retain?: RetainOrientationKey,
+): OrientationAccumulator<FacetsResult> {
   assertUsableIndex(ctx);
-
   const limit = params.limit ?? DEFAULT_FACETS_LIMIT;
-  const notes = ctx.store.getAllNotes();
-
   const fieldCounts = new Map<string, number>();
   const valueCounts = new Map<string, Map<string, number>>();
-
-  for (const note of notes) {
-    countFrontmatterFields(note, { fieldCounts, valueCounts });
-  }
-
-  const fields: FacetField[] = sortByCountThenName(
-    Array.from(fieldCounts.entries()).map(([name, noteCount]) => {
-      const field: FacetField = { name, noteCount };
-      if (facetValueAllowlistSet.has(name)) {
-        const values = valueCounts.get(name);
-        if (values) {
-          field.values = sortByCountThenName(
-            Array.from(values.entries()).map(([value, noteCount]) => ({
-              value,
-              noteCount,
-            })),
-            "value",
-          );
-        }
-      }
-      return field;
-    }),
-    "name",
-  ).slice(0, limit);
-
-  const freshness = resolveFreshnessState(ctx);
-  const warnings: WarningItem[] = [];
-  const fw = freshnessWarning(freshness);
-  if (fw) warnings.push(fw);
-
   return {
-    data: {
-      fields,
-      indexFreshness: freshness,
+    add(note) {
+      countFrontmatterFields(note, { fieldCounts, valueCounts, retain });
     },
-    warnings,
+    finish() {
+      const fields: FacetField[] = sortedEntries(fieldCounts, "name")
+        .slice(0, limit)
+        .map((field) => {
+          const values = valueCounts.get(field.name);
+          return values
+            ? { ...field, values: sortedEntries(values, "value") }
+            : field;
+        });
+      const freshness = resolveFreshnessState(ctx);
+      const fw = freshnessWarning(freshness);
+      return {
+        data: { fields, indexFreshness: freshness },
+        warnings: fw ? [fw] : [],
+      };
+    },
   };
 }
+
+export const orientationAccumulators = {
+  vault_overview: overviewAccumulator,
+  vault_tree: treeAccumulator,
+  vault_tags: tagsAccumulator,
+  vault_facets: facetsAccumulator,
+};

@@ -22,6 +22,13 @@ Portable core owns:
   lexical/embedding-input rows, attachment references and degraded metadata.
 - Link catalog construction and resolution against the whole target membership,
   including links from unchanged notes when targets are added/renamed/deleted.
+  Core derives catalog names, collects lookup keys, prepares the resolved row,
+  and checks when prior resolved links can be reused. SQLite can supply an
+  in-memory catalog, and D1 supplies bounded candidate lookups.
+- For pCloud event candidates, core checks the file ID, parent, and name
+  against published observations and keeps the latest observation per path.
+  Workers supply scoped D1 observations and confirm the candidate against the
+  live source before publication.
 - Exact-input embedding reuse keyed by the complete provider/model/input-format
   descriptor and embedding text. Changed eligible inputs are embedded in bounded
   batches; unchanged inputs are reused. Disabled embeddings never contact a

@@ -9,6 +9,7 @@ import { canonicalSourcePath } from "./source-policy.js";
 import { contentRevision } from "./identifiers.js";
 import { prepareSourceNote } from "./ingestion.js";
 import { EmbeddingProviderError } from "./embedding.js";
+import { indexLinkInputs } from "./index-data.js";
 
 /** Compare prepared JSON rows without treating object key order as a change. */
 export function indexRowsEqual(left: unknown, right: unknown): boolean {
@@ -47,6 +48,28 @@ export function prepareIndexDelta(
     ),
     removals: previous.filter((row) => !after.has(String(row[id]))),
   };
+}
+
+/** Reuse resolved links only when link inputs and the note's target identity agree. */
+export function reuseResolvedIndexLinks(
+  previous: IndexRow,
+  next: IndexRow,
+): IndexRow | null {
+  if (
+    previous.note_id !== next.note_id ||
+    previous.path !== next.path ||
+    previous.title !== next.title ||
+    typeof previous.links_json !== "string" ||
+    typeof previous.wikilinks_json !== "string" ||
+    typeof next.wikilinks_json !== "string" ||
+    !indexRowsEqual(
+      JSON.parse(String(previous.aliases_json ?? "[]")),
+      JSON.parse(String(next.aliases_json ?? "[]")),
+    ) ||
+    !indexRowsEqual(indexLinkInputs(previous), indexLinkInputs(next))
+  )
+    return null;
+  return { ...next, links_json: previous.links_json };
 }
 
 export interface IndexedSource {

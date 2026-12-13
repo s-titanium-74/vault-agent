@@ -396,6 +396,13 @@ It defaults to the JSON array `["Notes"]` encoded as a string. Set it to the
 desired paths relative to the pCloud folder. The include list limits indexing
 scope. The OAuth token may have broader permissions.
 
+The Worker checks the account's change cursor by default and periodically runs
+a complete folder scan. Set `vars.PCLOUD_DIFF_ENABLED` to the string `"false"`
+to always reconcile the full folder. After a cursor advance, the Worker can reconcile a
+small set of verified existing-note edits in an extended index. Unavailable
+cursors and other changes trigger a complete folder scan.
+[pCloud change detection](phases/cloudflare-deployment/specifications/pcloud-diff.md)
+
 Set the pCloud credential and two independent vault access tokens as
 [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/).
 Then build and deploy with the generated configuration:

@@ -51,7 +51,7 @@ export interface MetadataLexicalStore {
   getChunk(noteId: string, index: number): Promise<IndexRow | null>;
   getChunkById(id: string): Promise<IndexRow | null>;
   getChunks(noteId: string, request: PageRequest): Promise<Page<IndexRow>>;
-  hasMatchingNotes(filters: NormalizedSearchFilters): Promise<boolean>;
+  hasMatchingNotes?(filters: NormalizedSearchFilters): Promise<boolean>;
   listNotes(request: PageRequest): Promise<Page<IndexRow>>;
   searchLexical(
     query: string,

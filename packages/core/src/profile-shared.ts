@@ -1,6 +1,7 @@
 import type {
   AggregateIndexView,
   IndexCompatibility,
+  IndexRow,
 } from "./portable/contracts.js";
 import { SearchError } from "./errors.js";
 import { FreshnessMachine, type FreshnessState } from "./freshness.js";
@@ -28,6 +29,12 @@ export interface ProfileContext {
   freshnessMachine?: FreshnessMachine | null;
 }
 
+export type ProfileMetadataContext = Omit<ProfileContext, "store"> & {
+  store: Pick<AggregateIndexView, "getManifest">;
+};
+
+type RetainProfileKey = (key: string) => void;
+
 export interface ProfileOutput<T> {
   data: T;
   warnings: WarningItem[];
@@ -40,13 +47,20 @@ export function getMetadataProfile(
   ctx: ProfileContext,
   params: ProfileParams = {},
 ): ProfileOutput<MetadataProfileResult> {
-  assertUsableIndex(ctx);
-  const limit = clampLimit(params.limit);
-  const filters = normalizeProfileFilters(params);
-  const pathPrefix = filters.pathPrefix?.[0] ?? null;
-  const exampleSelection = params.exampleSelection ?? defaultExampleSelection;
-  const notes = scopedNotes(ctx.store, filters);
-  const freshness = resolveFreshnessState(ctx);
+  const profile = createMetadataProfileAccumulator(ctx, params);
+  for (const note of profileNotes(ctx.store)) {
+    if (profile.accepts(note)) profile.add(note);
+  }
+  return profile.finish();
+}
+
+export function createMetadataProfileAccumulator(
+  ctx: ProfileMetadataContext,
+  params: ProfileParams = {},
+  retain?: RetainProfileKey,
+) {
+  const collector = profileCollector(ctx, params);
+  const { limit, freshness } = collector;
 
   const fieldCounts = new Map<string, number>();
   const valueCounts = new Map<string, Map<string, number>>();
@@ -54,13 +68,15 @@ export function getMetadataProfile(
   let degradedFrontmatterNoteCount = 0;
   const profileValueAllowlist = configuredProfileValueAllowlist(ctx.config);
 
-  for (const note of notes) {
+  function add(note: IndexRow) {
+    collector.record(note);
     if (note.frontmatter_degraded) degradedFrontmatterNoteCount += 1;
     countFrontmatterFields(
       note,
       fieldCounts,
       valueCounts,
       profileValueAllowlist,
+      retain,
     );
 
     const seenTags = new Set<string>();
@@ -68,79 +84,90 @@ export function getMetadataProfile(
       const normalized = normalizeTag(tag);
       if (!normalized || seenTags.has(normalized)) continue;
       seenTags.add(normalized);
-      tagCounts.set(normalized, (tagCounts.get(normalized) ?? 0) + 1);
+      incrementCount(tagCounts, normalized, retain);
     }
   }
 
-  const frontmatterKeys: MetadataProfileField[] = sortCounted(
-    Array.from(fieldCounts.entries()).map(([name, noteCount]) => {
-      const values = valueCounts.get(name);
-      return {
-        name,
+  function finish(): ProfileOutput<MetadataProfileResult> {
+    const frontmatterKeys: MetadataProfileField[] = sortCounted(
+      Array.from(fieldCounts.entries()).map(([name, noteCount]) => {
+        const values = valueCounts.get(name);
+        return {
+          name,
+          noteCount,
+          ...(values
+            ? {
+                values: sortCounted(
+                  Array.from(values.entries()).map(([value, count]) => ({
+                    value,
+                    noteCount: count,
+                  })),
+                  "value",
+                ).slice(0, limit),
+              }
+            : {}),
+        };
+      }),
+      "name",
+    ).slice(0, limit);
+
+    const tags = sortCounted(
+      Array.from(tagCounts.entries()).map(([tag, noteCount]) => ({
+        tag,
         noteCount,
-        ...(values
-          ? {
-              values: sortCounted(
-                Array.from(values.entries()).map(([value, count]) => ({
-                  value,
-                  noteCount: count,
-                })),
-                "value",
-              ).slice(0, limit),
-            }
-          : {}),
-      };
-    }),
-    "name",
-  ).slice(0, limit);
+      })),
+      "tag",
+    ).slice(0, limit);
 
-  const tags = sortCounted(
-    Array.from(tagCounts.entries()).map(([tag, noteCount]) => ({
-      tag,
-      noteCount,
-    })),
-    "tag",
-  ).slice(0, limit);
-
-  return {
-    data: {
-      scope: { pathPrefix, noteCount: notes.length, filters, exampleSelection },
-      frontmatterKeys,
-      tags,
-      degradedFrontmatterNoteCount,
-      examples: examplesFromNotes(notes, limit, exampleSelection),
-      limit,
-      indexFreshness: freshness,
-    },
-    warnings: [
-      ...truncationWarning(
-        "PROFILE_FRONTMATTER_KEYS_TRUNCATED",
-        fieldCounts.size,
+    return {
+      data: {
+        scope: collector.scope,
+        frontmatterKeys,
+        tags,
+        degradedFrontmatterNoteCount,
+        examples: collector.examples(),
         limit,
-      ),
-      ...truncationWarning("PROFILE_TAGS_TRUNCATED", tagCounts.size, limit),
-      ...warningsForFreshness(freshness),
-    ],
-  };
+        indexFreshness: freshness,
+      },
+      warnings: [
+        ...truncationWarning(
+          "PROFILE_FRONTMATTER_KEYS_TRUNCATED",
+          fieldCounts.size,
+          limit,
+        ),
+        ...truncationWarning("PROFILE_TAGS_TRUNCATED", tagCounts.size, limit),
+        ...warningsForFreshness(freshness),
+      ],
+    };
+  }
+  return { ...collector, add, finish };
 }
 
 export function getStyleProfile(
   ctx: ProfileContext,
   params: ProfileParams = {},
 ): ProfileOutput<StyleProfileResult> {
-  assertUsableIndex(ctx);
-  const limit = clampLimit(params.limit);
-  const filters = normalizeProfileFilters(params);
-  const pathPrefix = filters.pathPrefix?.[0] ?? null;
-  const exampleSelection = params.exampleSelection ?? defaultExampleSelection;
-  const notes = scopedNotes(ctx.store, filters);
-  const freshness = resolveFreshnessState(ctx);
-
-  const headingLevelNotes = new Map<number, Set<string>>();
-  const headingLevelCounts = new Map<number, number>();
-  const headingNameNotes = new Map<string, Set<string>>();
-  let h1MatchesTitleCount = 0;
+  const profile = createStyleProfileAccumulator(ctx, params);
   const chunkHeadingPaths = getChunkHeadingPathsByNote(ctx.store);
+  for (const note of profileNotes(ctx.store)) {
+    if (profile.accepts(note))
+      profile.add(note, chunkHeadingPaths.get(String(note.note_id)) ?? []);
+  }
+  return profile.finish();
+}
+
+export function createStyleProfileAccumulator(
+  ctx: ProfileMetadataContext,
+  params: ProfileParams = {},
+  retain?: RetainProfileKey,
+) {
+  const collector = profileCollector(ctx, params);
+  const { limit, freshness } = collector;
+
+  const headingLevelNotes = new Map<number, number>();
+  const headingLevelCounts = new Map<number, number>();
+  const headingNameNotes = new Map<string, number>();
+  let h1MatchesTitleCount = 0;
 
   let wikiLinkNoteCount = 0;
   let markdownLinkNoteCount = 0;
@@ -153,11 +180,14 @@ export function getStyleProfile(
 
   const namingPatternCounts = new Map<string, number>();
 
-  for (const note of notes) {
-    const noteId = String(note.note_id);
-    const body = typeof note.body_text === "string" ? note.body_text : "";
-    const noteHeadingPaths = chunkHeadingPaths.get(noteId) ?? [];
+  function add(
+    note: IndexRow,
+    noteHeadingPaths: readonly (readonly string[])[],
+  ) {
+    collector.record(note);
     const seenHeadings = new Set<string>();
+    const levels = new Set<number>();
+    const names = new Set<string>();
     for (const headingPath of noteHeadingPaths) {
       for (let index = 0; index < headingPath.length; index += 1) {
         const level = index + 1;
@@ -166,20 +196,15 @@ export function getStyleProfile(
         if (seenHeadings.has(headingKey)) continue;
         seenHeadings.add(headingKey);
 
-        const levelNotes = headingLevelNotes.get(level) ?? new Set<string>();
-        levelNotes.add(noteId);
-        headingLevelNotes.set(level, levelNotes);
-        headingLevelCounts.set(level, (headingLevelCounts.get(level) ?? 0) + 1);
+        levels.add(level);
+        incrementCount(headingLevelCounts, level);
 
         const normalizedHeading = normalizeHeadingName(headingText);
-        if (normalizedHeading) {
-          const notesWithHeading =
-            headingNameNotes.get(normalizedHeading) ?? new Set<string>();
-          notesWithHeading.add(noteId);
-          headingNameNotes.set(normalizedHeading, notesWithHeading);
-        }
+        if (normalizedHeading) names.add(normalizedHeading);
       }
     }
+    for (const level of levels) incrementCount(headingLevelNotes, level);
+    for (const name of names) incrementCount(headingNameNotes, name, retain);
 
     const firstH1 = noteHeadingPaths
       .map((headingPath) => headingPath[0])
@@ -203,12 +228,10 @@ export function getStyleProfile(
     if (noteHasWikiLink) wikiLinkNoteCount += 1;
     if (noteHasMarkdownLink) markdownLinkNoteCount += 1;
 
-    const attachments = parseStringArray(note.attachment_refs_json);
-    const embeddedAttachmentCount = extractAttachmentReferences(body).length;
-    const attachmentCount = Math.max(
-      attachments.length,
-      embeddedAttachmentCount,
-    );
+    const attachmentCount =
+      typeof note.profile_attachment_count === "number"
+        ? note.profile_attachment_count
+        : profileAttachmentReferenceCount(note);
     if (attachmentCount > 0) {
       noteCountWithAttachments += 1;
       totalAttachmentReferences += attachmentCount;
@@ -225,66 +248,69 @@ export function getStyleProfile(
     );
   }
 
-  const levelDistribution = Array.from(headingLevelCounts.entries())
-    .map(([level, headingCount]) => ({
-      level,
-      headingCount,
-      noteCount: headingLevelNotes.get(level)?.size ?? 0,
-    }))
-    .sort((a, b) => a.level - b.level);
+  function finish(): ProfileOutput<StyleProfileResult> {
+    const levelDistribution = Array.from(headingLevelCounts.entries())
+      .map(([level, headingCount]) => ({
+        level,
+        headingCount,
+        noteCount: headingLevelNotes.get(level) ?? 0,
+      }))
+      .sort((a, b) => a.level - b.level);
 
-  const commonHeadingNames = sortCounted(
-    Array.from(headingNameNotes.entries()).map(([heading, noteIds]) => ({
-      heading,
-      noteCount: noteIds.size,
-    })),
-    "heading",
-  ).slice(0, limit);
+    const commonHeadingNames = sortCounted(
+      Array.from(headingNameNotes.entries()).map(([heading, noteCount]) => ({
+        heading,
+        noteCount,
+      })),
+      "heading",
+    ).slice(0, limit);
 
-  const namingPatterns = sortCounted(
-    Array.from(namingPatternCounts.entries()).map(([pattern, noteCount]) => ({
-      pattern,
-      noteCount,
-    })),
-    "pattern",
-  );
+    const namingPatterns = sortCounted(
+      Array.from(namingPatternCounts.entries()).map(([pattern, noteCount]) => ({
+        pattern,
+        noteCount,
+      })),
+      "pattern",
+    );
 
-  return {
-    data: {
-      scope: { pathPrefix, noteCount: notes.length, filters, exampleSelection },
-      headings: {
-        levelDistribution,
-        commonHeadingNames,
-        h1MatchesTitleCount,
-      },
-      links: {
-        wikiLinkNoteCount,
-        markdownLinkNoteCount,
-        wikiLinkCount,
-        markdownLinkCount,
-      },
-      attachments: {
-        noteCountWithAttachments,
-        totalAttachmentReferences,
-        maxAttachmentReferencesInNote,
-      },
-      namingPatterns,
-      examples: examplesFromNotes(notes, limit, exampleSelection),
-      limit,
-      indexFreshness: freshness,
-    },
-    warnings: [
-      ...truncationWarning(
-        "PROFILE_COMMON_HEADINGS_TRUNCATED",
-        headingNameNotes.size,
+    return {
+      data: {
+        scope: collector.scope,
+        headings: {
+          levelDistribution,
+          commonHeadingNames,
+          h1MatchesTitleCount,
+        },
+        links: {
+          wikiLinkNoteCount,
+          markdownLinkNoteCount,
+          wikiLinkCount,
+          markdownLinkCount,
+        },
+        attachments: {
+          noteCountWithAttachments,
+          totalAttachmentReferences,
+          maxAttachmentReferencesInNote,
+        },
+        namingPatterns,
+        examples: collector.examples(),
         limit,
-      ),
-      ...warningsForFreshness(freshness),
-    ],
-  };
+        indexFreshness: freshness,
+      },
+      warnings: [
+        ...truncationWarning(
+          "PROFILE_COMMON_HEADINGS_TRUNCATED",
+          headingNameNotes.size,
+          limit,
+        ),
+        ...warningsForFreshness(freshness),
+      ],
+    };
+  }
+  return { ...collector, add, finish };
 }
 
-function assertUsableIndex(ctx: ProfileContext): void {
+function assertUsableIndex(ctx: ProfileMetadataContext): void {
   const manifest = ctx.store.getManifest();
   if (!manifest) {
     throw new SearchError(
@@ -302,7 +328,7 @@ function assertUsableIndex(ctx: ProfileContext): void {
   }
 }
 
-function resolveFreshnessState(ctx: ProfileContext): FreshnessState {
+function resolveFreshnessState(ctx: ProfileMetadataContext): FreshnessState {
   if (ctx.freshnessMachine) return ctx.freshnessMachine.state;
   const staleness = ctx.compatibility;
   if (staleness.incompatible) return "incompatible";
@@ -331,14 +357,57 @@ function warningsForFreshness(state: FreshnessState): WarningItem[] {
   }
 }
 
-function scopedNotes(
-  store: AggregateIndexView,
-  filters: ProfileScopeFilters,
-): Array<Record<string, unknown>> {
-  const notes = store
+function profileNotes(store: AggregateIndexView): IndexRow[] {
+  return store
     .getAllNotes()
     .sort((a, b) => String(a.path).localeCompare(String(b.path)));
-  return notes.filter((note) => noteMatchesProfileFilters(note, filters));
+}
+
+function profileCollector(ctx: ProfileMetadataContext, params: ProfileParams) {
+  assertUsableIndex(ctx);
+  const limit = clampLimit(params.limit);
+  const filters = normalizeProfileFilters(params);
+  const exampleSelection = params.exampleSelection ?? defaultExampleSelection;
+  const scope = {
+    pathPrefix: filters.pathPrefix?.[0] ?? null,
+    noteCount: 0,
+    filters,
+    exampleSelection,
+  };
+  const ranked: { score: number; example: ProfileExample }[] = [];
+  return {
+    scope,
+    limit,
+    freshness: resolveFreshnessState(ctx),
+    accepts: (note: IndexRow) => noteMatchesProfileFilters(note, filters),
+    record(note: IndexRow) {
+      scope.noteCount++;
+      const score =
+        exampleSelection === "representative" ? representativeScore(note) : 0;
+      const path = String(note.path);
+      let start = 0;
+      let end = ranked.length;
+      while (start < end) {
+        const middle = Math.floor((start + end) / 2);
+        const current = ranked[middle]!;
+        const compare =
+          current.score - score || path.localeCompare(current.example.path);
+        if (compare < 0) end = middle;
+        else start = middle + 1;
+      }
+      if (start >= limit) return;
+      ranked.splice(start, 0, {
+        score,
+        example: {
+          noteId: String(note.note_id),
+          path,
+          title: typeof note.title === "string" ? note.title : null,
+        },
+      });
+      if (ranked.length > limit) ranked.pop();
+    },
+    examples: () => ranked.map(({ example }) => example),
+  };
 }
 
 function normalizeProfileFilters(params: ProfileParams): ProfileScopeFilters {
@@ -476,6 +545,10 @@ function clampLimit(limit: number | undefined): number {
   return Math.min(Math.max(limit, 1), MAX_PROFILE_LIMIT);
 }
 
+export function parseProfileHeadingPath(json: unknown): string[] {
+  return parseStringArray(json);
+}
+
 function parseStringArray(json: unknown): string[] {
   if (!json) return [];
   try {
@@ -536,6 +609,7 @@ function countFrontmatterFields(
   fieldCounts: Map<string, number>,
   valueCounts: Map<string, Map<string, number>>,
   configuredValueAllowlist: Set<string>,
+  retain?: RetainProfileKey,
 ): void {
   if (!note.has_frontmatter) return;
 
@@ -552,7 +626,7 @@ function countFrontmatterFields(
   if (note.updated_value) fields.updated = note.updated_value;
 
   for (const [name, rawValue] of Object.entries(fields)) {
-    fieldCounts.set(name, (fieldCounts.get(name) ?? 0) + 1);
+    incrementCount(fieldCounts, name, retain);
     if (!configuredValueAllowlist.has(name)) continue;
     const values = Array.isArray(rawValue) ? rawValue : [rawValue];
     const seen = new Set<string>();
@@ -561,7 +635,7 @@ function countFrontmatterFields(
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
       const counts = valueCounts.get(name) ?? new Map<string, number>();
-      counts.set(normalized, (counts.get(normalized) ?? 0) + 1);
+      incrementCount(counts, normalized, retain);
       valueCounts.set(name, counts);
     }
   }
@@ -622,28 +696,22 @@ function detectNamingPattern(path: string): string {
   return "other";
 }
 
-function examplesFromNotes(
-  notes: Array<Record<string, unknown>>,
-  limit: number,
-  selection: ProfileExampleSelection,
-): ProfileExample[] {
-  const ranked =
-    selection === "representative" ? rankRepresentativeExamples(notes) : notes;
-  return ranked.slice(0, limit).map((note) => ({
-    noteId: String(note.note_id),
-    path: String(note.path),
-    title: typeof note.title === "string" ? note.title : null,
-  }));
+export function profileAttachmentReferenceCount(
+  note: Record<string, unknown>,
+): number {
+  const attachments = parseStringArray(note.attachment_refs_json);
+  const body = typeof note.body_text === "string" ? note.body_text : "";
+  return Math.max(attachments.length, extractAttachmentReferences(body).length);
 }
 
-function rankRepresentativeExamples(
-  notes: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  return [...notes].sort((a, b) => {
-    const scoreDelta = representativeScore(b) - representativeScore(a);
-    if (scoreDelta !== 0) return scoreDelta;
-    return String(a.path).localeCompare(String(b.path));
-  });
+function incrementCount<Key extends string | number>(
+  counts: Map<Key, number>,
+  key: Key,
+  retain?: RetainProfileKey,
+) {
+  const previous = counts.get(key);
+  if (previous === undefined) retain?.(String(key));
+  counts.set(key, (previous ?? 0) + 1);
 }
 
 function representativeScore(note: Record<string, unknown>): number {

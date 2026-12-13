@@ -29,6 +29,62 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
+it("checks the pCloud cursor on scheduled polls by default and preserves it on a failed full observation", async () => {
+  const { api } = make();
+  vi.stubGlobal("fetch", api.fetch);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-cursor-"));
+  try {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.index.dir = dir;
+    config.vault.pcloud = {
+      region: "eu",
+      folder_id: "1",
+      access_token: "synthetic-secret",
+      includes: ["Notes"],
+      poll_seconds: 300,
+    };
+    const poll = { pcloudPoll: true };
+    await indexVault(config, poll);
+    api.requests.length = 0;
+    expect(await indexVault(config, poll)).toMatchObject({ notesSkipped: 1 });
+    expect(api.requests.map((request) => request.method)).toEqual(["/diff"]);
+    const store = await IndexStore.open(getIndexPath(config));
+    try {
+      const baseline = () =>
+        store
+          .getDb()
+          .prepare("SELECT cursor,captured_at FROM pcloud_diff_baseline")
+          .get();
+      const prior = baseline();
+      api.set("Notes/Apple.md", "# Apple\n\nSynthetic blossom.\n");
+      api.partial = true;
+      await expect(indexVault(config, poll)).rejects.toMatchObject({
+        code: "SOURCE_UNAVAILABLE",
+      });
+      expect(baseline()).toEqual(prior);
+      api.partial = false;
+      expect(await indexVault(config, poll)).toMatchObject({ notesIndexed: 1 });
+      expect(baseline()).not.toEqual(prior);
+
+      for (const options of [undefined, poll]) {
+        if (options) config.vault.pcloud.diff_enabled = false;
+        api.requests.length = 0;
+        await indexVault(config, options);
+        expect(
+          api.requests.some((request) => request.method === "/listfolder"),
+        ).toBe(true);
+        if (options)
+          expect(
+            api.requests.some((request) => request.method === "/diff"),
+          ).toBe(false);
+      }
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 it("preserves 64-bit observation hashes and verifies exact byte digests", async () => {
   const { api, source } = make();
   const [observed] = await source.observe();

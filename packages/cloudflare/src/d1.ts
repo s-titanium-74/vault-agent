@@ -12,6 +12,13 @@ import {
 } from "@vault-agent/core/portable";
 import { CloudError } from "./errors.js";
 
+const SEARCH_PAGE_SIZE = 32;
+const FILTER_DATA = `json_object(
+  'path', n.path,
+  'tags_json', json_extract(n.data,'$.tags_json'),
+  'frontmatter_fields_json', json_extract(n.data,'$.frontmatter_fields_json')
+)`;
+
 export function ftsName(revision: string) {
   if (!/^[a-f0-9]{64}$/.test(revision))
     throw new CloudError("INDEX_INCOMPATIBLE", 409);
@@ -47,6 +54,13 @@ export class D1MetadataStore implements MetadataLexicalStore {
   }
   visible(row: IndexRow) {
     return !this.suppressed.has(String(JSON.parse(String(row.data)).path));
+  }
+  searchable(path: unknown) {
+    return (
+      typeof path === "string" &&
+      !this.suppressed.has(path) &&
+      this.allowed(path)
+    );
   }
   async getNote(id: string) {
     const rows = await this.rows(
@@ -114,13 +128,59 @@ export class D1MetadataStore implements MetadataLexicalStore {
     if (rows.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
     return rows.filter((r) => this.visible(r)).map((r) => this.decode(r));
   }
-  async matchingIds(filters?: NormalizedSearchFilters) {
-    return (await this.notes())
-      .filter((n) => !filters || noteMatchesSearchFilters(n, filters))
-      .map((n) => String(n.note_id));
+  async orientationPage(
+    after: string,
+    limit: number,
+    fields: "path" | "tags" | "facets",
+  ) {
+    const projection = {
+      path: "path",
+      tags: "path,json_extract(data,'$.tags_json') AS tags_json",
+      facets: `path,json_extract(data,'$.tags_json') AS tags_json,
+        json_extract(data,'$.has_frontmatter') AS has_frontmatter,
+        json_extract(data,'$.frontmatter_fields_json') AS frontmatter_fields_json,
+        json_extract(data,'$.frontmatter_title') AS frontmatter_title,
+        json_extract(data,'$.aliases_json') AS aliases_json,
+        json_extract(data,'$.date_value') AS date_value,
+        json_extract(data,'$.created_value') AS created_value,
+        json_extract(data,'$.updated_value') AS updated_value`,
+    };
+    const rows = await this.rows(
+      `SELECT ${projection[fields]} FROM notes WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
+      [this.revision, after, limit + 1],
+    );
+    const page = rows.slice(0, limit);
+    return {
+      items: page.filter((row) => this.searchable(row.path)),
+      cursor: rows.length > limit ? String(page.at(-1)!.path) : undefined,
+    };
   }
-  async hasMatchingNotes(filters: NormalizedSearchFilters) {
-    return (await this.matchingIds(filters)).length > 0;
+  private async rankedCandidates(
+    sql: string,
+    values: (string | number)[],
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ) {
+    const candidates: IndexRow[] = [];
+    for (
+      let offset = 0;
+      candidates.length < limit;
+      offset += SEARCH_PAGE_SIZE
+    ) {
+      const page = await this.rows(sql, [...values, SEARCH_PAGE_SIZE, offset]);
+      for (const { note_data, note_path, ...candidate } of page) {
+        if (
+          this.searchable(note_path) &&
+          (!filters ||
+            noteMatchesSearchFilters(JSON.parse(String(note_data)), filters))
+        ) {
+          candidates.push(candidate);
+          if (candidates.length === limit) break;
+        }
+      }
+      if (page.length < SEARCH_PAGE_SIZE) break;
+    }
+    return candidates;
   }
   async searchLexical(
     query: string,
@@ -129,11 +189,15 @@ export class D1MetadataStore implements MetadataLexicalStore {
   ) {
     const match = escapeFTSQuery(query);
     if (!match) return [];
-    const ids = await this.matchingIds(filters);
     const fts = ftsName(this.revision);
-    return this.rows(
-      `SELECT f.chunk_id, bm25(${fts}) AS rank FROM ${fts} f JOIN chunks c ON c.revision=? AND c.chunk_id=f.chunk_id WHERE ${fts} MATCH ? AND c.note_id IN (SELECT value FROM json_each(?)) ORDER BY rank, f.rowid LIMIT ?`,
-      [this.revision, match, JSON.stringify(ids), limit],
+    return this.rankedCandidates(
+      `SELECT f.chunk_id, bm25(${fts}) AS rank, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
+       FROM ${fts} f JOIN chunks c ON c.revision=? AND c.chunk_id=f.chunk_id
+       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       WHERE ${fts} MATCH ? ORDER BY rank, f.rowid LIMIT ? OFFSET ?`,
+      [this.revision, match],
+      limit,
+      filters,
     );
   }
   async searchTrigrams(
@@ -143,17 +207,16 @@ export class D1MetadataStore implements MetadataLexicalStore {
   ) {
     const grams = textToTrigrams(query);
     if (!grams.length) return [];
-    const ids = await this.matchingIds(filters);
-    return this.rows(
-      `SELECT g.chunk_id, COUNT(DISTINCT gram) AS matched_grams, ? AS total_query_grams, CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage FROM grams g JOIN chunks c ON c.revision=g.revision AND c.chunk_id=g.chunk_id WHERE g.revision=? AND gram IN (SELECT value FROM json_each(?)) AND c.note_id IN (SELECT value FROM json_each(?)) GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ?`,
-      [
-        grams.length,
-        grams.length,
-        this.revision,
-        JSON.stringify(grams),
-        JSON.stringify(ids),
-        limit,
-      ],
+    return this.rankedCandidates(
+      `SELECT g.chunk_id, COUNT(DISTINCT gram) AS matched_grams, ? AS total_query_grams,
+              CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
+       FROM grams g JOIN chunks c ON c.revision=g.revision AND c.chunk_id=g.chunk_id
+       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       WHERE g.revision=? AND gram IN (SELECT value FROM json_each(?))
+       GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ? OFFSET ?`,
+      [grams.length, grams.length, this.revision, JSON.stringify(grams)],
+      limit,
+      filters,
     );
   }
   async searchNotes(
@@ -161,15 +224,47 @@ export class D1MetadataStore implements MetadataLexicalStore {
     limit: number,
     filters?: NormalizedSearchFilters,
   ) {
-    return matchFallbackNotes(
-      (await this.notes()).filter(
-        (n) =>
-          (n.oversized || n.empty) &&
-          (!filters || noteMatchesSearchFilters(n, filters)),
-      ),
-      query,
-      limit,
+    const matches: IndexRow[] = [];
+    let afterPath = "";
+    while (matches.length < limit) {
+      const page = await this.rows(
+        `SELECT path, data FROM notes WHERE revision=? AND path>?
+         AND (json_extract(data,'$.oversized') OR json_extract(data,'$.empty'))
+         ORDER BY path LIMIT ?`,
+        [this.revision, afterPath, SEARCH_PAGE_SIZE],
+      );
+      const notes = page
+        .filter((row) => this.searchable(row.path))
+        .map((row) => this.decode(row))
+        .filter((note) => noteMatchesSearchFilters(note, filters));
+      matches.push(...matchFallbackNotes(notes, query, limit - matches.length));
+      if (page.length < SEARCH_PAGE_SIZE) break;
+      afterPath = String(page.at(-1)!.path);
+    }
+    return matches;
+  }
+
+  async vectorCandidates(ids: string[], filters?: NormalizedSearchFilters) {
+    const workFields = this.incremental
+      ? "w.vector_id, w.input_key"
+      : "NULL AS vector_id, NULL AS input_key";
+    const workJoin = this.incremental
+      ? "LEFT JOIN vector_work w ON w.revision=c.revision AND w.chunk_id=c.chunk_id"
+      : "";
+    const rows = await this.rows(
+      `SELECT c.chunk_id, json_extract(c.data,'$.path') AS chunk_path,
+              json_extract(c.data,'$.content_hash') AS chunk_hash,
+              n.path AS note_path, json_extract(n.data,'$.content_hash') AS note_hash,
+              s.digest AS source_digest, ${filters ? FILTER_DATA : "NULL"} AS note_data,
+              ${workFields}
+       FROM json_each(?) requested
+       JOIN chunks c ON c.revision=? AND c.chunk_id=requested.value
+       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       LEFT JOIN sources s ON s.revision=n.revision AND s.path=n.path AND s.kind='note'
+       ${workJoin}`,
+      [JSON.stringify(ids), this.revision],
     );
+    return new Map(rows.map((row) => [row.chunk_id, row]));
   }
 
   async aggregate(): Promise<AggregateIndexView> {

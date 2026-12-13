@@ -233,6 +233,18 @@ it("requires consent independently of bindings and performs no provider work for
   expect(binding.query).not.toHaveBeenCalled();
 });
 
+it("finds a filtered semantic match beyond the unfiltered window for a small limit", async () => {
+  const target = seed.chunks.findIndex((c) => c.path === "Guide/Huerto.md");
+  expect(target).toBeGreaterThanOrEqual(0);
+  records.push(...records.splice(target, 1));
+  expect(records.length).toBeGreaterThan(3);
+  const result = await core.search(context(), "fruit", "embedding", 1, {
+    pathPrefix: ["Guide/Huerto.md"],
+  });
+  expect(result.results.map((item) => item.path)).toEqual(["Guide/Huerto.md"]);
+  expect(binding.query.mock.calls[0]![1].topK).toBe(100);
+});
+
 it("reports generation readiness and rejects dimension, model and descriptor mismatch", async () => {
   expect(
     (await (await RetrievalService.open(env)).status("vault.example.invalid"))

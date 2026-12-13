@@ -28,6 +28,7 @@ export type Env = Omit<
   PCLOUD_REGION?: "us" | "eu";
   PCLOUD_FOLDER_ID?: string;
   PCLOUD_ACCESS_TOKEN?: string;
+  PCLOUD_DIFF_ENABLED?: string;
   READ_TOKEN: string;
   ADMIN_TOKEN: string;
   READWRITE_TOKEN?: string;
@@ -97,6 +98,13 @@ export function config(env: Env) {
     if (
       env.INGESTION_ENABLED !== undefined &&
       !["true", "false"].includes(String(env.INGESTION_ENABLED))
+    )
+      throw new Error();
+    if (
+      env.PCLOUD_DIFF_ENABLED !== undefined &&
+      (!["true", "false"].includes(env.PCLOUD_DIFF_ENABLED) ||
+        (env.PCLOUD_DIFF_ENABLED === "true" &&
+          env.SOURCE_PROVIDER !== "pcloud"))
     )
       throw new Error();
     const includes = strings(env.INCLUDE_PATHS);
