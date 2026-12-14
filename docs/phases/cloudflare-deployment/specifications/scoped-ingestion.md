@@ -82,7 +82,9 @@ Each checkpoint lists at most 100 objects, parses at most one note, writes one
 chunk, resolves one note's links, processes one embedding input, or validates
 one source object. Each Cron run executes at most 8 checkpoints and stops
 starting work after 20 seconds. Persist state before returning. A failed job
-retains the last good snapshot and the next cron retries a new scan. No logs
+retains the last good snapshot. Cron retries a new scan after failure, except
+for terminal pCloud jobs that require an explicit new index request. See
+[pCloud ingestion recovery](pcloud-scale.md#recovery-during-ingestion). No logs
 contain source paths, bodies, queries or provider errors.
 
 Target detection is one minute plus `ceil(source-list-pages / 8)` minutes;

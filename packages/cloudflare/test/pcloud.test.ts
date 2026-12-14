@@ -34,6 +34,7 @@ it.each(["review", "direct"] as const)(
     const admin = "a".repeat(64);
     let loseUploadResponse = false;
     let rateLimitFolder = false;
+    let downloadFailure: number | undefined;
     let diffEdit: { path: string; parentId: string } | undefined;
     const mf = new Miniflare(
       convertV4MiniflareOptions({
@@ -43,6 +44,18 @@ it.each(["review", "direct"] as const)(
         d1Databases: { DB: "pcloud-synthetic" },
         // Deliberately no r2Buckets option.
         outboundService: async (request) => {
+          const url = new URL(request.url);
+          if (
+            url.hostname === api.downloadHost &&
+            downloadFailure &&
+            downloadFailure < 600
+          )
+            return new Response(null, {
+              status: downloadFailure,
+              headers: downloadFailure === 429 ? { "Retry-After": "180" } : {},
+            });
+          if (downloadFailure === 5002 && url.pathname === "/getfilelink")
+            return Response.json({ result: 5002 });
           const body = request.headers
             .get("Content-Type")
             ?.startsWith("multipart/form-data")
@@ -264,6 +277,8 @@ it.each(["review", "direct"] as const)(
         );
       };
       api.requests.length = 0;
+      if (mode === "review")
+        api.set("Notes/Quince.md", "# Quince\n\nSynthetic orchard.");
       let resumed = (await request("/index", {})).data;
       const advance = async (job: { jobId: string; checkpoint: number }) =>
         (
@@ -295,7 +310,99 @@ it.each(["review", "direct"] as const)(
         )
         .bind(retry.jobId)
         .run();
-      const initial = await run(retry);
+      let initial;
+      if (mode === "review") {
+        let job = retry;
+        for (
+          let n = 0;
+          n < 20 && job.filesProcessed < 2 && job.state !== "failed";
+          n++
+        )
+          job = await advance(job);
+        expect(job).toMatchObject({
+          state: "files",
+          filesProcessed: 2,
+          retryAt: null,
+        });
+        const checkpoint = job.checkpoint;
+        const downloads = api.requests.filter(
+          (r) => r.host === api.downloadHost,
+        );
+        expect(downloads).toHaveLength(2);
+        const status = async () => (await request("/status")).data.deployment;
+        const currentJob = async () =>
+          (await request(`/jobs/${job.jobId}`)).data;
+        const expireRetry = async () => {
+          await db
+            .prepare(
+              "UPDATE ingestion_jobs SET data=json_set(data,'$.sourceRetryAt',0) WHERE id=?",
+            )
+            .bind(job.jobId)
+            .run();
+        };
+        for (const [code, delay] of [
+          [408, 2000],
+          [503, 4000],
+          [5002, 8000],
+          [429, 180000],
+        ] as const) {
+          downloadFailure = code;
+          const attempt = Date.now();
+          await request("/__tick");
+          const waiting = await currentJob();
+          expect(waiting).toMatchObject({
+            jobId: job.jobId,
+            state: "files",
+            checkpoint,
+            filesProcessed: 2,
+            error: {
+              code:
+                code === 429
+                  ? "SOURCE_RATE_LIMITED"
+                  : "SOURCE_TEMPORARY_UNAVAILABLE",
+            },
+          });
+          expect(waiting.retryAt).toBeGreaterThanOrEqual(attempt + delay);
+          expect(await status()).toMatchObject({
+            activeRevision: null,
+            activeJobId: job.jobId,
+            detection: { retryAt: waiting.retryAt },
+          });
+          const reads = api.requests.length;
+          await request("/__tick");
+          expect((await advance(waiting)).checkpoint).toBe(checkpoint);
+          expect(api.requests).toHaveLength(reads);
+          await expireRetry();
+        }
+        downloadFailure = undefined;
+        api.set(
+          "Notes/Quince.md",
+          "# Quince\n\nSynthetic cultivar after enumeration.",
+        );
+        job = await advance(job);
+        expect(job).toMatchObject({
+          state: "files",
+          sourceRecovery: "SOURCE_FILE_REOBSERVED",
+          filesProcessed: 2,
+        });
+        expect((await status()).activeRevision).toBeNull();
+        await request("/__tick");
+        initial = await run(await currentJob());
+        expect(initial).toMatchObject({ jobId: job.jobId, filesProcessed: 3 });
+        expect(
+          api.requests.filter((r) => r.host === api.downloadHost),
+        ).toHaveLength(3);
+        expect(
+          await request("/search", { query: "cultivar", mode: "lexical" }),
+        ).toMatchObject({
+          status: 200,
+          data: {
+            results: [expect.objectContaining({ path: "Notes/Quince.md" })],
+          },
+        });
+      } else {
+        initial = await run(retry);
+      }
       expect(initial.error).toBeNull();
       expect(initial.state).toBe("complete");
       const scanningRequests = api.requests.filter(
@@ -305,6 +412,9 @@ it.each(["review", "direct"] as const)(
         true,
       );
       if (mode === "review") {
+        api.files.delete("Notes/Quince.md");
+        const reconciled = await run();
+        expect(reconciled).toMatchObject({ state: "complete" });
         api.requests.length = 0;
         expect((await request("/__tick")).status).toBe(200);
         expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
@@ -312,7 +422,7 @@ it.each(["review", "direct"] as const)(
           await db
             .prepare("SELECT job FROM ingestion_state WHERE id=1")
             .first(),
-        ).toEqual({ job: initial.jobId });
+        ).toEqual({ job: reconciled.jobId });
       }
       await compare();
       const id = await core.noteIdFromPath("Notes/Apple.md");
@@ -431,16 +541,85 @@ it.each(["review", "direct"] as const)(
         ).data;
       expect(job.state).toBe("publishing");
       api.set("Notes/Race.md", "# Race\n");
-      job = await run(job);
-      expect(job.state).toBe("failed");
+      const abandonedRevision = job.targetRevision;
+      for (let n = 0; n < 10 && job.state === "publishing"; n++)
+        job = await advance(job);
+      expect(job).toMatchObject({
+        state: "pcloud_resetting",
+        sourceRecovery: "SOURCE_VALIDATION_CHANGED",
+      });
+      expect(job.targetRevision).not.toBe(abandonedRevision);
       expect((await request("/status")).data.deployment.activeRevision).toBe(
         prior,
       );
-      expect(await run()).toMatchObject({ state: "complete" });
+      expect(await run(job)).toMatchObject({
+        jobId: job.jobId,
+        state: "complete",
+      });
       await compare();
       if (mode === "review") {
         const published = (await request("/status")).data.deployment
           .activeRevision;
+        let rebuilding = (await request("/reindex", {})).data;
+        for (
+          let n = 0;
+          n < 20 &&
+          rebuilding.filesProcessed < 2 &&
+          rebuilding.state !== "failed";
+          n++
+        )
+          rebuilding = await advance(rebuilding);
+        expect(rebuilding).toMatchObject({ state: "files", filesProcessed: 2 });
+        downloadFailure = 503;
+        for (let n = 0; n < 7; n++) {
+          rebuilding = await advance(rebuilding);
+          expect(rebuilding).toMatchObject({
+            state: "files",
+            filesProcessed: 2,
+            retryAt: expect.any(Number),
+          });
+          if (n === 0)
+            expect((await request("/status")).data.deployment).toMatchObject({
+              activeRevision: published,
+              activeJobId: rebuilding.jobId,
+              detection: { state: "updating", retryAt: rebuilding.retryAt },
+            });
+          await db
+            .prepare(
+              "UPDATE ingestion_jobs SET data=json_set(data,'$.sourceRetryAt',0) WHERE id=?",
+            )
+            .bind(rebuilding.jobId)
+            .run();
+        }
+        const saved = await request("/search", {
+          query: "race",
+          mode: "lexical",
+        });
+        expect(saved).toMatchObject({
+          status: 200,
+          revision: { snapshot: published },
+          data: {
+            results: [expect.objectContaining({ path: "Notes/Race.md" })],
+          },
+        });
+        const failed = await advance(rebuilding);
+        expect(failed).toMatchObject({
+          jobId: rebuilding.jobId,
+          state: "failed",
+          filesProcessed: 2,
+          retryAt: null,
+          error: {
+            code: "SOURCE_TEMPORARY_UNAVAILABLE",
+            recovery: expect.any(String),
+          },
+        });
+        downloadFailure = undefined;
+        await request("/__tick");
+        expect((await request("/status")).data.deployment).toMatchObject({
+          activeRevision: published,
+          activeJobId: null,
+          detection: { state: "stale", lastJobId: failed.jobId, retryAt: null },
+        });
         await db
           .prepare(
             "CREATE TRIGGER synthetic_full BEFORE INSERT ON ingestion_entries BEGIN SELECT raise(ABORT, 'Exceeded maximum DB size.'); END",

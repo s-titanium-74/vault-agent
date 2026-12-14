@@ -1,4 +1,4 @@
-import { isPCloud, readPCloudEntry } from "./source.js";
+import { isPCloud, pcloudSource, readPCloudEntry } from "./source.js";
 import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
 import { resolvePCloudLinks, stagePCloudLinkNames } from "./pcloud-links.js";
 import {
@@ -98,6 +98,11 @@ type Data = {
   removedPaths?: string[];
   sourceRetryAt?: number;
   sourceRetryCount?: number;
+  sourceRecovery?: string;
+  pcloudReconciliations?: number;
+  pcloudFileRepairs?: number;
+  pcloudResign?: boolean;
+  stopPCloudCron?: boolean;
 };
 type Job = {
   id: string;
@@ -200,7 +205,11 @@ function publicJob(row: Job) {
         ? "Reduce the number of direct children in the folder, then start a new scan."
         : row.error === "SOURCE_TOO_LARGE" && row.kind === "scan"
           ? "Reduce the source file size, then start a new scan."
-          : undefined;
+          : d.stopPCloudCron
+            ? (d.sourceRetryCount ?? 0) >= 7
+              ? "Source retry limit reached. Resolve the source error, then start a new index job."
+              : "Resolve the source error, then start a new index job."
+            : undefined;
   return {
     jobId: row.id,
     state: row.state,
@@ -208,6 +217,8 @@ function publicJob(row: Job) {
     parentRevision: d.parentSnapshot ?? d.parent,
     targetRevision: d.revision,
     retryAfterMs: Math.max(1000, (d.sourceRetryAt ?? 0) - Date.now()),
+    retryAt: d.sourceRetryAt ?? null,
+    sourceRecovery: d.sourceRecovery ?? null,
     error: row.error
       ? { code: row.error, ...(recovery ? { recovery } : {}) }
       : null,
@@ -325,13 +336,14 @@ async function pcloudSizePage(
 // One statement captures the durable reader/writer state on either side of LIST.
 async function detectionFence(env: Env) {
   return env.DB.prepare(
-    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.pcloudDiffBaseline.captured_at') AS diff_captured_at,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
+    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.stopPCloudCron') AS stop_pcloud_cron,json_extract(j.data,'$.pcloudDiffBaseline.captured_at') AS diff_captured_at,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
   ).first<{
     job: string | null;
     signature: string | null;
     error: string | null;
     state: string | null;
     checkpoint: number | null;
+    stop_pcloud_cron: number | null;
     diff_captured_at: number | null;
     store: string | null;
     snapshot: string | null;
@@ -882,6 +894,53 @@ function ingestionErrorCode(error: unknown) {
   }
   return "INGESTION_FAILED";
 }
+function pcloudRevisionChanged(error: unknown) {
+  return [
+    "SOURCE_REVISION_MISMATCH",
+    "SOURCE_NOT_FOUND",
+    "SOURCE_EXCLUDED",
+  ].includes(ingestionErrorCode(error));
+}
+
+async function extendedPCloudSignature(env: Env, d: Data) {
+  return (
+    (d.filesAccepted ?? 0) > 500 ||
+    (d.parent !== null &&
+      !!(await env.DB.prepare(
+        "SELECT 1 FROM pcloud_snapshot_sizes WHERE revision=?",
+      )
+        .bind(d.parent)
+        .first()))
+  );
+}
+
+async function pcloudSignaturePage(env: Env, job: string, d: Data) {
+  const { results } = await env.DB.prepare(
+    "SELECT path,size,etag,updated FROM ingestion_entries WHERE job=? AND path>? ORDER BY path LIMIT 100",
+  )
+    .bind(job, d.planCursor ?? "")
+    .all<{ path: string; size: number; etag: string; updated: string }>();
+  const seed = ["pcloud-source-signature-v1", d.policy];
+  if (!results.length) {
+    d.signature =
+      d.planHash ?? (await core.contentRevision(JSON.stringify(seed)));
+    return false;
+  }
+  d.planCursor = results.at(-1)!.path;
+  d.planHash = await core.contentRevision(
+    JSON.stringify([
+      d.planHash ?? seed,
+      results.map((entry) => [
+        entry.path,
+        entry.size,
+        entry.etag,
+        entry.updated,
+      ]),
+    ]),
+  );
+  return true;
+}
+
 export async function advance(env: Env, id: string, checkpoint?: number) {
   let job = await getJob(env, id);
   if (job.state === "complete") {
@@ -926,9 +985,17 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
   }
   const token = crypto.randomUUID();
   const lock = await env.DB.prepare(
-    "UPDATE ingestion_jobs SET lease=?,lease_until=?,attempts=attempts+1 WHERE id=? AND checkpoint=? AND lease_until<?",
+    "UPDATE ingestion_jobs SET lease=?,lease_until=?,attempts=attempts+1 WHERE id=? AND checkpoint=? AND data=? AND state=? AND lease_until<?",
   )
-    .bind(token, Date.now() + 120000, id, job.checkpoint, Date.now())
+    .bind(
+      token,
+      Date.now() + 120000,
+      id,
+      job.checkpoint,
+      job.data,
+      job.state,
+      Date.now(),
+    )
     .run();
   if (!lock.meta.changes) return publicJob(await getJob(env, id));
   try {
@@ -937,24 +1004,37 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     await step(env, job, token, d);
   } catch (error) {
     const code = ingestionErrorCode(error);
+    const pcloudScan = job.kind === "scan" && isPCloud(env);
+    const sourceTransient =
+      code === "SOURCE_RATE_LIMITED" || code === "SOURCE_TEMPORARY_UNAVAILABLE";
+    const retry = JSON.parse(job.data) as Data;
     if (
-      job.kind === "scan" &&
-      isPCloud(env) &&
-      [
-        "SOURCE_RATE_LIMITED",
-        "SOURCE_TEMPORARY_UNAVAILABLE",
-        "EMBEDDING_TEMPORARY_UNAVAILABLE",
-      ].includes(code)
+      pcloudScan &&
+      ((sourceTransient && (retry.sourceRetryCount ?? 0) < 7) ||
+        code === "EMBEDDING_TEMPORARY_UNAVAILABLE")
     ) {
-      const retry = JSON.parse(job.data) as Data;
       retry.sourceRetryCount = Math.min((retry.sourceRetryCount ?? 0) + 1, 7);
-      retry.sourceRetryAt = Date.now() + 1000 * 2 ** retry.sourceRetryCount;
+      retry.sourceRetryAt =
+        Date.now() +
+        Math.max(
+          1000 * 2 ** retry.sourceRetryCount,
+          error instanceof core.SourceError ? (error.retryAfterMs ?? 0) : 0,
+        );
       await env.DB.prepare(
         "UPDATE ingestion_jobs SET data=?,error=?,attempts=0,lease=NULL,lease_until=0 WHERE id=? AND lease=?",
       )
         .bind(JSON.stringify(retry), code, id, token)
         .run();
       return jobStatus(env, id);
+    }
+    delete retry.sourceRetryAt;
+    if (pcloudScan) {
+      // Writer races and deploy changes can be replanned by the next tick.
+      retry.stopPCloudCron =
+        code.startsWith("SOURCE_") ||
+        code === "INDEX_STORAGE_FULL" ||
+        code === "INDEX_BUDGET_EXCEEDED";
+      retry.sourceRecovery = d.sourceRecovery;
     }
     await env.DB.batch([
       ...(d.incremental &&
@@ -971,8 +1051,8 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
         "UPDATE ingestion_state SET error=? WHERE id=1 AND job=? AND EXISTS(SELECT 1 FROM ingestion_jobs WHERE id=? AND lease=?)",
       ).bind(code, id, id, token),
       env.DB.prepare(
-        "UPDATE ingestion_jobs SET state='failed',error=?,lease=NULL,lease_until=0 WHERE id=? AND lease=?",
-      ).bind(code, id, token),
+        "UPDATE ingestion_jobs SET state='failed',error=?,data=?,lease=NULL,lease_until=0 WHERE id=? AND lease=?",
+      ).bind(code, JSON.stringify(retry), id, token),
     ]);
   }
   job = await getJob(env, id);
@@ -987,21 +1067,70 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     throw new CloudError("CONFIGURATION_CHANGED", 409);
   const save = (state: string, sql: D1PreparedStatement[] = []) =>
     fenced(env, job, token, sql, state, d);
-  const fallbackToFullScan = () => {
-    d.pcloudSelective = undefined;
-    d.pcloudDeltaPaths = undefined;
-    d.pcloudDiffBaseline = undefined;
-    d.incremental = false;
-    d.signature = undefined;
-    d.updatePath = undefined;
-    d.filesAccepted = 0;
-    d.filesProcessed = 0;
-    d.notesSkipped = 0;
-    d.chunksProcessed = 0;
-    d.manifest = emptyManifest(env);
-    return save("pcloud_scan_baseline", [
-      env.DB.prepare("DELETE FROM prepared_deltas WHERE job=?").bind(job.id),
-      env.DB.prepare("DELETE FROM ingestion_entries WHERE job=?").bind(job.id),
+  const fallbackToFullScan = async (reason: string) => {
+    d.sourceRecovery = reason;
+    const reconciliations = (d.pcloudReconciliations ?? 0) + 1;
+    if (reconciliations > 2)
+      throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
+    await fenced(env, job, token, [], "pcloud_resetting", {
+      layout: d.layout,
+      observations: d.observations,
+      parent: d.parent,
+      parentSnapshot: d.parentSnapshot,
+      parentEpoch: d.parentEpoch,
+      revision: await core.contentRevision(crypto.randomUUID()),
+      manifest: emptyManifest(env),
+      policy: d.policy,
+      semantic: d.semantic,
+      force: d.force,
+      requireEmbeddings: d.requireEmbeddings,
+      sourceRecovery: reason,
+      pcloudReconciliations: reconciliations,
+    });
+  };
+  const recoverPCloudFile = async (entry: Entry, error: unknown) => {
+    if (!isPCloud(env) || !pcloudRevisionChanged(error)) throw error;
+    if (d.pcloudSelective) {
+      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+      return;
+    }
+    const observed = await pcloudSource(env)
+      .observeNote(entry.path)
+      .catch((error: unknown) => {
+        if (pcloudRevisionChanged(error)) return null;
+        throw error;
+      });
+    const old = entry.etag ? (JSON.parse(entry.etag) as unknown[]) : [];
+    const actual = observed ? (JSON.parse(observed.version) as unknown[]) : [];
+    if (
+      !observed ||
+      old.length !== 5 ||
+      old[0] !== actual[0] ||
+      old[4] !== actual[4]
+    ) {
+      await fallbackToFullScan("SOURCE_MEMBERSHIP_CHANGED");
+      return;
+    }
+    if (observed.version === entry.etag || (d.pcloudFileRepairs ?? 0) >= 3) {
+      await fallbackToFullScan("SOURCE_FILE_UNSTABLE");
+      return;
+    }
+    d.sourceRecovery = "SOURCE_FILE_REOBSERVED";
+    d.pcloudFileRepairs = (d.pcloudFileRepairs ?? 0) + 1;
+    d.pcloudResign = true;
+    delete d.planHash;
+    delete d.planCursor;
+    await save(job.state, [
+      env.DB.prepare(
+        "UPDATE ingestion_entries SET size=?,etag=?,object_version=?,updated=?,digest=NULL WHERE job=? AND path=? AND processed=0",
+      ).bind(
+        observed.size,
+        observed.version,
+        observed.version,
+        observed.updated,
+        job.id,
+        entry.path,
+      ),
     ]);
   };
   const prepareDelta = () =>
@@ -1020,10 +1149,33 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     await save("scanning");
     return;
   }
+  if (job.state === "pcloud_resetting") {
+    for (const table of [
+      "prepared_deltas",
+      "pcloud_scan_nodes",
+      "pcloud_link_names",
+      "ingestion_entries",
+    ]) {
+      const remaining = await env.DB.prepare(
+        `SELECT 1 FROM ${table} WHERE job=? LIMIT 1`,
+      )
+        .bind(job.id)
+        .first();
+      if (!remaining) continue;
+      await save("pcloud_resetting", [
+        env.DB.prepare(
+          `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE job=? LIMIT 500)`,
+        ).bind(job.id),
+      ]);
+      return;
+    }
+    await save("pcloud_scan_baseline");
+    return;
+  }
   if (job.state === "pcloud_selective") {
     const plan = d.pcloudSelective;
     if (!plan || !pcloudDiffEnabled(env)) {
-      await fallbackToFullScan();
+      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
     d.pcloudDeltaPaths = plan.entries.map(({ path }) => path);
@@ -1069,9 +1221,10 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         d.pcloudSelective,
         d.policy!,
         Date.now() + 15000,
+        true,
       ))
     ) {
-      await fallbackToFullScan();
+      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
     if (job.state === "validating") {
@@ -1159,14 +1312,29 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       await save("scanning");
       return;
     }
-    const folder = await scanPCloudFolder(env, job.id, job.state);
+    let folder;
+    try {
+      folder = await scanPCloudFolder(env, job.id, job.state);
+      if (!folder) await assertPCloudScanComplete(env, job.id, job.state);
+    } catch (error) {
+      if (
+        !pcloudRevisionChanged(error) ||
+        ingestionErrorCode(error) === "SOURCE_EXCLUDED"
+      )
+        throw error;
+      await fallbackToFullScan(
+        job.state === "scanning"
+          ? "SOURCE_FOLDER_CHANGED"
+          : "SOURCE_VALIDATION_CHANGED",
+      );
+      return;
+    }
     if (folder) {
       if (job.state === "scanning")
         d.filesAccepted = (d.filesAccepted ?? 0) + folder.noteCount;
       await save(job.state, folder.statements);
       return;
     }
-    await assertPCloudScanComplete(env, job.id, job.state);
     if (job.state !== "publishing") {
       await save(job.state === "scanning" ? "planning" : "publishing");
       return;
@@ -1213,41 +1381,30 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     await save(page.truncated ? "scanning" : "planning", rows);
     return;
   }
-  if (job.state === "planning") {
-    if (
-      isPCloud(env) &&
-      ((d.filesAccepted ?? 0) > 500 ||
-        (d.parent &&
-          (await env.DB.prepare(
-            "SELECT 1 FROM pcloud_snapshot_sizes WHERE revision=?",
-          )
-            .bind(d.parent)
-            .first())))
-    ) {
+  if (job.state === "pcloud_resigning") {
+    if (await extendedPCloudSignature(env, d)) {
+      if (await pcloudSignaturePage(env, job.id, d)) {
+        await save("pcloud_resigning");
+        return;
+      }
+    } else {
       const { results } = await env.DB.prepare(
-        "SELECT path,size,etag,updated FROM ingestion_entries WHERE job=? AND path>? ORDER BY path LIMIT 100",
+        "SELECT path,kind,size,etag,object_version,updated FROM ingestion_entries WHERE job=? ORDER BY path LIMIT 500",
       )
-        .bind(job.id, d.planCursor ?? "")
-        .all<{ path: string; size: number; etag: string; updated: string }>();
-      const seed = ["pcloud-source-signature-v1", d.policy];
-      if (results.length) {
-        d.planCursor = results.at(-1)!.path;
-        d.planHash = await core.contentRevision(
-          JSON.stringify([
-            d.planHash ?? seed,
-            results.map((entry) => [
-              entry.path,
-              entry.size,
-              entry.etag,
-              entry.updated,
-            ]),
-          ]),
-        );
+        .bind(job.id)
+        .all<Entry>();
+      d.signature = await sourceSignature(env, results);
+    }
+    delete d.pcloudResign;
+    await save(d.incremental ? "delta_prepare" : "chunks");
+    return;
+  }
+  if (job.state === "planning") {
+    if (isPCloud(env) && (await extendedPCloudSignature(env, d))) {
+      if (await pcloudSignaturePage(env, job.id, d)) {
         await save("planning");
         return;
       }
-      d.signature =
-        d.planHash ?? (await core.contentRevision(JSON.stringify(seed)));
       const previous = await env.DB.prepare(
         "SELECT i.signature,s.manifest FROM ingestion_state i LEFT JOIN snapshots s ON s.revision=? WHERE i.id=1",
       )
@@ -1440,29 +1597,20 @@ async function step(env: Env, job: Job, token: string, d: Data) {
           ).bind(JSON.stringify(d.pcloudDeltaPaths), job.id)
     ).first<Entry>();
     if (!entry) {
-      await save("delta_prepare");
+      await save(d.pcloudResign ? "pcloud_resigning" : "delta_prepare");
       return;
     }
     let prepared;
     try {
       prepared = await stageDeltaFile(env, job.id, d.parent!, entry);
     } catch (error) {
-      if (
-        !d.pcloudSelective ||
-        ![
-          "SOURCE_REVISION_MISMATCH",
-          "SOURCE_NOT_FOUND",
-          "SOURCE_EXCLUDED",
-          "REVISION_CONFLICT",
-        ].includes(ingestionErrorCode(error))
-      )
-        throw error;
-      await fallbackToFullScan();
+      await recoverPCloudFile(entry, error);
       return;
     }
     d.filesProcessed = (d.filesProcessed ?? 0) + 1;
     if (prepared.reused && entry.kind === "note")
       d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+    delete d.pcloudFileRepairs;
     await save("delta_files", prepared.statements);
     return;
   }
@@ -1470,7 +1618,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     const delta = await prepareDelta();
     if (!delta.fits) {
       if (d.pcloudSelective) {
-        await fallbackToFullScan();
+        await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
         return;
       }
       d.incremental = false;
@@ -1498,7 +1646,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       .bind(job.id)
       .first<Entry>();
     if (!entry) {
-      await save("chunks");
+      await save(d.pcloudResign ? "pcloud_resigning" : "chunks");
       return;
     }
     if (!config(env).allowed(entry.path))
@@ -1516,6 +1664,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       if (previous) {
         d.filesProcessed = (d.filesProcessed ?? 0) + 1;
         d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+        delete d.pcloudFileRepairs;
         await save("files", [
           env.DB.prepare(
             "INSERT INTO sources SELECT ?,path,kind,size,digest,updated FROM sources WHERE revision=? AND path=?",
@@ -1537,8 +1686,14 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       }
     }
     let bytes: Uint8Array;
-    if (isPCloud(env)) bytes = await readPCloudEntry(env, entry);
-    else {
+    if (isPCloud(env)) {
+      try {
+        bytes = await readPCloudEntry(env, entry);
+      } catch (error) {
+        await recoverPCloudFile(entry, error);
+        return;
+      }
+    } else {
       const obj = await env.SOURCE!.get(sourcePrefix(env) + entry.path, {
         onlyIf: { etagMatches: entry.etag! },
       });
@@ -1656,6 +1811,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         ),
       );
     d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+    delete d.pcloudFileRepairs;
     await save("files", sql);
     return;
   }
@@ -1953,7 +2109,7 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     if (d.incremental) {
       const delta = await prepareDelta();
       if (!delta.fits && d.pcloudSelective) {
-        await fallbackToFullScan();
+        await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
         return;
       }
       if (!delta.fits) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
@@ -2010,6 +2166,11 @@ const logCodes = new Set([
   "EMBEDDING_UNAVAILABLE",
   "SOURCE_REVISION_MISMATCH",
   "SOURCE_UNAVAILABLE",
+  "SOURCE_TEMPORARY_UNAVAILABLE",
+  "SOURCE_RATE_LIMITED",
+  "SOURCE_AUTH_FAILED",
+  "SOURCE_NOT_UTF8",
+  "EMBEDDING_TEMPORARY_UNAVAILABLE",
   "SOURCE_FOLDER_TOO_LARGE",
   "SOURCE_TOO_LARGE",
   "INDEX_STORAGE_FULL",
@@ -2056,8 +2217,11 @@ export async function tick(
         : null);
     const probe = resumed
       ? { result: "resumed" as const, files: 0, pages: 0 }
-      : await probeSources(env, deadline);
+      : state?.state === "failed" && state.stop_pcloud_cron && isPCloud(env)
+        ? { result: "deferred" as const, files: 0, pages: 0 }
+        : await probeSources(env, deadline);
     let failure: string | undefined;
+    let waiting: string | undefined;
     if (
       probe.result !== "unchanged" &&
       !(isPCloud(env) && probe.result === "deferred")
@@ -2075,6 +2239,8 @@ export async function tick(
         const result = await advance(env, id);
         if (result.state === "failed")
           failure = logCode(result.error?.code ?? "");
+        else if (result.retryAt !== null)
+          waiting = logCode(result.error?.code ?? "");
         if (
           ["complete", "failed"].includes(result.state) ||
           result.error !== null
@@ -2087,9 +2253,9 @@ export async function tick(
       event: "reconciliation",
       files: probe.files,
       pages: probe.pages,
-      result: failure ? "failed" : probe.result,
+      result: failure ? "failed" : waiting ? "deferred" : probe.result,
       elapsedMs: Date.now() - start,
-      ...(failure ? { errorCode: failure } : {}),
+      ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||
       maintenance.cleanupInspected ||
@@ -2112,7 +2278,7 @@ export async function tick(
 export async function detectionStatus(env: Env) {
   if (!ingestionEnabled(env)) return null;
   const row = await env.DB.prepare(
-    "SELECT s.*,j.state,j.error AS job_error,json_extract(j.data,'$.revision') AS target_revision FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job WHERE s.id=1",
+    "SELECT s.*,j.state,j.error AS job_error,json_extract(j.data,'$.revision') AS target_revision,json_extract(j.data,'$.sourceRetryAt') AS retry_at FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job WHERE s.id=1",
   ).first<{
     job: string | null;
     state: string | null;
@@ -2120,6 +2286,7 @@ export async function detectionStatus(env: Env) {
     error: string | null;
     job_error: string | null;
     target_revision: string | null;
+    retry_at: number | null;
   }>();
   return {
     state:
@@ -2142,6 +2309,7 @@ export async function detectionStatus(env: Env) {
         ? row.target_revision
         : null,
     error: row?.error ?? row?.job_error ?? null,
+    retryAt: row?.retry_at ?? null,
     cleanupPending: await cleanupPending(env),
   };
 }

@@ -17,6 +17,7 @@ export class SourceError extends Error {
       | "SOURCE_NOT_UTF8"
       | "INVALID_CURSOR",
     message = "Source operation failed.",
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "SourceError";
