@@ -532,3 +532,78 @@ it("indexes more than 1,000 pCloud notes locally and downloads only the changed 
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+it.each([
+  "edit",
+  "replace",
+  "rename",
+  "move within scope",
+  "move outside scope",
+  "delete",
+  "partial listing",
+] as const)(
+  "rejects a sibling batch if %s occurs during download",
+  async (change) => {
+    const { api, source } = make();
+    api.files.clear();
+    const first = "Notes/Orchard/Apple.md";
+    const second = "Notes/Orchard/Pear.md";
+    api.set(first, "# Apple");
+    api.set(second, "# Pear");
+    const observed = await source.observe();
+    api.onDownload = () => {
+      api.onDownload = undefined;
+      if (change === "edit") {
+        api.set(second, "# Plum");
+      } else if (change === "replace") {
+        api.files.delete(second);
+        api.set(second, "# Pear");
+      } else if (change === "partial listing") {
+        api.partial = true;
+      } else {
+        const destination = {
+          rename: "Notes/Garden",
+          "move within scope": "Notes/Other/Orchard",
+          "move outside scope": "Private/Orchard",
+          delete: null,
+        }[change];
+        for (const [path, file] of api.files) {
+          if (!path.startsWith("Notes/Orchard/")) continue;
+          api.files.delete(path);
+          if (destination)
+            api.files.set(path.replace("Notes/Orchard", destination), file);
+        }
+      }
+    };
+    await expect(source.readObservedNotes(observed)).rejects.toMatchObject({
+      code:
+        change === "partial listing"
+          ? "SOURCE_UNAVAILABLE"
+          : expect.stringMatching(/^SOURCE_(REVISION_MISMATCH|NOT_FOUND)$/),
+    });
+  },
+);
+
+it("validates a sibling batch before downloading and rejects invalid Markdown bytes", async () => {
+  const { api, source } = make();
+  const path = "Notes/Pear.md";
+  api.set(path, "# Pear");
+  const observed = await source.observe();
+  api.requests.length = 0;
+  api.set(path, "# Plum");
+  await expect(source.readObservedNotes(observed)).rejects.toMatchObject({
+    code: "SOURCE_REVISION_MISMATCH",
+  });
+  expect(api.requests.every(({ method }) => method === "/listfolder")).toBe(
+    true,
+  );
+
+  for (const invalid of [Uint8Array.of(0x80), Uint8Array.of(0)]) {
+    api.setBytes(path, invalid);
+    await expect(
+      source.readObservedNotes(await source.observe()),
+    ).rejects.toMatchObject({
+      code: "SOURCE_NOT_UTF8",
+    });
+  }
+});

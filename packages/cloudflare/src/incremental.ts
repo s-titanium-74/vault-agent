@@ -36,7 +36,10 @@ export async function stageDeltaFile(
   if (!config(env).allowed(entry.path))
     throw new CloudError("SOURCE_EXCLUDED", 403);
   let bytes: Uint8Array;
-  if (isPCloud(env)) bytes = await readPCloudEntry(env, entry);
+  const verified = isPCloud(env)
+    ? await readPCloudEntry(env, entry)
+    : undefined;
+  if (verified) bytes = verified.bytes;
   else {
     const object = await env.SOURCE!.get(
       `${env.VAULT_ID}/source/${entry.path}`,
@@ -57,7 +60,8 @@ export async function stageDeltaFile(
       await cloudSourceLimit(env.DB, entry.path, entry.kind, entry.size),
     );
   }
-  const digest = await core.contentRevision(bytes);
+  const digest =
+    verified?.entry.revision ?? (await core.contentRevision(bytes));
   const old = await env.DB.prepare(
     "SELECT digest FROM sources WHERE revision=? AND path=? AND kind=?",
   )
@@ -73,7 +77,9 @@ export async function stageDeltaFile(
     if (entry.kind !== "attachment") {
       let text: string;
       try {
-        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        text =
+          verified?.text ??
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         throw new CloudError("SOURCE_NOT_UTF8", 409);
       }

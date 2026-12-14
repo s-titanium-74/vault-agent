@@ -1,4 +1,9 @@
-import { isPCloud, pcloudSource, readPCloudEntry } from "./source.js";
+import {
+  isPCloud,
+  pcloudSource,
+  readPCloudEntries,
+  readPCloudEntry,
+} from "./source.js";
 import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
 import { resolvePCloudLinks, stagePCloudLinkNames } from "./pcloud-links.js";
 import {
@@ -101,6 +106,7 @@ type Data = {
   sourceRecovery?: string;
   pcloudReconciliations?: number;
   pcloudFileRepairs?: number;
+  pcloudSingleFile?: boolean;
   pcloudResign?: boolean;
   stopPCloudCron?: boolean;
 };
@@ -999,9 +1005,10 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     .run();
   if (!lock.meta.changes) return publicJob(await getJob(env, id));
   try {
+    const retryingSource = (d.sourceRetryCount ?? 0) > 0;
     delete d.sourceRetryAt;
     delete d.sourceRetryCount;
-    await step(env, job, token, d);
+    await step(env, job, token, d, retryingSource);
   } catch (error) {
     const code = ingestionErrorCode(error);
     const pcloudScan = job.kind === "scan" && isPCloud(env);
@@ -1058,7 +1065,119 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
   job = await getJob(env, id);
   return { ...publicJob(job), semantic: await semanticProgress(env) };
 }
-async function step(env: Env, job: Job, token: string, d: Data) {
+async function stageFile(
+  env: Env,
+  job: string,
+  d: Data,
+  entry: Entry,
+  bytes: Uint8Array,
+  digest: string,
+  text?: string,
+) {
+  if (entry.kind === "guidance") {
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new CloudError("SOURCE_NOT_UTF8", 409);
+    }
+  }
+  const sql: D1PreparedStatement[] = [];
+  if (entry.kind === "note") {
+    const old = d.parent
+      ? await env.DB.prepare(
+          "SELECT data FROM notes WHERE revision=? AND path=?",
+        )
+          .bind(d.parent, entry.path)
+          .first<{ data: string }>()
+      : null;
+    const prepared = await core.prepareNoteUpdate(
+      { ...entry, revision: digest },
+      old ? JSON.parse(old.data) : null,
+      async () => {
+        if (text !== undefined) return text;
+        try {
+          return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } catch {
+          throw new CloudError("SOURCE_NOT_UTF8", 409);
+        }
+      },
+      { force: d.force },
+    );
+    if (prepared.action === "reuse") {
+      d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+      sql.push(
+        env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
+          d.revision,
+          prepared.note.note_id,
+          entry.path,
+          JSON.stringify(prepared.note),
+        ),
+        env.DB.prepare(
+          "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
+        ).bind(d.revision, d.parent, prepared.note.note_id),
+      );
+    } else {
+      const { note, chunks } = prepared;
+      if (isPCloud(env))
+        note.profile_attachment_count =
+          core.profileAttachmentReferenceCount(note);
+      if (
+        jsonSize(note) > 262144 ||
+        chunks.some((c) => jsonSize(c) > 262144) ||
+        jsonSize(chunks) > 1048576
+      )
+        throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+      sql.push(
+        env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
+          d.revision,
+          note.note_id,
+          entry.path,
+          JSON.stringify(note),
+        ),
+        env.DB.prepare(
+          "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
+        ).bind(d.revision, JSON.stringify(chunks)),
+      );
+    }
+  }
+  // Immutable snapshot write. Old fenced workers can only rewrite these exact bytes.
+  if (!isPCloud(env))
+    await env.SOURCE!.put(
+      `${env.VAULT_ID}/${d.revision}/${entry.path}`,
+      bytes,
+      {
+        sha256: digest,
+      },
+    );
+  sql.push(
+    env.DB.prepare("INSERT INTO sources VALUES(?,?,?,?,?,?)").bind(
+      d.revision,
+      entry.path,
+      entry.kind,
+      bytes.length,
+      digest,
+      entry.updated,
+    ),
+    env.DB.prepare(
+      "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
+    ).bind(digest, job, entry.path),
+  );
+  if (entry.object_version)
+    sql.push(
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO source_observations VALUES(?,?,?,?,?)",
+      ).bind(d.revision, entry.path, digest, entry.etag, entry.object_version),
+    );
+  return sql;
+}
+
+async function step(
+  env: Env,
+  job: Job,
+  token: string,
+  d: Data,
+  retryingSource: boolean,
+) {
   if (job.kind === "upload" && d.uploadContract !== 2)
     throw new CloudError("UPLOAD_BASELINE_REQUIRED", 409);
   if (job.kind === "scan" && (d.layout !== 2 || d.observations !== 1))
@@ -1640,18 +1759,29 @@ async function step(env: Env, job: Job, token: string, d: Data) {
     return;
   }
   if (job.state === "files") {
-    const entry = await env.DB.prepare(
-      "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT 1",
+    const pcloud = isPCloud(env);
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM ingestion_entries WHERE job=? AND processed=0 ORDER BY path LIMIT ?",
     )
-      .bind(job.id)
-      .first<Entry>();
+      .bind(
+        job.id,
+        pcloud &&
+          !d.pcloudSingleFile &&
+          !retryingSource &&
+          (d.force || !d.parent)
+          ? core.PCLOUD_READ_BATCH_SIZE
+          : 1,
+      )
+      .all<Entry>();
+    const entry = results[0];
     if (!entry) {
+      d.filesProcessed ??= 0;
       await save(d.pcloudResign ? "pcloud_resigning" : "chunks");
       return;
     }
-    if (!config(env).allowed(entry.path))
-      throw new CloudError("SOURCE_EXCLUDED", 403);
-    if (isPCloud(env) && !d.force && d.parent) {
+    const allowed = config(env).allowed;
+    if (!allowed(entry.path)) throw new CloudError("SOURCE_EXCLUDED", 403);
+    if (pcloud && !d.force && d.parent) {
       const previous = await env.DB.prepare(
         `SELECT s.digest,n.note_id FROM ingestion_entries e
          JOIN sources s ON s.revision=? AND s.path=e.path
@@ -1685,14 +1815,52 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         return;
       }
     }
-    let bytes: Uint8Array;
-    if (isPCloud(env)) {
+    const entries = [entry];
+    if (results.length > 1) {
+      const parent = entry.path.slice(0, entry.path.lastIndexOf("/") + 1);
+      let bytes = entry.size;
+      for (const candidate of results.slice(1)) {
+        if (
+          candidate.path.slice(0, candidate.path.lastIndexOf("/") + 1) !==
+            parent ||
+          !allowed(candidate.path) ||
+          bytes + candidate.size > core.PCLOUD_MAX_NOTE_BYTES
+        )
+          break;
+        entries.push(candidate);
+        bytes += candidate.size;
+      }
+    }
+
+    const sql: D1PreparedStatement[] = [];
+    if (pcloud) {
+      let bodies;
       try {
-        bytes = await readPCloudEntry(env, entry);
+        bodies =
+          entries.length === 1
+            ? [await readPCloudEntry(env, entry)]
+            : await readPCloudEntries(env, entries);
       } catch (error) {
-        await recoverPCloudFile(entry, error);
+        if (entries.length > 1 && pcloudRevisionChanged(error)) {
+          d.pcloudSingleFile = true;
+          await save("files");
+        } else {
+          await recoverPCloudFile(entry, error);
+        }
         return;
       }
+      for (const [i, body] of bodies.entries())
+        sql.push(
+          ...(await stageFile(
+            env,
+            job.id,
+            d,
+            entries[i]!,
+            body.bytes,
+            body.entry.revision,
+            body.text,
+          )),
+        );
     } else {
       const obj = await env.SOURCE!.get(sourcePrefix(env) + entry.path, {
         onlyIf: { etagMatches: entry.etag! },
@@ -1705,112 +1873,22 @@ async function step(env: Env, job: Job, token: string, d: Data) {
         obj.customMetadata?.deleted === "true"
       )
         throw new CloudError("REVISION_CONFLICT", 409);
-      bytes = await boundedBytes(
+      const bytes = await boundedBytes(
         obj.body,
         await cloudSourceLimit(env.DB, entry.path, entry.kind, entry.size),
       );
-    }
-    const digest = await core.contentRevision(bytes);
-    if (entry.kind === "guidance") {
-      try {
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      } catch {
-        throw new CloudError("SOURCE_NOT_UTF8", 409);
-      }
-    }
-    const sql: D1PreparedStatement[] = [];
-    if (entry.kind === "note") {
-      const old = d.parent
-        ? await env.DB.prepare(
-            "SELECT data FROM notes WHERE revision=? AND path=?",
-          )
-            .bind(d.parent, entry.path)
-            .first<{ data: string }>()
-        : null;
-      const prepared = await core.prepareNoteUpdate(
-        { ...entry, revision: digest },
-        old ? JSON.parse(old.data) : null,
-        async () => {
-          try {
-            return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-          } catch {
-            throw new CloudError("SOURCE_NOT_UTF8", 409);
-          }
-        },
-        { force: d.force },
-      );
-      if (prepared.action === "reuse") {
-        d.notesSkipped = (d.notesSkipped ?? 0) + 1;
-        sql.push(
-          env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
-            d.revision,
-            prepared.note.note_id,
-            entry.path,
-            JSON.stringify(prepared.note),
-          ),
-          env.DB.prepare(
-            "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
-          ).bind(d.revision, d.parent, prepared.note.note_id),
-        );
-      } else {
-        const { note, chunks } = prepared;
-        if (isPCloud(env))
-          note.profile_attachment_count =
-            core.profileAttachmentReferenceCount(note);
-        if (
-          jsonSize(note) > 262144 ||
-          chunks.some((c) => jsonSize(c) > 262144) ||
-          jsonSize(chunks) > 1048576
-        )
-          throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-        sql.push(
-          env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
-            d.revision,
-            note.note_id,
-            entry.path,
-            JSON.stringify(note),
-          ),
-          env.DB.prepare(
-            "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
-          ).bind(d.revision, JSON.stringify(chunks)),
-        );
-      }
-    }
-    // Immutable snapshot write. Old fenced workers can only rewrite these exact bytes.
-    if (!isPCloud(env))
-      await env.SOURCE!.put(
-        `${env.VAULT_ID}/${d.revision}/${entry.path}`,
-        bytes,
-        {
-          sha256: digest,
-        },
-      );
-    sql.push(
-      env.DB.prepare("INSERT INTO sources VALUES(?,?,?,?,?,?)").bind(
-        d.revision,
-        entry.path,
-        entry.kind,
-        bytes.length,
-        digest,
-        entry.updated,
-      ),
-      env.DB.prepare(
-        "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
-      ).bind(digest, job.id, entry.path),
-    );
-    if (entry.object_version)
       sql.push(
-        env.DB.prepare(
-          "INSERT OR REPLACE INTO source_observations VALUES(?,?,?,?,?)",
-        ).bind(
-          d.revision,
-          entry.path,
-          digest,
-          entry.etag,
-          entry.object_version,
-        ),
+        ...(await stageFile(
+          env,
+          job.id,
+          d,
+          entry,
+          bytes,
+          await core.contentRevision(bytes),
+        )),
       );
-    d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+    }
+    d.filesProcessed = (d.filesProcessed ?? 0) + entries.length;
     delete d.pcloudFileRepairs;
     await save("files", sql);
     return;
@@ -1888,11 +1966,18 @@ async function step(env: Env, job: Job, token: string, d: Data) {
       n = core.createIndexLinkResolver(all)(note);
     }
     d.linkCursor = row.note_id;
-    await save("links", [
-      env.DB.prepare(
-        "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
-      ).bind(JSON.stringify(n), d.revision, row.note_id),
-    ]);
+    await save(
+      "links",
+      isPCloud(env) &&
+        n.wikilinks_json === note.wikilinks_json &&
+        n.links_json === note.links_json
+        ? []
+        : [
+            env.DB.prepare(
+              "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
+            ).bind(JSON.stringify(n), d.revision, row.note_id),
+          ],
+    );
     return;
   }
   if (job.state === "counting") {
