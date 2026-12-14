@@ -99,6 +99,36 @@ request budgets independent of index admission.
 Single-file limits and D1 capacity errors apply at any vault size. R2 upload
 and indexing admission stay on their existing budgets.
 
+### Recovery during ingestion
+
+Cron and manual advance resume the same pCloud job and checkpoint after a
+transport failure, HTTP 408/5xx, a retryable pCloud API error, or a rate limit.
+Persist the retry deadline and use exponential backoff (2–128 seconds),
+honoring a longer provider Retry-After.
+After seven scheduled retries for the same checkpoint, the next source
+failure stops automatic retries. An administrator can start a new job after
+the source recovers. Already committed file checkpoints stay intact.
+
+When an unprocessed note changes, re-observe its metadata. If the path, file
+ID and parent folder ID still match and the version advanced, update only that
+entry and recompute the source signature before validation. Allow up to three
+such repairs per file checkpoint. A missing, moved, replaced or unstable note,
+or an invalidated selective diff plan requires a full reconciliation. A
+validation mismatch also requires reconciliation because staged rows may
+already reference entries that moved or changed. Restart with a fresh staging
+revision under the same job ID,
+retire the abandoned staging revision through normal cleanup, and allow up to
+two full reconciliations before requiring a new job. Both validation passes
+must succeed before the active revision changes.
+
+Job status exposes the current stage, progress, error, `retryAt` (Unix epoch
+milliseconds, or null) and `sourceRecovery` (the last repair or reconciliation
+reason, or null). Deployment detection also exposes the retry deadline. A job
+with a retry deadline is waiting to resume. The CLI uses the server's
+`retryAfterMs` to pace advance requests. A failed job records its reason and
+progress. Search continues to serve the previous published index during a
+rebuild. Initial builds expose no partial index.
+
 ### Remaining work
 
 Updates that change membership or link resolution evidence still use staged

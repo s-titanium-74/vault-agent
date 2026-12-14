@@ -33,6 +33,7 @@ type Job = {
   state: string;
   checkpoint: number;
   targetRevision: string;
+  retryAfterMs?: number;
   error: { code: string } | null;
 };
 const uuid =
@@ -99,7 +100,11 @@ export async function driveCloudJob(
     if (job.state === "complete") return job;
     if (job.state === "failed")
       throw new Error(job.error?.code ?? "INGESTION_FAILED");
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const wait = Math.min(
+      Math.max(1000, job.retryAfterMs ?? 1000),
+      2 ** 31 - 1,
+    );
+    await new Promise((resolve) => setTimeout(resolve, wait));
     job = (await cloudRequest(
       endpoint,
       key,

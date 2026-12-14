@@ -113,6 +113,7 @@ export async function validateSelectivePCloudDiff(
   plan: PCloudSelectivePlan,
   policy: string,
   deadline: number,
+  retryTransientErrors = false,
 ) {
   if (!pcloudDiffEnabled(env)) return false;
   const baseline = await getPCloudDiffBaseline(env);
@@ -131,10 +132,18 @@ export async function validateSelectivePCloudDiff(
   const confirmed = await Promise.allSettled(
     plan.entries.map(({ path }) => source.observeOwnedNote(path, signal)),
   );
-  for (const result of confirmed) {
-    if (result.status === "rejected" && !(result.reason instanceof SourceError))
-      throw result.reason;
-  }
+  const propagate = (error: unknown) => {
+    if (
+      !(error instanceof SourceError) ||
+      (retryTransientErrors &&
+        (error.code === "SOURCE_RATE_LIMITED" ||
+          error.code === "SOURCE_TEMPORARY_UNAVAILABLE" ||
+          error.code === "SOURCE_AUTH_FAILED"))
+    )
+      throw error;
+  };
+  for (const result of confirmed)
+    if (result.status === "rejected") propagate(result.reason);
   if (
     !confirmed.every(
       (result, i) =>
@@ -147,7 +156,7 @@ export async function validateSelectivePCloudDiff(
     if ((await source.readDiffHead(signal)) !== plan.baseline.cursor)
       return false;
   } catch (error) {
-    if (!(error instanceof SourceError)) throw error;
+    propagate(error);
     return false;
   }
   return (

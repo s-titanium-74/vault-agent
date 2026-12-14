@@ -131,7 +131,11 @@ function parseMetadata(text: string): Metadata {
     ),
   );
 }
-async function bounded(response: Response, max: number): Promise<Uint8Array> {
+async function bounded(
+  response: Response,
+  max: number,
+  reportTemporaryErrors = false,
+): Promise<Uint8Array> {
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => {});
     throw unavailable();
@@ -141,7 +145,11 @@ async function bounded(response: Response, max: number): Promise<Uint8Array> {
   let size = 0;
   try {
     for (;;) {
-      const next = await reader.read();
+      const next = await reader.read().catch((error: unknown) => {
+        if (reportTemporaryErrors)
+          throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
+        throw error;
+      });
       if (next.done) break;
       size += next.value.length;
       if (size > max) throw new SourceError("SOURCE_TOO_LARGE");
@@ -243,40 +251,63 @@ export class PCloudSource implements VaultSource {
       );
       body = form;
     }
-    const response = await this.fetcher(`${this.api}/${method}`, {
-      method: "POST",
-      redirect: "manual",
-      signal,
-      body,
-    }).catch((error: unknown) => {
-      if (reportTemporaryErrors)
-        throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
-      throw error;
-    });
-    if (response.status === 429) throw new SourceError("SOURCE_RATE_LIMITED");
+    const response = await this.providerResponse(
+      `${this.api}/${method}`,
+      { method: "POST", redirect: "manual", signal, body },
+      reportTemporaryErrors,
+    );
     if (response.status === 401 || response.status === 403)
       throw new SourceError("SOURCE_AUTH_FAILED");
-    if (reportTemporaryErrors && response.status >= 500) {
-      await response.body?.cancel().catch(() => {});
-      throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
-    }
     const data = parseMetadata(
       new TextDecoder("utf-8", { fatal: true }).decode(
         await bounded(
           response,
           method === "diff" ? 16 * 1024 : 4 * 1024 * 1024,
+          reportTemporaryErrors,
         ),
       ),
     );
     if ([1000, 2000, 2094].includes(Number(data.result)))
       throw new SourceError("SOURCE_AUTH_FAILED");
     if (Number(data.result) === 2003) throw new SourceError("SOURCE_EXCLUDED");
-    if (reportTemporaryErrors && Number(data.result) === 5000)
+    if (reportTemporaryErrors && Number(data.result) === 4000)
+      throw new SourceError("SOURCE_RATE_LIMITED");
+    if (reportTemporaryErrors && [5000, 5002].includes(Number(data.result)))
       throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
     if ([2002, 2005, 2009].includes(Number(data.result)))
       throw new SourceError("SOURCE_NOT_FOUND");
     if (data.result !== 0) throw unavailable();
     return data;
+  }
+
+  private async providerResponse(
+    url: string | URL,
+    init: RequestInit,
+    reportTemporaryErrors: boolean,
+  ) {
+    const response = await this.fetcher(url, init).catch((error: unknown) => {
+      if (reportTemporaryErrors)
+        throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
+      throw error;
+    });
+    const limited = response.status === 429;
+    if (
+      limited ||
+      (reportTemporaryErrors &&
+        (response.status === 408 || response.status >= 500))
+    ) {
+      await response.body?.cancel().catch(() => {});
+      const header = response.headers.get("Retry-After") ?? "";
+      const delay = /^\d+$/.test(header)
+        ? Number(header) * 1000
+        : Date.parse(header) - Date.now();
+      throw new SourceError(
+        limited ? "SOURCE_RATE_LIMITED" : "SOURCE_TEMPORARY_UNAVAILABLE",
+        undefined,
+        Number.isSafeInteger(delay) && delay > 0 ? delay : undefined,
+      );
+    }
+    return response;
   }
   private folder(metadata: unknown, expected: string): Metadata {
     const m = record(metadata);
@@ -426,7 +457,7 @@ export class PCloudSource implements VaultSource {
     return this.operation(
       signal,
       async (signal) =>
-        (await this.locate(path, signal, false, true))?.entry ?? null,
+        (await this.locate(path, signal, false, true, true))?.entry ?? null,
     );
   }
   /** Observe one complete direct-child list for a durable indexing scan. */
@@ -575,6 +606,7 @@ export class PCloudSource implements VaultSource {
     signal: AbortSignal,
     createParents = false,
     requireOwned = false,
+    reportTemporaryErrors = false,
   ) {
     const kind = this.check(path);
     const segments = path.split("/");
@@ -585,6 +617,8 @@ export class PCloudSource implements VaultSource {
         "listfolder",
         { folderid: folderId },
         signal,
+        undefined,
+        reportTemporaryErrors,
       );
       if (data.truncated || data.has_more) throw unavailable();
       const folder = this.folder(data.metadata, folderId);
@@ -639,8 +673,19 @@ export class PCloudSource implements VaultSource {
     }
     return null;
   }
-  private async resolve(path: string, signal: AbortSignal) {
-    return (await this.locate(path, signal))?.entry ?? null;
+  private async resolve(
+    path: string,
+    signal: AbortSignal,
+    reportTemporaryErrors = false,
+  ) {
+    return (
+      (await this.locate(path, signal, false, false, reportTemporaryErrors))
+        ?.entry ?? null
+    );
+  }
+  async observeNote(path: string, signal?: AbortSignal) {
+    if (this.check(path) !== "note") throw new SourceError("SOURCE_EXCLUDED");
+    return this.operation(signal, (s) => this.resolve(path, s, true));
   }
 
   async writeNote(
@@ -706,11 +751,16 @@ export class PCloudSource implements VaultSource {
   async readObserved(
     entry: PCloudObservation<SourceEntry["kind"]>,
     signal?: AbortSignal,
+    reportTemporaryErrors = false,
   ) {
     if (entry.size > uploadLimit(entry.kind))
       throw new SourceError("SOURCE_TOO_LARGE");
     return this.operation(signal, async (signal) => {
-      const before = await this.resolve(entry.path, signal);
+      const before = await this.resolve(
+        entry.path,
+        signal,
+        reportTemporaryErrors,
+      );
       if (
         !before ||
         before.kind !== entry.kind ||
@@ -722,6 +772,8 @@ export class PCloudSource implements VaultSource {
         "getfilelink",
         { fileid: fileid!, forcedownload: "1" },
         signal,
+        undefined,
+        reportTemporaryErrors,
       );
       const host = Array.isArray(data.hosts) ? data.hosts[0] : null;
       if (
@@ -741,11 +793,28 @@ export class PCloudSource implements VaultSource {
         url.port
       )
         throw unavailable();
+      const init = { signal, redirect: "manual" } as const;
+      const response = reportTemporaryErrors
+        ? await this.providerResponse(url, init, true)
+        : await this.fetcher(url, init);
       const bytes = await bounded(
-        await this.fetcher(url, { signal, redirect: "manual" }),
+        response,
         entry.size,
+        reportTemporaryErrors,
+      ).catch((error: unknown) => {
+        if (
+          reportTemporaryErrors &&
+          error instanceof SourceError &&
+          error.code === "SOURCE_TOO_LARGE"
+        )
+          throw new SourceError("SOURCE_REVISION_MISMATCH");
+        throw error;
+      });
+      const after = await this.resolve(
+        entry.path,
+        signal,
+        reportTemporaryErrors,
       );
-      const after = await this.resolve(entry.path, signal);
       if (bytes.length !== entry.size || after?.version !== entry.version)
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       if (entry.kind !== "attachment") decodeText(bytes);

@@ -364,6 +364,36 @@ it("enforces rate limits and deadlines with fixed failures", async () => {
     message: "Source operation failed.",
   });
 });
+
+it("classifies a note body deadline as a retryable source failure", async () => {
+  const { api, source } = make();
+  const [entry] = await source.observe();
+  const delayed = new PCloudSource({
+    vaultId: "test",
+    region: "us",
+    folderId: "1",
+    accessToken: "synthetic-token",
+    includes: ["Notes"],
+    timeoutMs: 50,
+    fetch: async (input, init) => {
+      if (new URL(String(input)).hostname !== api.downloadHost)
+        return api.fetch(input, init);
+      return new Promise((_resolve, reject) => {
+        init!.signal!.addEventListener(
+          "abort",
+          () => reject(init!.signal!.reason),
+          { once: true },
+        );
+      });
+    },
+  });
+  await expect(
+    delayed.readObserved(entry!, undefined, true),
+  ).rejects.toMatchObject({
+    code: "SOURCE_TEMPORARY_UNAVAILABLE",
+    message: "Source operation failed.",
+  });
+});
 it("excludes guidance, hidden files and configured exclusions from observations", async () => {
   const api = new SyntheticPCloud();
   for (const p of [

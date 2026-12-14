@@ -81,7 +81,7 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
   if (versionChecks.length) {
     const results = await env.DB.batch(versionChecks);
     if (results.some((result) => result.results.length > 0))
-      throw new CloudError("REVISION_CONFLICT", 409);
+      throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
   }
   return { statements, noteCount: notes.length };
 }
@@ -97,5 +97,5 @@ export async function assertPCloudScanComplete(
   )
     .bind(job, pass, job)
     .first<{ matched: number }>();
-  if (!result?.matched) throw new CloudError("REVISION_CONFLICT", 409);
+  if (!result?.matched) throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
 }

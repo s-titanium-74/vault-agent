@@ -1,6 +1,5 @@
 import {
   PCloudSource,
-  contentRevision,
   type SourceReadOptions,
   type VaultSource,
   SourceError,
@@ -39,25 +38,20 @@ export async function readPCloudEntry(
   },
 ) {
   if (!entry.etag) throw new CloudError("REVISION_CONFLICT", 409);
-  try {
-    const result = await pcloudSource(env).readObserved({
+  const result = await pcloudSource(env).readObserved(
+    {
       path: entry.path,
       kind: "note",
       size: entry.size,
       updated: entry.updated,
       version: entry.etag,
-    });
-    if (entry.digest && (await contentRevision(result.bytes)) !== entry.digest)
-      throw new SourceError("SOURCE_REVISION_MISMATCH");
-    return result.bytes;
-  } catch (error) {
-    if (error instanceof SourceError)
-      throw new CloudError(
-        error.code,
-        error.code === "SOURCE_REVISION_MISMATCH" ? 409 : 503,
-      );
-    throw new CloudError("SOURCE_UNAVAILABLE", 503);
-  }
+    },
+    undefined,
+    true,
+  );
+  if (entry.digest && result.entry.revision !== entry.digest)
+    throw new SourceError("SOURCE_REVISION_MISMATCH");
+  return result.bytes;
 }
 /** Snapshot membership comes from D1; only an explicit body read contacts pCloud. */
 export class PCloudSnapshotSource
