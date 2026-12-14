@@ -278,7 +278,7 @@ it.each(["review", "direct"] as const)(
       };
       api.requests.length = 0;
       if (mode === "review")
-        api.set("Notes/Quince.md", "# Quince\n\nSynthetic orchard.");
+        api.set("Notes/Retry/Quince.md", "# Quince\n\nSynthetic orchard.");
       let resumed = (await request("/index", {})).data;
       const advance = async (job: { jobId: string; checkpoint: number }) =>
         (
@@ -376,7 +376,7 @@ it.each(["review", "direct"] as const)(
         }
         downloadFailure = undefined;
         api.set(
-          "Notes/Quince.md",
+          "Notes/Retry/Quince.md",
           "# Quince\n\nSynthetic cultivar after enumeration.",
         );
         job = await advance(job);
@@ -397,7 +397,9 @@ it.each(["review", "direct"] as const)(
         ).toMatchObject({
           status: 200,
           data: {
-            results: [expect.objectContaining({ path: "Notes/Quince.md" })],
+            results: [
+              expect.objectContaining({ path: "Notes/Retry/Quince.md" }),
+            ],
           },
         });
       } else {
@@ -412,7 +414,7 @@ it.each(["review", "direct"] as const)(
         true,
       );
       if (mode === "review") {
-        api.files.delete("Notes/Quince.md");
+        api.files.delete("Notes/Retry/Quince.md");
         const reconciled = await run();
         expect(reconciled).toMatchObject({ state: "complete" });
         api.requests.length = 0;
@@ -525,7 +527,7 @@ it.each(["review", "direct"] as const)(
       api.partial = false;
       expect(await run()).toMatchObject({ state: "complete" });
       // Stop between validation and publication, then mutate the source.
-      api.set("Notes/New.md", "# New\n");
+      api.set("Notes/Retry/New.md", "# New\n");
       let job = (await request("/index", {})).data;
       for (
         let n = 0;
@@ -540,7 +542,7 @@ it.each(["review", "direct"] as const)(
           })
         ).data;
       expect(job.state).toBe("publishing");
-      api.set("Notes/Race.md", "# Race\n");
+      api.set("Notes/Retry/Race.md", "# Race\n");
       const abandonedRevision = job.targetRevision;
       for (let n = 0; n < 10 && job.state === "publishing"; n++)
         job = await advance(job);
@@ -599,7 +601,7 @@ it.each(["review", "direct"] as const)(
           status: 200,
           revision: { snapshot: published },
           data: {
-            results: [expect.objectContaining({ path: "Notes/Race.md" })],
+            results: [expect.objectContaining({ path: "Notes/Retry/Race.md" })],
           },
         });
         const failed = await advance(rebuilding);
@@ -1108,3 +1110,342 @@ it.each(["review", "direct"] as const)(
   },
   60000,
 );
+
+it("batches deep sibling reads and skips unchanged link rows during pCloud builds", async () => {
+  const api = new SyntheticPCloud();
+  for (const title of ["Apple", "Pear", "Quince", "Plum"])
+    api.set(
+      `Notes/Orchard/${title}.md`,
+      `# ${title}\n\nSynthetic orchard. ${title === "Apple" ? "[[Pear]]" : ""}\n`,
+    );
+  const bundle = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import worker from "./test/ingestion-worker.ts";
+        const noteBytes = new Set(${JSON.stringify([...api.files.values()].map(({ text }) => text))});
+        const decoder = new TextDecoder();
+        const decode = TextDecoder.prototype.decode;
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        const isNote = (bytes) => bytes?.byteLength < 100 && noteBytes.has(decode.call(decoder, bytes));
+        let decodes = 0;
+        let hashes = 0;
+        TextDecoder.prototype.decode = function (bytes, options) {
+          if (isNote(bytes)) decodes++;
+          return decode.call(this, bytes, options);
+        };
+        crypto.subtle.digest = (algorithm, bytes) => {
+          if (isNote(bytes)) hashes++;
+          return digest(algorithm, bytes);
+        };
+        export default {
+          async fetch(...args) {
+            decodes = hashes = 0;
+            const response = await worker.fetch(...args);
+            const measured = new Response(response.body, response);
+            measured.headers.set("X-Synthetic-Decodes", String(decodes));
+            measured.headers.set("X-Synthetic-Hashes", String(hashes));
+            return measured;
+          }
+        };
+      `,
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    tsconfig: "tsconfig.json",
+  });
+  const admin = "a".repeat(64);
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: bundle.outputFiles[0]!.text,
+      compatibilityDate: "2026-10-29",
+      d1Databases: { DB: "pcloud-efficiency" },
+      outboundService: async (request) =>
+        api.fetch(request.url, { body: await request.text() }),
+      ratelimits: {
+        REQUEST_LIMITER: {
+          namespace_id: "1051",
+          simple: { limit: 100000, period: 60 },
+        },
+      },
+      bindings: {
+        VAULT_ID: "11111111-1111-4111-8111-111111111111",
+        READ_TOKEN: "b".repeat(64),
+        ADMIN_TOKEN: admin,
+        INCLUDE_PATHS: '["Notes"]',
+        EXCLUDE_PATHS: "[]",
+        ALLOWED_ORIGINS: "[]",
+        PROFILE_VALUE_ALLOWLIST: "[]",
+        EMBEDDING_MODEL_REVISION: "operator-v1",
+        INGESTION_ENABLED: "true",
+        SOURCE_PROVIDER: "pcloud",
+        PCLOUD_REGION: "eu",
+        PCLOUD_FOLDER_ID: "1",
+        PCLOUD_ACCESS_TOKEN: "synthetic-token",
+        PCLOUD_DIFF_ENABLED: "false",
+      },
+    }),
+  );
+  try {
+    const db = await mf.getD1Database("DB");
+    for (const file of (await readdir("migrations"))
+      .filter((f) => f.endsWith(".sql"))
+      .sort())
+      for (const sql of (await readFile("migrations/" + file, "utf8"))
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .filter((s) => s.trim()))
+        await db.prepare(sql).run();
+    await db
+      .prepare("CREATE TABLE note_update_count (n INTEGER NOT NULL)")
+      .run();
+    await db.prepare("INSERT INTO note_update_count VALUES (0)").run();
+    await db
+      .prepare(
+        "CREATE TRIGGER count_note_updates AFTER UPDATE OF data ON notes BEGIN UPDATE note_update_count SET n=n+1; END",
+      )
+      .run();
+
+    type Job = {
+      jobId: string;
+      checkpoint: number;
+      state: string;
+      filesProcessed: number;
+      targetRevision: string;
+    };
+    let bodyOperations = { decodes: 0, hashes: 0 };
+    const request = async <T>(route: string, body: unknown) => {
+      const response = await mf.dispatchFetch(
+        "https://vault.example.invalid" + route,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${admin}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        },
+      );
+      bodyOperations.decodes += Number(
+        response.headers.get("X-Synthetic-Decodes"),
+      );
+      bodyOperations.hashes += Number(
+        response.headers.get("X-Synthetic-Hashes"),
+      );
+      const json = (await response.json()) as {
+        data: T;
+        error?: { code: string };
+      };
+      expect(response.ok, json.error?.code).toBe(true);
+      return json.data;
+    };
+    const advance = (job: Job) =>
+      request<Job>(`/jobs/${job.jobId}/advance`, {
+        checkpoint: job.checkpoint,
+      });
+    const buildIndex = async (route: string) => {
+      api.requests.length = 0;
+      bodyOperations = { decodes: 0, hashes: 0 };
+      await db.prepare("UPDATE note_update_count SET n=0").run();
+      const stages: Record<
+        string,
+        {
+          listfolder: number;
+          getfilelink: number;
+          downloads: number;
+          elapsedMs: number;
+        }
+      > = {};
+      let job = await request<Job>(route, {});
+      const start = performance.now();
+      let pausesAfterUpdate = 0;
+      let previousUpdates = 0;
+      for (
+        let n = 0;
+        n < 100 && !["complete", "failed"].includes(job.state);
+        n++
+      ) {
+        const state = job.state;
+        const offset = api.requests.length;
+        const before = performance.now();
+        job = await advance(job);
+        const stage = (stages[state] ??= {
+          listfolder: 0,
+          getfilelink: 0,
+          downloads: 0,
+          elapsedMs: 0,
+        });
+        stage.elapsedMs += performance.now() - before;
+        for (const req of api.requests.slice(offset)) {
+          if (req.method === "/listfolder") stage.listfolder++;
+          else if (req.method === "/getfilelink") stage.getfilelink++;
+          else if (req.host === api.downloadHost) stage.downloads++;
+        }
+        if (state === "links") {
+          expect(
+            (await advance({ ...job, checkpoint: job.checkpoint - 1 }))
+              .checkpoint,
+          ).toBe(job.checkpoint);
+          const updates = await db
+            .prepare("SELECT n FROM note_update_count")
+            .first<number>("n");
+          if (updates === previousUpdates && job.state === "links")
+            pausesAfterUpdate++;
+          previousUpdates = updates!;
+        }
+      }
+      const elapsedMs = Math.round(performance.now() - start);
+      expect(job).toMatchObject({ state: "complete", filesProcessed: 4 });
+      expect(stages.files).toMatchObject({
+        listfolder: 6,
+        getfilelink: 4,
+        downloads: 4,
+      });
+      expect(stages.scanning?.listfolder).toBe(3);
+      expect(stages.validating?.listfolder).toBe(3);
+      expect(stages.publishing?.listfolder).toBe(3);
+      const updates = await db
+        .prepare("SELECT n FROM note_update_count")
+        .first<number>("n");
+      expect(updates).toBe(1);
+      expect(bodyOperations).toEqual({ decodes: 4, hashes: 4 });
+      expect(pausesAfterUpdate).toBeGreaterThanOrEqual(3);
+      const rows = (table: "notes" | "chunks") =>
+        db
+          .prepare(
+            `SELECT data FROM ${table} WHERE revision=(SELECT revision FROM deployment) ORDER BY data`,
+          )
+          .all<{ data: string }>();
+      const snapshot = {
+        notes: (await rows("notes")).results.map(({ data }) =>
+          JSON.parse(data),
+        ),
+        chunks: (await rows("chunks")).results.map(({ data }) =>
+          JSON.parse(data),
+        ),
+        search: (
+          await request<{ results: unknown[] }>("/search", {
+            query: "orchard",
+            mode: "lexical",
+          })
+        ).results,
+      };
+      if (process.env.VAULT_AGENT_MEASURE_PCLOUD)
+        console.info(
+          JSON.stringify({
+            route,
+            elapsedMs,
+            stages,
+            updates,
+            bodyOperations,
+            snapshotDigest: await core.contentRevision(
+              JSON.stringify(snapshot),
+            ),
+          }),
+        );
+      return snapshot;
+    };
+
+    const initial = await buildIndex("/index");
+    expect(initial.search).toHaveLength(4);
+    expect(
+      initial.notes.map((note) => JSON.parse(note.links_json)).flat(),
+    ).toEqual([
+      expect.objectContaining({
+        resolved: await core.noteIdFromPath("Notes/Orchard/Pear.md"),
+      }),
+    ]);
+    await expect(buildIndex("/reindex")).resolves.toEqual(initial);
+
+    let legacy = await request<Job>("/reindex", {});
+    for (let n = 0; n < 40 && legacy.state !== "links"; n++)
+      legacy = await advance(legacy);
+    expect(legacy.state).toBe("links");
+    await db
+      .prepare(
+        "UPDATE notes SET data=json_remove(data,'$.wikilinks_json') WHERE revision=? AND path=?",
+      )
+      .bind(legacy.targetRevision, "Notes/Orchard/Pear.md")
+      .run();
+    await db.prepare("UPDATE note_update_count SET n=0").run();
+    let legacyResult: Job = legacy;
+    for (
+      let n = 0;
+      n < 40 && !["failed", "complete"].includes(legacyResult.state);
+      n++
+    )
+      legacyResult = await advance(legacyResult);
+    expect(legacyResult.state).toBe("complete");
+    expect(await db.prepare("SELECT n FROM note_update_count").first("n")).toBe(
+      2,
+    );
+    expect(
+      await db
+        .prepare(
+          "SELECT json_extract(data,'$.wikilinks_json') AS inputs FROM notes WHERE revision=? AND path=?",
+        )
+        .bind(legacy.targetRevision, "Notes/Orchard/Pear.md")
+        .first("inputs"),
+    ).toBe("[]");
+
+    const published = () =>
+      db.prepare("SELECT revision FROM deployment").first<string>("revision");
+    const prior = await published();
+    let job = await request<Job>("/reindex", {});
+    for (let n = 0; n < 20 && job.state !== "files"; n++)
+      job = await advance(job);
+    expect(job.state).toBe("files");
+    await db
+      .prepare("UPDATE ingestion_entries SET digest=? WHERE job=? AND path=?")
+      .bind("0".repeat(64), job.jobId, "Notes/Orchard/Apple.md")
+      .run();
+    job = await advance(job);
+    expect(job).toMatchObject({ state: "files", filesProcessed: 0 });
+    job = await advance(job);
+    expect(job).toMatchObject({
+      state: "pcloud_resetting",
+      filesProcessed: 0,
+      sourceRecovery: "SOURCE_FILE_UNSTABLE",
+    });
+    expect(await published()).toBe(prior);
+    for (let n = 0; n < 30 && job.state !== "files"; n++)
+      job = await advance(job);
+    expect(job.state).toBe("files");
+    api.onDownload = () => {
+      api.onDownload = undefined;
+      for (const [path, file] of [...api.files]) {
+        api.files.delete(path);
+        api.files.set(path.replace("Notes/", "Private/"), file);
+      }
+    };
+    job = await advance(job);
+    expect(job).toMatchObject({ state: "files", filesProcessed: 0 });
+    job = await advance(job);
+    expect(job).toMatchObject({ state: "pcloud_resetting", filesProcessed: 0 });
+    expect(await published()).toBe(prior);
+    expect(
+      (
+        await request<{ results: unknown[] }>("/search", {
+          query: "orchard",
+          mode: "lexical",
+        })
+      ).results,
+    ).toEqual(initial.search);
+    for (let n = 0; n < 100 && !["failed", "complete"].includes(job.state); n++)
+      job = await advance(job);
+    expect(job.state).toBe("complete");
+    expect(
+      (
+        await request<{ results: unknown[] }>("/search", {
+          query: "orchard",
+          mode: "lexical",
+        })
+      ).results,
+    ).toEqual([]);
+  } finally {
+    await mf.dispose();
+  }
+});

@@ -57,9 +57,29 @@ verify membership, source versions, link evidence or event coverage.
 
 ## Index construction
 
-Keep the active publication while a replacement builds. Parse one Markdown
-file per checkpoint, then write lexical rows for up to four chunks per
-checkpoint. Full semantic builds prepare up to four inputs at a time within
+Keep the active publication while a replacement builds. Initial builds and
+forced rebuilds can read up to four consecutive Markdown notes in the same
+parent folder per file checkpoint, with at most 2 MiB of source bytes total.
+Each batch resolves the parent from the configured root twice using fresh,
+complete listings, once before and once after the downloads. Both observations
+must match each requested path and its planned provider version (file ID,
+parent ID, hash, size and modification time). Share only that checkpoint's
+folder listings. The discovery scan provides expected versions, and retries
+and later checkpoints take fresh observations. Reject incomplete listings.
+On a batch revision conflict, retry in single-file mode so the existing
+file repair or full reconciliation can identify the affected entry.
+A temporary failure leaves the entire current file checkpoint pending and
+keeps all prior commits. A retry reads one file at a time until it advances
+the pending checkpoint, so a slow batch can make progress within the deadline.
+Both full validation passes still gate publication.
+If a complete scan and both confirmation passes find zero admitted notes,
+publish an empty snapshot.
+
+Reuse the verified SHA-256 and validated UTF-8 Markdown returned by the
+pCloud adapter when preparing index rows. The source byte limit, NUL and
+malformed UTF-8 rejection, and expected digest check still apply.
+Write lexical rows for up to four chunks per checkpoint. Full semantic
+builds prepare up to four inputs at a time within
 the existing per-input and batch byte limits. Persist newly generated cache
 values and vector receipts in separate checkpoints. Advance the vector cursor
 only after each vector in the batch is visible through search. Preserve
@@ -69,6 +89,9 @@ Full pCloud builds stage a D1 lookup of stems, titles and aliases in bounded
 pages. Link resolution reads only each note's exact Markdown target paths and
 the first two distinct candidate IDs per linked name, which is sufficient to
 detect ambiguity. Core retains path normalization and resolution precedence.
+Every note remains a link target candidate. When resolution leaves the
+stored link fields unchanged, commit only the link cursor. Legacy rows that
+need their original link inputs restored are still updated.
 In a pCloud full build, temporary Workers AI or Vectorize errors defer the
 checkpoint. Permanent provider failures still follow the requested semantic
 mode. Recognized D1 capacity errors report `INDEX_STORAGE_FULL` and retain the
@@ -138,3 +161,30 @@ requires more evidence from the provider feed.
 Use small synthetic fixtures to verify build, search, updates, moves, deletion,
 rebuild and restart behavior, including transient errors, execution budgets
 and storage exhaustion. The large synthetic and hosted benchmarks are deferred.
+
+### Synthetic ingestion measurements (#104–#106)
+
+The Worker test used one folder two levels below the root, four sibling notes
+and one outgoing link to a note with no outgoing links. The baseline was
+`5d85464`. Both runs used local Miniflare and the same synthetic pCloud
+responses. Times are elapsed milliseconds for one run per operation. The
+total includes time between checkpoint requests in the test harness.
+
+| Stage                    | `listfolder` before → after | `getfilelink` / downloads before → after | Initial build ms | Forced rebuild ms |
+| ------------------------ | --------------------------: | ---------------------------------------: | ---------------: | ----------------: |
+| Discovery                |                       3 → 3 |                            0 / 0 → 0 / 0 |        108 → 105 |           90 → 92 |
+| Planning                 |                       0 → 0 |                            0 / 0 → 0 / 0 |          27 → 25 |           32 → 31 |
+| Files                    |                      24 → 6 |                            4 / 4 → 4 / 4 |         168 → 67 |          161 → 73 |
+| Chunks                   |                       0 → 0 |                            0 / 0 → 0 / 0 |          42 → 43 |           42 → 39 |
+| Links                    |                       0 → 0 |                            0 / 0 → 0 / 0 |        144 → 138 |         124 → 139 |
+| Counting                 |                       0 → 0 |                            0 / 0 → 0 / 0 |          64 → 61 |           47 → 63 |
+| Validation               |                       3 → 3 |                            0 / 0 → 0 / 0 |         94 → 103 |           80 → 82 |
+| Publication confirmation |                       3 → 3 |                            0 / 0 → 0 / 0 |         98 → 100 |           78 → 83 |
+| Total                    |                     33 → 15 |                            4 / 4 → 4 / 4 |        864 → 764 |         775 → 727 |
+
+Each operation reduced UTF-8 decodes and SHA-256 calls on the original body
+bytes from eight to four apiece. The link stage reduced `notes` updates from
+four to one. The serialized notes, chunks and lexical search results matched
+across both variants and both operations, including body, content hash and
+resolved links. The test reports aggregate counts and timing when
+`VAULT_AGENT_MEASURE_PCLOUD=1`. These timings describe the local fixture.

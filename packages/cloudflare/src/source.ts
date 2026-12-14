@@ -1,5 +1,6 @@
 import {
   PCloudSource,
+  type PCloudObservation,
   type SourceReadOptions,
   type VaultSource,
   SourceError,
@@ -27,31 +28,46 @@ export function pcloudSource(env: Env, writesEnabled = false) {
     excludes: JSON.parse(env.EXCLUDE_PATHS),
   });
 }
-export async function readPCloudEntry(
-  env: Env,
-  entry: {
-    path: string;
-    size: number;
-    updated: string;
-    etag: string | null;
-    digest?: string | null;
-  },
-) {
+type PCloudEntry = {
+  path: string;
+  size: number;
+  updated: string;
+  etag: string | null;
+  digest?: string | null;
+};
+function expectedObservation(entry: PCloudEntry): PCloudObservation {
   if (!entry.etag) throw new CloudError("REVISION_CONFLICT", 409);
+  return {
+    path: entry.path,
+    kind: "note",
+    size: entry.size,
+    updated: entry.updated,
+    version: entry.etag,
+  };
+}
+function checkDigest(entry: PCloudEntry, revision: string) {
+  if (entry.digest && revision !== entry.digest)
+    throw new SourceError("SOURCE_REVISION_MISMATCH");
+}
+export async function readPCloudEntry(env: Env, entry: PCloudEntry) {
   const result = await pcloudSource(env).readObserved(
-    {
-      path: entry.path,
-      kind: "note",
-      size: entry.size,
-      updated: entry.updated,
-      version: entry.etag,
-    },
+    expectedObservation(entry),
     undefined,
     true,
   );
-  if (entry.digest && result.entry.revision !== entry.digest)
-    throw new SourceError("SOURCE_REVISION_MISMATCH");
-  return result.bytes;
+  checkDigest(entry, result.entry.revision);
+  return result;
+}
+export async function readPCloudEntries(
+  env: Env,
+  entries: readonly PCloudEntry[],
+) {
+  const results = await pcloudSource(env).readObservedNotes(
+    entries.map(expectedObservation),
+  );
+  for (const [i, result] of results.entries())
+    checkDigest(entries[i]!, result.entry.revision);
+  return results;
 }
 /** Snapshot membership comes from D1; only an explicit body read contacts pCloud. */
 export class PCloudSnapshotSource
