@@ -81,7 +81,7 @@ export async function readPCloudProfile(
     if (legacyNotes.size) {
       const bodies = await rows(
         `SELECT n.note_id,json_extract(n.data,'$.body_text') AS body_text
-        FROM json_each(?) requested JOIN notes n ON n.revision=? AND n.note_id=requested.value`,
+        FROM json_each(?) requested JOIN indexed_notes n ON n.revision=? AND n.note_id=requested.value`,
         [JSON.stringify([...legacyNotes.keys()]), metadata.revision],
       );
       for (const body of bodies) {
@@ -120,7 +120,7 @@ export async function readPCloudProfile(
   let cursor = "";
   for (;;) {
     const page = await rows(
-      `SELECT path,note_id,${projection} FROM notes
+      `SELECT path,note_id,${projection} FROM indexed_notes
       WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
       [metadata.revision, cursor, NOTE_PAGE],
     );

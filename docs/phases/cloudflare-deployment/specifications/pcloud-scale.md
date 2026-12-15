@@ -78,6 +78,30 @@ publish an empty snapshot.
 Reuse the verified SHA-256 and validated UTF-8 Markdown returned by the
 pCloud adapter when preparing index rows. The source byte limit, NUL and
 malformed UTF-8 rejection, and expected digest check still apply.
+For pCloud, a serialized note row may use up to 1 MiB and an individual
+serialized chunk up to 256 KiB. Migration 0016 stores larger note JSON in a
+companion table so existing rows and their foreign keys need no rewrite.
+Apply migration 0016 before deploying the Worker. A store containing large
+note rows requires a Worker that reads the companion table.
+Chunk inserts bind at most 512 KiB of UTF-8 JSON and 128 chunks per note per
+checkpoint. Each transaction commits the chunk rows and the next offset
+together. A resumed download must match the original provider observation
+and content digest before the Worker prepares and writes the next page. A
+change during a partial write restarts reconciliation with a fresh staging
+revision and leaves the active index searchable. The file is counted as
+processed only on its final checkpoint. Unchanged chunk rows from the
+published index are copied in pages of at most 128 rows.
+
+The atomic delta keeps its existing publication budget. Changed notes that
+would exceed the delta's serialized input or row budget go through a staged
+rebuild. Both publication validation passes apply to these builds. A job
+reports `INDEX_NOTE_ROW_TOO_LARGE` or `INDEX_CHUNK_ROW_TOO_LARGE` if the
+corresponding individual limit is exceeded, without logging the path or
+body. After reducing the input that exceeds the individual limit, start a
+new indexing job. A transient interruption resumes from the last committed
+offset within the existing retry policy.
+[D1 platform limits](https://developers.cloudflare.com/d1/platform/limits/)
+
 Write lexical rows for up to four chunks per checkpoint. Full semantic
 builds prepare up to four inputs at a time within
 the existing per-input and batch byte limits. Persist newly generated cache
@@ -188,3 +212,30 @@ four to one. The serialized notes, chunks and lexical search results matched
 across both variants and both operations, including body, content hash and
 resolved links. The test reports aggregate counts and timing when
 `VAULT_AGENT_MEASURE_PCLOUD=1`. These timings describe the local fixture.
+
+### Synthetic large-note measurements (#108)
+
+The local Miniflare test used a 645,841-byte Markdown file and a small link
+target. The large note produced a 639,160-byte prepared note row before link
+resolution and 441 chunks with 2,124,420 bytes of serialized chunk JSON. The
+test verified the complete Markdown and the indexed source digest, every chunk
+row, the resolved link, and lexical search after publication. The full note
+request used the existing `allowLarge=true` option.
+
+| Operation                       | D1 rows written | Rows in file stage | File requests | File-stage wall time | Slowest file request |
+| ------------------------------- | --------------: | -----------------: | ------------: | -------------------: | -------------------: |
+| Initial build with resume       |          60,316 |              1,374 |             8 |               322 ms |                65 ms |
+| Forced rebuild                  |          60,316 |              1,374 |             7 |               235 ms |                44 ms |
+| Incremental update with re-edit |          60,736 |              1,714 |             9 |               342 ms |                61 ms |
+
+The row counts sum local D1 `meta.rows_written` for Worker requests, including
+index writes and checkpoint metadata. The initial run includes a replayed
+request and recovery from an expired lease. The update run includes abandoned
+staged rows after an edit during the first attempt at replacement. The times
+are local wall-clock measurements around Worker requests, including simulated
+pCloud and D1 I/O. Hosted latency and Worker CPU time remain unmeasured. To
+repeat the measurement, run the following from the repository root.
+
+```sh
+VAULT_AGENT_MEASURE_PCLOUD=1 npm run test --prefix packages/cloudflare -- test/pcloud-large-note.test.ts --reporter=default --silent=false
+```

@@ -45,6 +45,13 @@ import {
   prepareDeltaCommit,
 } from "./incremental.js";
 import {
+  INLINE_NOTE_BYTES,
+  PCLOUD_NOTE_BYTES,
+  PCLOUD_CHUNK_PAGE_ROWS,
+  pcloudChunkPage,
+  utf8Bytes,
+} from "./index-row-limits.js";
+import {
   advanceSemantic,
   semanticProgress,
   cleanupIncremental,
@@ -107,6 +114,12 @@ type Data = {
   pcloudReconciliations?: number;
   pcloudFileRepairs?: number;
   pcloudSingleFile?: boolean;
+  pcloudChunkWrite?: {
+    path: string;
+    digest: string;
+    offset: number;
+    copyFromParent: boolean;
+  };
   pcloudResign?: boolean;
   stopPCloudCron?: boolean;
 };
@@ -188,6 +201,10 @@ const active = async (env: Env) =>
       revision: string;
     }>()
   )?.revision ?? null;
+const indexRowLimitErrors = [
+  "INDEX_NOTE_ROW_TOO_LARGE",
+  "INDEX_CHUNK_ROW_TOO_LARGE",
+];
 const revisionPattern = /^[a-f0-9]{64}$/;
 const uuidPattern =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -211,11 +228,13 @@ function publicJob(row: Job) {
         ? "Reduce the number of direct children in the folder, then start a new scan."
         : row.error === "SOURCE_TOO_LARGE" && row.kind === "scan"
           ? "Reduce the source file size, then start a new scan."
-          : d.stopPCloudCron
-            ? (d.sourceRetryCount ?? 0) >= 7
-              ? "Source retry limit reached. Resolve the source error, then start a new index job."
-              : "Resolve the source error, then start a new index job."
-            : undefined;
+          : row.error && indexRowLimitErrors.includes(row.error)
+            ? "Reduce the note or chunk index row size, then start a new index job."
+            : d.stopPCloudCron
+              ? (d.sourceRetryCount ?? 0) >= 7
+                ? "Source retry limit reached. Resolve the source error, then start a new index job."
+                : "Resolve the source error, then start a new index job."
+              : undefined;
   return {
     jobId: row.id,
     state: row.state,
@@ -329,9 +348,10 @@ async function pcloudSizePage(
   cursor: string,
 ) {
   const id = table === "notes" ? "note_id" : "chunk_id";
+  const rows = table === "notes" ? "indexed_notes" : table;
   return (await env.DB.prepare(
     `SELECT max(id) AS last,count(*) AS n,coalesce(sum(bytes),0) AS bytes FROM (
-       SELECT ${id} AS id,length(CAST(data AS BLOB)) AS bytes FROM ${table}
+       SELECT ${id} AS id,length(CAST(data AS BLOB)) AS bytes FROM ${rows}
        WHERE revision=? AND ${id}>? ORDER BY ${id} LIMIT 64
      )`,
   )
@@ -1040,7 +1060,8 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
       retry.stopPCloudCron =
         code.startsWith("SOURCE_") ||
         code === "INDEX_STORAGE_FULL" ||
-        code === "INDEX_BUDGET_EXCEEDED";
+        code === "INDEX_BUDGET_EXCEEDED" ||
+        indexRowLimitErrors.includes(code);
       retry.sourceRecovery = d.sourceRecovery;
     }
     await env.DB.batch([
@@ -1065,6 +1086,78 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
   job = await getJob(env, id);
   return { ...publicJob(job), semantic: await semanticProgress(env) };
 }
+function pcloudNoteWrites(
+  env: Env,
+  revision: string,
+  note: core.IndexRow,
+  previous?: string,
+) {
+  const data = JSON.stringify(note);
+  const bytes = utf8Bytes(data);
+  if (bytes > PCLOUD_NOTE_BYTES)
+    throw new CloudError("INDEX_NOTE_ROW_TOO_LARGE", 413);
+  const large = bytes > INLINE_NOTE_BYTES;
+  const inline = large
+    ? JSON.stringify({ oversized: note.oversized, empty: note.empty })
+    : data;
+  const sql = [
+    previous === undefined
+      ? env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
+          revision,
+          note.note_id,
+          note.path,
+          inline,
+        )
+      : env.DB.prepare(
+          "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
+        ).bind(inline, revision, note.note_id),
+  ];
+  if (large)
+    sql.push(
+      env.DB.prepare(
+        "INSERT INTO pcloud_large_note_data VALUES(?,?,?) ON CONFLICT(revision,note_id) DO UPDATE SET data=excluded.data",
+      ).bind(revision, note.note_id, data),
+    );
+  else if (previous !== undefined && utf8Bytes(previous) > INLINE_NOTE_BYTES)
+    sql.push(
+      env.DB.prepare(
+        "DELETE FROM pcloud_large_note_data WHERE revision=? AND note_id=?",
+      ).bind(revision, note.note_id),
+    );
+  return sql;
+}
+
+async function copyPCloudChunkPage(
+  env: Env,
+  d: Data,
+  entry: Entry,
+  noteId: unknown,
+  digest: string,
+) {
+  const pending = d.pcloudChunkWrite;
+  if (pending && (!pending.copyFromParent || pending.digest !== digest))
+    throw new CloudError("REVISION_CONFLICT", 409);
+  const offset = pending?.offset ?? 0;
+  const end = offset + PCLOUD_CHUNK_PAGE_ROWS;
+  const more = await env.DB.prepare(
+    "SELECT 1 FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT 1 OFFSET ?",
+  )
+    .bind(d.parent, noteId, end)
+    .first();
+  d.pcloudChunkWrite = more
+    ? { path: entry.path, digest, offset: end, copyFromParent: true }
+    : undefined;
+  return env.DB.prepare(
+    "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT ? OFFSET ?",
+  ).bind(d.revision, d.parent, noteId, PCLOUD_CHUNK_PAGE_ROWS, offset);
+}
+
+function insertChunks(env: Env, revision: string, json: string) {
+  return env.DB.prepare(
+    "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
+  ).bind(revision, json);
+}
+
 async function stageFile(
   env: Env,
   job: string,
@@ -1083,13 +1176,16 @@ async function stageFile(
   }
   const sql: D1PreparedStatement[] = [];
   if (entry.kind === "note") {
-    const old = d.parent
-      ? await env.DB.prepare(
-          "SELECT data FROM notes WHERE revision=? AND path=?",
-        )
-          .bind(d.parent, entry.path)
-          .first<{ data: string }>()
-      : null;
+    const pcloud = isPCloud(env);
+    const offset = d.pcloudChunkWrite?.offset ?? 0;
+    const old =
+      d.parent && !d.force
+        ? await env.DB.prepare(
+            "SELECT data FROM indexed_notes WHERE revision=? AND path=?",
+          )
+            .bind(d.parent, entry.path)
+            .first<{ data: string }>()
+        : null;
     const prepared = await core.prepareNoteUpdate(
       { ...entry, revision: digest },
       old ? JSON.parse(old.data) : null,
@@ -1103,8 +1199,35 @@ async function stageFile(
       },
       { force: d.force },
     );
-    if (prepared.action === "reuse") {
-      d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+    if (pcloud) {
+      const { note } = prepared;
+      if (prepared.action === "upsert")
+        note.profile_attachment_count =
+          core.profileAttachmentReferenceCount(note);
+      if (offset === 0) sql.push(...pcloudNoteWrites(env, d.revision, note));
+      if (prepared.action === "reuse") {
+        sql.push(
+          await copyPCloudChunkPage(env, d, entry, note.note_id, digest),
+        );
+        if (!d.pcloudChunkWrite) d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+      } else {
+        const { chunks } = prepared;
+        if (d.pcloudChunkWrite?.copyFromParent || offset > chunks.length)
+          throw new CloudError("REVISION_CONFLICT", 409);
+        const page = pcloudChunkPage(chunks, offset);
+        sql.push(insertChunks(env, d.revision, page.json));
+        d.pcloudChunkWrite =
+          page.end < chunks.length
+            ? {
+                path: entry.path,
+                digest,
+                offset: page.end,
+                copyFromParent: false,
+              }
+            : undefined;
+      }
+      if (d.pcloudChunkWrite) return sql;
+    } else {
       sql.push(
         env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
           d.revision,
@@ -1112,32 +1235,24 @@ async function stageFile(
           entry.path,
           JSON.stringify(prepared.note),
         ),
-        env.DB.prepare(
-          "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
-        ).bind(d.revision, d.parent, prepared.note.note_id),
       );
-    } else {
-      const { note, chunks } = prepared;
-      if (isPCloud(env))
-        note.profile_attachment_count =
-          core.profileAttachmentReferenceCount(note);
-      if (
-        jsonSize(note) > 262144 ||
-        chunks.some((c) => jsonSize(c) > 262144) ||
-        jsonSize(chunks) > 1048576
-      )
-        throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-      sql.push(
-        env.DB.prepare("INSERT INTO notes VALUES(?,?,?,?)").bind(
-          d.revision,
-          note.note_id,
-          entry.path,
-          JSON.stringify(note),
-        ),
-        env.DB.prepare(
-          "INSERT INTO chunks SELECT ?,json_extract(value,'$.chunk_id'),json_extract(value,'$.note_id'),json_extract(value,'$.chunk_index'),value FROM json_each(?)",
-        ).bind(d.revision, JSON.stringify(chunks)),
-      );
+      if (prepared.action === "reuse") {
+        d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+        sql.push(
+          env.DB.prepare(
+            "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
+          ).bind(d.revision, d.parent, prepared.note.note_id),
+        );
+      } else {
+        const { note, chunks } = prepared;
+        if (
+          jsonSize(note) > 262144 ||
+          chunks.some((c) => jsonSize(c) > 262144) ||
+          jsonSize(chunks) > 1048576
+        )
+          throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+        sql.push(insertChunks(env, d.revision, JSON.stringify(chunks)));
+      }
     }
   }
   // Immutable snapshot write. Old fenced workers can only rewrite these exact bytes.
@@ -1209,6 +1324,10 @@ async function step(
   };
   const recoverPCloudFile = async (entry: Entry, error: unknown) => {
     if (!isPCloud(env) || !pcloudRevisionChanged(error)) throw error;
+    if (d.pcloudChunkWrite) {
+      await fallbackToFullScan("SOURCE_PARTIAL_NOTE_CHANGED");
+      return;
+    }
     if (d.pcloudSelective) {
       await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
@@ -1656,7 +1775,7 @@ async function step(
       .first();
     if (!d.force && !d.requireEmbeddings && d.parent && !fallback) {
       const legacyRows = await env.DB.prepare(
-        "SELECT 1 FROM notes WHERE revision=? AND json_type(data,'$.wikilinks_json') IS NOT 'text' LIMIT 1",
+        "SELECT 1 FROM indexed_notes WHERE revision=? AND json_type(data,'$.wikilinks_json') IS NOT 'text' LIMIT 1",
       )
         .bind(d.parent)
         .first();
@@ -1704,6 +1823,24 @@ async function step(
     await save("files", stagingSnapshot(env, d));
     return;
   }
+  const rebuildForDeltaBudget = async () => {
+    if (d.pcloudSelective) {
+      await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
+      return;
+    }
+    d.incremental = false;
+    d.pcloudDeltaPaths = undefined;
+    d.updatePath = "rebuild-budget";
+    d.filesProcessed = 0;
+    d.notesSkipped = 0;
+    d.chunksProcessed = 0;
+    await save("files", [
+      env.DB.prepare(
+        "UPDATE ingestion_entries SET processed=0 WHERE job=?",
+      ).bind(job.id),
+      ...stagingSnapshot(env, d),
+    ]);
+  };
   if (job.state === "delta_files") {
     const entry = await (
       d.pcloudDeltaPaths === undefined
@@ -1726,6 +1863,10 @@ async function step(
       await recoverPCloudFile(entry, error);
       return;
     }
+    if (prepared.rebuild) {
+      await rebuildForDeltaBudget();
+      return;
+    }
     d.filesProcessed = (d.filesProcessed ?? 0) + 1;
     if (prepared.reused && entry.kind === "note")
       d.notesSkipped = (d.notesSkipped ?? 0) + 1;
@@ -1736,22 +1877,7 @@ async function step(
   if (job.state === "delta_prepare") {
     const delta = await prepareDelta();
     if (!delta.fits) {
-      if (d.pcloudSelective) {
-        await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
-        return;
-      }
-      d.incremental = false;
-      d.pcloudDeltaPaths = undefined;
-      d.updatePath = "rebuild-budget";
-      d.filesProcessed = 0;
-      d.notesSkipped = 0;
-      d.chunksProcessed = 0;
-      await save("files", [
-        env.DB.prepare(
-          "UPDATE ingestion_entries SET processed=0 WHERE job=?",
-        ).bind(job.id),
-        ...stagingSnapshot(env, d),
-      ]);
+      await rebuildForDeltaBudget();
       return;
     }
     d.chunksProcessed = delta.changedChunks;
@@ -1767,6 +1893,7 @@ async function step(
         job.id,
         pcloud &&
           !d.pcloudSingleFile &&
+          !d.pcloudChunkWrite &&
           !retryingSource &&
           (d.force || !d.parent)
           ? core.PCLOUD_READ_BATCH_SIZE
@@ -1774,6 +1901,9 @@ async function step(
       )
       .all<Entry>();
     const entry = results[0];
+    const pending = d.pcloudChunkWrite;
+    if (pending && pending.path !== entry?.path)
+      throw new CloudError("REVISION_CONFLICT", 409);
     if (!entry) {
       d.filesProcessed ??= 0;
       await save(d.pcloudResign ? "pcloud_resigning" : "chunks");
@@ -1786,32 +1916,48 @@ async function step(
         `SELECT s.digest,n.note_id FROM ingestion_entries e
          JOIN sources s ON s.revision=? AND s.path=e.path
          JOIN source_observations o ON o.revision=s.revision AND o.path=s.path
-         JOIN notes n ON n.revision=s.revision AND n.path=s.path
+         JOIN indexed_notes n ON n.revision=s.revision AND n.path=s.path
          WHERE e.job=? AND e.path=? AND json_type(n.data,'$.wikilinks_json')='text' AND ${reusableObservation}`,
       )
         .bind(d.parent, job.id, entry.path)
         .first<{ digest: string; note_id: string }>();
       if (previous) {
-        d.filesProcessed = (d.filesProcessed ?? 0) + 1;
-        d.notesSkipped = (d.notesSkipped ?? 0) + 1;
-        delete d.pcloudFileRepairs;
-        await save("files", [
-          env.DB.prepare(
-            "INSERT INTO sources SELECT ?,path,kind,size,digest,updated FROM sources WHERE revision=? AND path=?",
-          ).bind(d.revision, d.parent, entry.path),
-          env.DB.prepare(
-            "INSERT INTO source_observations SELECT ?,path,digest,etag,object_version FROM source_observations WHERE revision=? AND path=?",
-          ).bind(d.revision, d.parent, entry.path),
-          env.DB.prepare(
-            "INSERT INTO notes SELECT ?,note_id,path,data FROM notes WHERE revision=? AND path=?",
-          ).bind(d.revision, d.parent, entry.path),
-          env.DB.prepare(
-            "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
-          ).bind(d.revision, d.parent, previous.note_id),
-          env.DB.prepare(
-            "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
-          ).bind(previous.digest, job.id, entry.path),
-        ]);
+        const sql: D1PreparedStatement[] = [];
+        if (!pending)
+          sql.push(
+            env.DB.prepare(
+              "INSERT INTO notes SELECT ?,note_id,path,data FROM notes WHERE revision=? AND path=?",
+            ).bind(d.revision, d.parent, entry.path),
+            env.DB.prepare(
+              "INSERT INTO pcloud_large_note_data SELECT ?,note_id,data FROM pcloud_large_note_data WHERE revision=? AND note_id=?",
+            ).bind(d.revision, d.parent, previous.note_id),
+          );
+        sql.push(
+          await copyPCloudChunkPage(
+            env,
+            d,
+            entry,
+            previous.note_id,
+            previous.digest,
+          ),
+        );
+        if (!d.pcloudChunkWrite) {
+          d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+          d.notesSkipped = (d.notesSkipped ?? 0) + 1;
+          delete d.pcloudFileRepairs;
+          sql.push(
+            env.DB.prepare(
+              "INSERT INTO sources SELECT ?,path,kind,size,digest,updated FROM sources WHERE revision=? AND path=?",
+            ).bind(d.revision, d.parent, entry.path),
+            env.DB.prepare(
+              "INSERT INTO source_observations SELECT ?,path,digest,etag,object_version FROM source_observations WHERE revision=? AND path=?",
+            ).bind(d.revision, d.parent, entry.path),
+            env.DB.prepare(
+              "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
+            ).bind(previous.digest, job.id, entry.path),
+          );
+        }
+        await save("files", sql);
         return;
       }
     }
@@ -1838,7 +1984,12 @@ async function step(
       try {
         bodies =
           entries.length === 1
-            ? [await readPCloudEntry(env, entry)]
+            ? [
+                await readPCloudEntry(
+                  env,
+                  pending ? { ...entry, digest: pending.digest } : entry,
+                ),
+              ]
             : await readPCloudEntries(env, entries);
       } catch (error) {
         if (entries.length > 1 && pcloudRevisionChanged(error)) {
@@ -1849,7 +2000,7 @@ async function step(
         }
         return;
       }
-      for (const [i, body] of bodies.entries())
+      for (const [i, body] of bodies.entries()) {
         sql.push(
           ...(await stageFile(
             env,
@@ -1861,6 +2012,13 @@ async function step(
             body.text,
           )),
         );
+        if (d.pcloudChunkWrite) {
+          await save("files", sql);
+          return;
+        }
+        d.filesProcessed = (d.filesProcessed ?? 0) + 1;
+        delete d.pcloudFileRepairs;
+      }
     } else {
       const obj = await env.SOURCE!.get(sourcePrefix(env) + entry.path, {
         onlyIf: { etagMatches: entry.etag! },
@@ -1887,9 +2045,8 @@ async function step(
           await core.contentRevision(bytes),
         )),
       );
+      d.filesProcessed = (d.filesProcessed ?? 0) + 1;
     }
-    d.filesProcessed = (d.filesProcessed ?? 0) + entries.length;
-    delete d.pcloudFileRepairs;
     await save("files", sql);
     return;
   }
@@ -1942,7 +2099,7 @@ async function step(
       return;
     }
     const row = await env.DB.prepare(
-      "SELECT note_id,data FROM notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 1",
+      "SELECT note_id,data FROM indexed_notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 1",
     )
       .bind(d.revision, d.linkCursor ?? "")
       .first<{ note_id: string; data: string }>();
@@ -1966,18 +2123,21 @@ async function step(
       n = core.createIndexLinkResolver(all)(note);
     }
     d.linkCursor = row.note_id;
-    await save(
-      "links",
-      isPCloud(env) &&
+    if (isPCloud(env)) {
+      const unchanged =
         n.wikilinks_json === note.wikilinks_json &&
-        n.links_json === note.links_json
-        ? []
-        : [
-            env.DB.prepare(
-              "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
-            ).bind(JSON.stringify(n), d.revision, row.note_id),
-          ],
-    );
+        n.links_json === note.links_json;
+      await save(
+        "links",
+        unchanged ? [] : pcloudNoteWrites(env, d.revision, n, row.data),
+      );
+    } else {
+      await save("links", [
+        env.DB.prepare(
+          "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
+        ).bind(JSON.stringify(n), d.revision, row.note_id),
+      ]);
+    }
     return;
   }
   if (job.state === "counting") {
@@ -2242,6 +2402,7 @@ export type ReconciliationLog = {
   mutationMaintenance?: MutationMaintenanceSummary;
 };
 const logCodes = new Set([
+  ...indexRowLimitErrors,
   "CONFIG_INVALID",
   "UPLOAD_TOO_LARGE",
   "INDEX_BUDGET_EXCEEDED",

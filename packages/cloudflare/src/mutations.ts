@@ -598,7 +598,7 @@ export class R2MutationService {
       if (!active) return warnings;
       const suppressed = await mutationSuppression(this.env, active.revision);
       const rows = await this.env.DB.prepare(
-        `SELECT note_id,path,EXISTS(SELECT 1 FROM json_each(json_extract(notes.data,?)) ref WHERE ${noteId ? "json_extract(ref.value,'$.resolved')" : "ref.value"}=?) AS linked FROM notes WHERE revision=? ORDER BY path LIMIT 501`,
+        `SELECT note_id,path,EXISTS(SELECT 1 FROM json_each(json_extract(indexed_notes.data,?)) ref WHERE ${noteId ? "json_extract(ref.value,'$.resolved')" : "ref.value"}=?) AS linked FROM indexed_notes WHERE revision=? ORDER BY path LIMIT 501`,
       )
         .bind(
           noteId ? "$.links_json" : "$.attachment_refs_json",

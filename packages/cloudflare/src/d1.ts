@@ -64,7 +64,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
   }
   async getNote(id: string) {
     const rows = await this.rows(
-      "SELECT data FROM notes WHERE revision=? AND note_id=?",
+      "SELECT data FROM indexed_notes WHERE revision=? AND note_id=?",
       [this.revision, id],
     );
     return rows[0] && this.visible(rows[0]) ? this.decode(rows[0]) : null;
@@ -113,7 +113,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
     const offset = this.page(request);
     return this.resultPage(
       await this.rows(
-        "SELECT data FROM notes WHERE revision=? ORDER BY path LIMIT ? OFFSET ?",
+        "SELECT data FROM indexed_notes WHERE revision=? ORDER BY path LIMIT ? OFFSET ?",
         [this.revision, request.limit + 1, offset],
       ),
       request.limit,
@@ -122,7 +122,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
   }
   async notes() {
     const rows = await this.rows(
-      "SELECT data FROM notes WHERE revision=? ORDER BY path LIMIT 501",
+      "SELECT data FROM indexed_notes WHERE revision=? ORDER BY path LIMIT 501",
       [this.revision],
     );
     if (rows.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
@@ -146,7 +146,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
         json_extract(data,'$.updated_value') AS updated_value`,
     };
     const rows = await this.rows(
-      `SELECT ${projection[fields]} FROM notes WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
+      `SELECT ${projection[fields]} FROM indexed_notes WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
       [this.revision, after, limit + 1],
     );
     const page = rows.slice(0, limit);
@@ -193,7 +193,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
     return this.rankedCandidates(
       `SELECT f.chunk_id, bm25(${fts}) AS rank, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
        FROM ${fts} f JOIN chunks c ON c.revision=? AND c.chunk_id=f.chunk_id
-       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
        WHERE ${fts} MATCH ? ORDER BY rank, f.rowid LIMIT ? OFFSET ?`,
       [this.revision, match],
       limit,
@@ -211,7 +211,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
       `SELECT g.chunk_id, COUNT(DISTINCT gram) AS matched_grams, ? AS total_query_grams,
               CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
        FROM grams g JOIN chunks c ON c.revision=g.revision AND c.chunk_id=g.chunk_id
-       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
        WHERE g.revision=? AND gram IN (SELECT value FROM json_each(?))
        GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ? OFFSET ?`,
       [grams.length, grams.length, this.revision, JSON.stringify(grams)],
@@ -228,9 +228,10 @@ export class D1MetadataStore implements MetadataLexicalStore {
     let afterPath = "";
     while (matches.length < limit) {
       const page = await this.rows(
-        `SELECT path, data FROM notes WHERE revision=? AND path>?
-         AND (json_extract(data,'$.oversized') OR json_extract(data,'$.empty'))
-         ORDER BY path LIMIT ?`,
+        `SELECT n.path,i.data FROM notes n JOIN indexed_notes i USING(revision,note_id)
+         WHERE n.revision=? AND n.path>?
+         AND (json_extract(n.data,'$.oversized') OR json_extract(n.data,'$.empty'))
+         ORDER BY n.path LIMIT ?`,
         [this.revision, afterPath, SEARCH_PAGE_SIZE],
       );
       const notes = page
@@ -259,7 +260,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
               ${workFields}
        FROM json_each(?) requested
        JOIN chunks c ON c.revision=? AND c.chunk_id=requested.value
-       JOIN notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
        LEFT JOIN sources s ON s.revision=n.revision AND s.path=n.path AND s.kind='note'
        ${workJoin}`,
       [JSON.stringify(ids), this.revision],

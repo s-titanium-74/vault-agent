@@ -9,7 +9,7 @@ export async function stagePCloudLinkNames(
 ) {
   const { results } = await env.DB.prepare(
     `SELECT note_id,path,json_extract(data,'$.title') AS title,json_extract(data,'$.aliases_json') AS aliases_json
-     FROM notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 8`,
+     FROM indexed_notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 8`,
   )
     .bind(revision, cursor)
     .all<{
@@ -50,7 +50,7 @@ export async function resolvePCloudLinks(
     ).bind(job, JSON.stringify(names)),
     env.DB.prepare(
       `SELECT n.path AS key,n.note_id FROM json_each(?) targets
-       JOIN notes n ON n.revision=? AND n.path=targets.value`,
+       JOIN indexed_notes n ON n.revision=? AND n.path=targets.value`,
     ).bind(JSON.stringify(paths), revision),
   ]);
   const byName = new Map(

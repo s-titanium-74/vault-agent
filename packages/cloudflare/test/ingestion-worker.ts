@@ -51,7 +51,9 @@ export default {
                                   const result = await t.all();
                                   if (
                                     !changed &&
-                                    sql.startsWith("SELECT data FROM notes")
+                                    sql.startsWith(
+                                      "SELECT data FROM indexed_notes",
+                                    )
                                   ) {
                                     changed = true;
                                     await original

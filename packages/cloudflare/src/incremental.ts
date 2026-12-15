@@ -6,6 +6,11 @@ import { boundedBytes, CloudError } from "./errors.js";
 import { descriptor } from "./provider.js";
 import { D1MetadataStore, ftsName } from "./d1.js";
 import { VectorizeStore } from "./vectorize.js";
+import {
+  checkPCloudRows,
+  INLINE_NOTE_BYTES,
+  jsonBytes,
+} from "./index-row-limits.js";
 
 export type ScanEntry = {
   path: string;
@@ -20,6 +25,12 @@ type Staged = { key?: string; note?: core.IndexRow; chunks?: core.IndexRow[] };
 export const DELTA_MAX_BYTES = 512 * 1024;
 export const DELTA_MAX_STATEMENTS = 80;
 export const DELTA_MAX_GRAMS = 8000;
+export const rebuildDelta = {
+  fits: false,
+  statements: [] as D1PreparedStatement[],
+  changedNotes: 0,
+  changedChunks: 0,
+};
 
 export async function publication(env: Env) {
   return env.DB.prepare(
@@ -91,10 +102,16 @@ export async function stageDeltaFile(
         );
         if (prepared.action !== "upsert")
           throw new CloudError("INDEX_INCOMPATIBLE", 409);
-        if (isPCloud(env))
+        if (isPCloud(env)) {
           prepared.note.profile_attachment_count =
             core.profileAttachmentReferenceCount(prepared.note);
-        if (
+          checkPCloudRows(prepared.note, prepared.chunks);
+          if (
+            jsonBytes(prepared.note) > INLINE_NOTE_BYTES ||
+            jsonBytes(prepared.chunks) > 1048576
+          )
+            return { rebuild: true as const };
+        } else if (
           jsonBytes(prepared.note) > 262144 ||
           prepared.chunks.some((c) => jsonBytes(c) > 262144) ||
           jsonBytes(prepared.chunks) > 1048576
@@ -124,10 +141,12 @@ export async function stageDeltaFile(
       "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
     ).bind(digest, job, entry.path),
   );
-  return { statements, reused: old?.digest === digest };
+  return {
+    rebuild: false as const,
+    statements,
+    reused: old?.digest === digest,
+  };
 }
-export const jsonBytes = (value: unknown) =>
-  new TextEncoder().encode(JSON.stringify(value)).length;
 
 export type DeltaFtsWrites = {
   delete(id: string, removed: boolean): D1PreparedStatement[];
@@ -271,7 +290,9 @@ export async function prepareDeltaCommit(
 ) {
   ftsName(store);
   const [notes, chunks, sourceRows, stagedRows, entryRows] = await Promise.all([
-    env.DB.prepare("SELECT data FROM notes WHERE revision=? ORDER BY note_id")
+    env.DB.prepare(
+      "SELECT data FROM indexed_notes WHERE revision=? ORDER BY note_id",
+    )
       .bind(store)
       .all<{ data: string }>(),
     env.DB.prepare("SELECT data FROM chunks WHERE revision=? ORDER BY chunk_id")
@@ -336,6 +357,15 @@ export async function prepareDeltaCommit(
   const resolve = core.createIndexLinkResolver(targetNotes);
   const linked = targetNotes.map(resolve);
   const nd = core.prepareIndexDelta(beforeNotes, linked, "note_id");
+  if (
+    isPCloud(env) &&
+    nd.upserts.some(
+      (note) =>
+        jsonBytes(note) > INLINE_NOTE_BYTES ||
+        jsonBytes(before.get(String(note.path)) ?? null) > INLINE_NOTE_BYTES,
+    )
+  )
+    return rebuildDelta;
   const cd = core.prepareIndexDelta(beforeChunks, targetChunks, "chunk_id");
   const indexedBytes = [...linked, ...targetChunks].reduce(
     (n, r) => n + jsonBytes(r),
@@ -347,8 +377,7 @@ export async function prepareDeltaCommit(
     entries.size > 500 ||
     indexedBytes > 16 * 1024 * 1024
   ) {
-    if (isPCloud(env))
-      return { fits: false, statements: [], changedNotes: 0, changedChunks: 0 };
+    if (isPCloud(env)) return rebuildDelta;
     throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
   }
   manifest.noteCount = linked.length;
