@@ -330,6 +330,7 @@ function stagingSnapshot(env: Env, data: Data) {
     env.DB.prepare(
       `CREATE VIRTUAL TABLE fts_${data.revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
     ),
+    env.DB.prepare(core.nativeTrigramCreateSql(data.revision)),
   ];
 }
 
@@ -1295,7 +1296,12 @@ async function step(
 ) {
   if (job.kind === "upload" && d.uploadContract !== 2)
     throw new CloudError("UPLOAD_BASELINE_REQUIRED", 409);
-  if (job.kind === "scan" && (d.layout !== 2 || d.observations !== 1))
+  if (
+    job.kind === "scan" &&
+    (d.layout !== 2 ||
+      d.observations !== 1 ||
+      d.manifest.schemaVersion !== core.INDEX_SCHEMA_VERSION)
+  )
     throw new CloudError("INGESTION_UPGRADE_REQUIRED", 409);
   if (job.kind === "scan" && d.policy && d.policy !== (await policyDigest(env)))
     throw new CloudError("CONFIGURATION_CHANGED", 409);
@@ -2062,23 +2068,24 @@ async function step(
       return;
     }
     const statements: D1PreparedStatement[] = [];
-    let gramCount = 0;
+    let lexicalBytes = 0;
     for (const row of rows) {
-      const grams = core.textToTrigrams(row.text);
-      if (statements.length && gramCount + grams.length > 8000) break;
+      const normalized = core.normalizeTrigramText(row.text);
+      const bytes = utf8Bytes(row.text) + utf8Bytes(normalized);
+      if (statements.length && lexicalBytes + bytes > 65536) break;
       statements.push(
         ...(d.pcloudFtsLookup
-          ? pcloudFtsInsert(env, d.revision, row.chunk_id, row.text)
+          ? pcloudFtsInsert(env, d.revision, row.chunk_id, row.text, normalized)
           : [
               env.DB.prepare(
                 `INSERT INTO fts_${d.revision}(chunk_id,lexical_text) VALUES(?,?)`,
               ).bind(row.chunk_id, row.text),
+              env.DB.prepare(
+                `INSERT INTO ${core.nativeTrigramTable(d.revision)}(chunk_id,lexical_text) VALUES(?,?)`,
+              ).bind(row.chunk_id, normalized),
             ]),
-        env.DB.prepare(
-          "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-        ).bind(d.revision, row.chunk_id, JSON.stringify(grams)),
       );
-      gramCount += grams.length;
+      lexicalBytes += bytes;
       d.chunkCursor = row.chunk_id;
       d.chunksProcessed = (d.chunksProcessed ?? 0) + 1;
     }
@@ -2571,6 +2578,9 @@ async function cleanupStep(env: Env) {
   if (old) {
     if (!revisionPattern.test(old.revision))
       throw new CloudError("INDEX_INCOMPATIBLE", 409);
+    const legacy =
+      (JSON.parse(old.manifest) as core.IndexManifest).schemaVersion <
+      core.NATIVE_TRIGRAM_SCHEMA_VERSION;
     const chunks = (
       await env.DB.prepare(
         "SELECT chunk_id FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT 16",
@@ -2639,9 +2649,13 @@ async function cleanupStep(env: Env) {
           env.DB.prepare(
             "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
-          env.DB.prepare(
-            "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-          ).bind(old.revision, c.chunk_id),
+          ...(legacy
+            ? [
+                env.DB.prepare(
+                  "DELETE FROM grams WHERE revision=? AND chunk_id=?",
+                ).bind(old.revision, c.chunk_id),
+              ]
+            : []),
           env.DB.prepare(
             "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
@@ -2660,18 +2674,24 @@ async function cleanupStep(env: Env) {
       return;
     }
     if (isPCloud(env)) {
-      const fts = `fts_${old.revision}`;
-      const hasFts = await env.DB.prepare(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-      )
-        .bind(fts)
-        .first();
-      if (hasFts) {
+      let moreLexicalRows = false;
+      const tables = [
+        `fts_${old.revision}`,
+        core.nativeTrigramTable(old.revision),
+      ];
+      for (const fts of tables) {
+        const exists = await env.DB.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        )
+          .bind(fts)
+          .first();
+        if (!exists) continue;
         const trimmed = await env.DB.prepare(
           `DELETE FROM ${fts} WHERE rowid IN (SELECT rowid FROM ${fts} ORDER BY rowid LIMIT 256)`,
         ).run();
-        if ((trimmed.meta.changes ?? 0) >= 256) return;
+        moreLexicalRows ||= (trimmed.meta.changes ?? 0) >= 256;
       }
+      if (moreLexicalRows) return;
       const notes = await env.DB.prepare(
         "SELECT path FROM notes WHERE revision=? ORDER BY path LIMIT 64",
       )
@@ -2691,6 +2711,9 @@ async function cleanupStep(env: Env) {
     }
     await env.DB.batch([
       env.DB.prepare(`DROP TABLE IF EXISTS fts_${old.revision}`),
+      env.DB.prepare(
+        `DROP TABLE IF EXISTS ${core.nativeTrigramTable(old.revision)}`,
+      ),
       env.DB.prepare("DELETE FROM notes WHERE revision=?").bind(old.revision),
       env.DB.prepare("DELETE FROM sources WHERE revision=?").bind(old.revision),
       env.DB.prepare("DELETE FROM source_objects WHERE revision=?").bind(

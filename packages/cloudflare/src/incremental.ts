@@ -10,6 +10,7 @@ import {
   checkPCloudRows,
   INLINE_NOTE_BYTES,
   jsonBytes,
+  utf8Bytes,
 } from "./index-row-limits.js";
 
 export type ScanEntry = {
@@ -24,7 +25,6 @@ export type ScanEntry = {
 type Staged = { key?: string; note?: core.IndexRow; chunks?: core.IndexRow[] };
 export const DELTA_MAX_BYTES = 512 * 1024;
 export const DELTA_MAX_STATEMENTS = 80;
-export const DELTA_MAX_GRAMS = 8000;
 export const rebuildDelta = {
   fits: false,
   statements: [] as D1PreparedStatement[],
@@ -153,6 +153,7 @@ export type DeltaFtsWrites = {
   insert(
     id: string,
     lexicalText: string,
+    normalized: string,
     replacing: boolean,
   ): D1PreparedStatement[];
 };
@@ -168,16 +169,22 @@ export async function prepareDeltaChunkWrites(
   fts: DeltaFtsWrites = {
     delete: (id) => [
       env.DB.prepare(`DELETE FROM ${ftsName(store)} WHERE chunk_id=?`).bind(id),
+      env.DB.prepare(
+        `DELETE FROM ${core.nativeTrigramTable(store)} WHERE chunk_id=?`,
+      ).bind(id),
     ],
-    insert: (id, text) => [
+    insert: (id, text, normalized) => [
       env.DB.prepare(
         `INSERT INTO ${ftsName(store)}(chunk_id,lexical_text) VALUES(?,?)`,
       ).bind(id, text),
+      env.DB.prepare(
+        `INSERT INTO ${core.nativeTrigramTable(store)}(chunk_id,lexical_text) VALUES(?,?)`,
+      ).bind(id, normalized),
     ],
   },
 ) {
   const statements: D1PreparedStatement[] = [];
-  let grams = 0;
+  let lexicalBytes = 0;
   const lexicalInserts: D1PreparedStatement[] = [];
   const vectors = new VectorizeStore(
     env.VECTORS,
@@ -191,7 +198,7 @@ export async function prepareDeltaChunkWrites(
     ),
     env.EMBEDDING_MODEL_REVISION,
   );
-  // Only rows with changed lexical input need FTS/gram writes.
+  // Only rows with changed lexical input need FTS writes.
   const priorChunks = new Map(previous.map((r) => [String(r.chunk_id), r]));
   const changedChunks = [...delta.removals, ...delta.upserts];
   const work =
@@ -214,21 +221,12 @@ export async function prepareDeltaChunkWrites(
       old = priorChunks.get(id);
     const removed = delta.removals.includes(c);
     if (removed || old?.lexical_text !== c.lexical_text) {
-      statements.push(
-        ...fts.delete(id, removed),
-        env.DB.prepare(
-          "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-      );
+      if (old) statements.push(...fts.delete(id, removed));
       if (!removed) {
-        const terms = core.textToTrigrams(String(c.lexical_text));
-        grams += terms.length;
-        lexicalInserts.push(
-          ...fts.insert(id, String(c.lexical_text), !!old),
-          env.DB.prepare(
-            "INSERT INTO grams SELECT ?,?,value FROM json_each(?)",
-          ).bind(store, id, JSON.stringify(terms)),
-        );
+        const text = String(c.lexical_text);
+        const normalized = core.normalizeTrigramText(text);
+        lexicalBytes += utf8Bytes(text) + utf8Bytes(normalized);
+        lexicalInserts.push(...fts.insert(id, text, normalized, !!old));
       }
     }
     if (
@@ -277,7 +275,7 @@ export async function prepareDeltaChunkWrites(
         ).bind(store, id),
       );
   }
-  return { statements, lexicalInserts, grams };
+  return { statements, lexicalInserts, lexicalBytes };
 }
 
 /** Read staged inputs, build shared row deltas, then return a bounded publication batch. */
@@ -382,16 +380,17 @@ export async function prepareDeltaCommit(
   }
   manifest.noteCount = linked.length;
   manifest.chunkCount = targetChunks.length;
-  const { statements, lexicalInserts, grams } = await prepareDeltaChunkWrites(
-    env,
-    job,
-    store,
-    manifest,
-    semantic,
-    beforeChunks,
-    cd,
-  );
-  let bytes = 0;
+  const { statements, lexicalInserts, lexicalBytes } =
+    await prepareDeltaChunkWrites(
+      env,
+      job,
+      store,
+      manifest,
+      semantic,
+      beforeChunks,
+      cd,
+    );
+  let bytes = lexicalBytes;
   for (const n of nd.removals)
     statements.push(
       env.DB.prepare("DELETE FROM notes WHERE revision=? AND note_id=?").bind(
@@ -516,9 +515,7 @@ export async function prepareDeltaCommit(
   return {
     statements,
     fits:
-      bytes <= DELTA_MAX_BYTES &&
-      grams <= DELTA_MAX_GRAMS &&
-      statements.length + 8 <= DELTA_MAX_STATEMENTS,
+      bytes <= DELTA_MAX_BYTES && statements.length + 8 <= DELTA_MAX_STATEMENTS,
     changedNotes: nd.upserts.length,
     changedChunks: cd.upserts.length,
   };

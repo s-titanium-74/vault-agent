@@ -17,9 +17,9 @@ Changes to that evidence trigger a staged rebuild, as do strict semantic
 requests, incompatible index or embedding generations, and explicit rebuilds.
 
 Load old and replacement rows for changed notes only. Cap each delta at 32 old
-and 32 replacement chunks, 80 D1 statements, 512 KiB of prepared row bytes and
-8,000 generated trigrams. Full builds record the FTS row ID of each chunk so
-that a targeted mutation can locate its FTS row directly. A legacy extended
+and 32 replacement chunks, 80 D1 statements, and 512 KiB of prepared row and
+lexical input bytes. Full builds record the FTS row ID of each chunk so a
+targeted mutation can locate its word and trigram rows directly. A legacy extended
 store with no complete FTS row map goes through a staged rebuild when a new
 publication is needed. D1 stores the updated real counts and capped legacy
 summaries together. The path uses D1's transactional batch behavior.

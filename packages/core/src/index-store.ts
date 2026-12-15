@@ -16,6 +16,13 @@ import { resolveIndexDir } from "./paths.js";
 import { prepareIndexRows } from "./portable/index-data.js";
 import type { IndexRow, PreparedEmbedding } from "./portable/index.js";
 import { escapeFTSQuery, textToTrigrams } from "./index-store-fts.js";
+import {
+  NATIVE_TRIGRAM_SCHEMA_VERSION,
+  nativeTrigramCreateSql,
+  nativeTrigramQuery,
+  normalizeTrigramText,
+  TRIGRAM_MATCH_COUNT_SQL,
+} from "./portable/trigram.js";
 import { SCHEMA_SQL, VEC_SCHEMA_SQL } from "./index-store-sql.js";
 import { MutationReadState } from "./local/mutation-state.js";
 import {
@@ -71,6 +78,13 @@ export class IndexStore {
     }
 
     try {
+      store.migrateTrigrams();
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+
+    try {
       const vecModule = await import("sqlite-vec");
       const loadablePath = vecModule.getLoadablePath();
       db.loadExtension(loadablePath);
@@ -103,6 +117,62 @@ export class IndexStore {
     }
 
     return store;
+  }
+
+  private hasNativeTrigrams(): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='trigram_chunks'")
+        .get(),
+    );
+  }
+
+  private migrateTrigrams(): void {
+    if (this.hasNativeTrigrams()) return;
+    this.db
+      .transaction(() => {
+        if (this.hasNativeTrigrams()) return;
+        const manifest = this.db
+          .prepare("SELECT schema_version FROM manifest WHERE id=1")
+          .get() as { schema_version: number } | undefined;
+        if (manifest && manifest.schema_version > INDEX_SCHEMA_VERSION)
+          throw new Error("Unsupported index schema");
+        this.db.exec(nativeTrigramCreateSql());
+        const insert = this.db.prepare(
+          "INSERT INTO trigram_chunks(rowid,chunk_id,lexical_text) VALUES(?,?,?)",
+        );
+        const chunks = this.db.prepare(
+          "SELECT rowid,chunk_id,lexical_text FROM chunks WHERE rowid>? ORDER BY rowid LIMIT 256",
+        );
+        let cursor = 0;
+        while (true) {
+          const rows = chunks.all(cursor) as {
+            rowid: number;
+            chunk_id: string;
+            lexical_text: string;
+          }[];
+          for (const row of rows) {
+            insert.run(
+              row.rowid,
+              row.chunk_id,
+              normalizeTrigramText(row.lexical_text),
+            );
+          }
+          const last = rows.at(-1);
+          if (!last) break;
+          cursor = last.rowid;
+        }
+        this.db.exec("DROP TABLE IF EXISTS trigrams");
+        this.db
+          .prepare(
+            "UPDATE manifest SET schema_version=? WHERE schema_version=?",
+          )
+          .run(
+            NATIVE_TRIGRAM_SCHEMA_VERSION,
+            NATIVE_TRIGRAM_SCHEMA_VERSION - 1,
+          );
+      })
+      .immediate();
   }
 
   initVecTable(dimension: number): void {
@@ -156,7 +226,13 @@ export class IndexStore {
 
     const vid = configuredVaultIdentity(config);
 
-    if (manifest.schemaVersion !== INDEX_SCHEMA_VERSION) {
+    if (
+      manifest.schemaVersion !== INDEX_SCHEMA_VERSION &&
+      !(
+        manifest.schemaVersion === NATIVE_TRIGRAM_SCHEMA_VERSION - 1 &&
+        !this.hasNativeTrigrams()
+      )
+    ) {
       return {
         stale: false,
         incompatible: true,
@@ -323,9 +399,18 @@ export class IndexStore {
     const insert = this.db.prepare(
       `INSERT INTO chunks (${keys.join(",")},embedding_key) VALUES (${keys.map(() => "?").join(",")},NULL)`,
     );
+    const insertTrigram = this.db.prepare(
+      "INSERT INTO trigram_chunks(rowid,chunk_id,lexical_text) VALUES(?,?,?)",
+    );
     for (const chunk of chunks) {
-      insert.run(...keys.map((k) => chunk[k] ?? null));
-      this.insertTrigrams(String(chunk.chunk_id), String(chunk.lexical_text));
+      const { lastInsertRowid } = insert.run(
+        ...keys.map((k) => chunk[k] ?? null),
+      );
+      insertTrigram.run(
+        lastInsertRowid,
+        chunk.chunk_id,
+        normalizeTrigramText(String(chunk.lexical_text)),
+      );
     }
   }
 
@@ -376,24 +461,12 @@ export class IndexStore {
       );
   }
 
-  private insertTrigrams(chunkId: string, text: string): void {
-    const insert = this.db.prepare(
-      "INSERT INTO trigrams (chunk_id, gram) VALUES (?, ?)",
-    );
-    const insertMany = this.db.transaction((grams2: string[]) => {
-      for (const gram of grams2) {
-        insert.run(chunkId, gram);
-      }
-    });
-    insertMany(textToTrigrams(text));
-  }
-
   private deleteNoteChunks(noteId: string): void {
     const chunks = this.db
-      .prepare("SELECT chunk_id FROM chunks WHERE note_id = ?")
-      .all(noteId) as Array<{ chunk_id: string }>;
+      .prepare("SELECT rowid,chunk_id FROM chunks WHERE note_id = ?")
+      .all(noteId) as Array<{ rowid: number; chunk_id: string }>;
     const deleteTrigram = this.db.prepare(
-      "DELETE FROM trigrams WHERE chunk_id = ?",
+      "DELETE FROM trigram_chunks WHERE rowid = ?",
     );
     const deleteChunks = this.db.prepare(
       "DELETE FROM chunks WHERE note_id = ?",
@@ -404,7 +477,7 @@ export class IndexStore {
         : null;
     for (const chunk of chunks) {
       deleteVector?.run(chunk.chunk_id);
-      deleteTrigram.run(chunk.chunk_id);
+      deleteTrigram.run(chunk.rowid);
     }
     deleteChunks.run(noteId);
   }
@@ -524,6 +597,32 @@ export class IndexStore {
     limit: number,
     allowedNoteIds?: readonly string[],
   ): Array<Record<string, unknown>> {
+    if (this.hasNativeTrigrams()) {
+      const native = nativeTrigramQuery(query);
+      if (!native || allowedNoteIds?.length === 0) return [];
+      const noteFilter = sqlInFilter("c.note_id", allowedNoteIds);
+      const results = this.db
+        .prepare(
+          `WITH matches AS MATERIALIZED (
+          SELECT t.chunk_id, ${TRIGRAM_MATCH_COUNT_SQL} AS matched_grams
+          FROM trigram_chunks t JOIN chunks c ON c.chunk_id=t.chunk_id
+          WHERE trigram_chunks MATCH ? ${noteFilter.sql}
+        ) SELECT chunk_id,matched_grams,? AS total_query_grams,
+            CAST(matched_grams AS REAL)/? AS coverage
+          FROM matches WHERE coverage>=0.3 ORDER BY coverage DESC,chunk_id LIMIT ?`,
+        )
+        .all(
+          native.grams,
+          native.match,
+          ...noteFilter.params,
+          native.count,
+          native.count,
+          limit * 3,
+        ) as Record<string, unknown>[];
+      return results.filter(
+        (row) => this.getChunkById(String(row.chunk_id)) !== null,
+      );
+    }
     const gramsArray = textToTrigrams(query);
     if (gramsArray.length === 0) return [];
     if (allowedNoteIds && allowedNoteIds.length === 0) return [];
@@ -544,7 +643,7 @@ export class IndexStore {
         ${noteFilter.sql}
       GROUP BY t.chunk_id
       HAVING coverage >= 0.3
-      ORDER BY coverage DESC
+      ORDER BY coverage DESC, t.chunk_id
       LIMIT ?
     `,
       )

@@ -1,4 +1,5 @@
 import { accessCases, keys } from "../../core/test/access-cases.js";
+import { nativeTrigramCreateSql } from "../../core/src/portable/trigram.js";
 import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
@@ -781,6 +782,7 @@ it("allows an empty committed snapshot and rejects historical pins after publica
       `CREATE VIRTUAL TABLE fts_${revision} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
     )
     .run();
+  await db.prepare(nativeTrigramCreateSql(revision)).run();
   try {
     await db
       .prepare("UPDATE deployment SET revision=? WHERE id=1")

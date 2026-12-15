@@ -1,6 +1,10 @@
 import {
   escapeFTSQuery,
   textToTrigrams,
+  nativeTrigramQuery,
+  nativeTrigramTable,
+  NATIVE_TRIGRAM_SCHEMA_VERSION,
+  TRIGRAM_MATCH_COUNT_SQL,
   matchFallbackNotes,
   noteMatchesSearchFilters,
   type MetadataLexicalStore,
@@ -205,6 +209,24 @@ export class D1MetadataStore implements MetadataLexicalStore {
     limit: number,
     filters?: NormalizedSearchFilters,
   ) {
+    if (this.manifest.schemaVersion >= NATIVE_TRIGRAM_SCHEMA_VERSION) {
+      const native = nativeTrigramQuery(query);
+      if (!native) return [];
+      const table = nativeTrigramTable(this.revision);
+      return this.rankedCandidates(
+        `WITH matches AS MATERIALIZED (
+          SELECT t.chunk_id,${TRIGRAM_MATCH_COUNT_SQL} AS matched_grams,n.path AS note_path,${filters ? FILTER_DATA : "NULL"} AS note_data
+          FROM ${table} t JOIN chunks c ON c.revision=? AND c.chunk_id=t.chunk_id
+          JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
+          WHERE ${table} MATCH ?
+        ) SELECT chunk_id,matched_grams,? AS total_query_grams,
+            CAST(matched_grams AS REAL)/? AS coverage,note_path,note_data
+          FROM matches WHERE coverage>=0.3 ORDER BY coverage DESC,chunk_id LIMIT ? OFFSET ?`,
+        [native.grams, this.revision, native.match, native.count, native.count],
+        limit,
+        filters,
+      );
+    }
     const grams = textToTrigrams(query);
     if (!grams.length) return [];
     return this.rankedCandidates(
