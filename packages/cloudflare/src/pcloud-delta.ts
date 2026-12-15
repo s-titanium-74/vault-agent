@@ -6,21 +6,15 @@ import {
   DELTA_MAX_BYTES,
   DELTA_MAX_GRAMS,
   DELTA_MAX_STATEMENTS,
-  jsonBytes,
+  rebuildDelta,
   prepareDeltaChunkWrites,
   type DeltaFtsWrites,
   type ScanEntry,
 } from "./incremental.js";
+import { INLINE_NOTE_BYTES, jsonBytes, utf8Bytes } from "./index-row-limits.js";
 
 const MAX_FILES = 4;
 const MAX_CHUNKS = 32;
-const rebuild = {
-  fits: false,
-  statements: [] as D1PreparedStatement[],
-  changedNotes: 0,
-  changedChunks: 0,
-};
-
 type ExtendedSize = {
   note_count: number;
   chunk_count: number;
@@ -164,7 +158,7 @@ export async function preparePCloudDeltaCommit(
   semantic: boolean,
   paths: readonly string[],
 ) {
-  if (!paths.length || paths.length > MAX_FILES) return rebuild;
+  if (!paths.length || paths.length > MAX_FILES) return rebuildDelta;
   const [current, changes] = await Promise.all([
     env.DB.prepare(
       `SELECT note_count,chunk_count,entry_count,indexed_bytes FROM pcloud_snapshot_sizes
@@ -176,7 +170,7 @@ export async function preparePCloudDeltaCommit(
       `SELECT e.*,s.digest AS prior_digest,n.data AS previous,d.data AS staged
        FROM json_each(?) selected JOIN ingestion_entries e ON e.job=? AND e.path=selected.value
        JOIN sources s ON s.revision=? AND s.path=e.path AND s.kind='note'
-       JOIN notes n ON n.revision=s.revision AND n.path=s.path
+       JOIN indexed_notes n ON n.revision=s.revision AND n.path=s.path
        LEFT JOIN prepared_deltas d ON d.job=e.job AND d.path=e.path
        ORDER BY e.path LIMIT ?`,
     )
@@ -197,14 +191,15 @@ export async function preparePCloudDeltaCommit(
         !allowed(row.path),
     )
   )
-    return rebuild;
+    return rebuildDelta;
 
   const noteWrites: { old: string; row: core.IndexRow }[] = [];
   const replacementChunks: core.IndexRow[] = [];
   const replacementNotes: string[] = [];
   for (const change of changes.results) {
+    if (utf8Bytes(change.previous) > INLINE_NOTE_BYTES) return rebuildDelta;
     const previous = JSON.parse(change.previous) as core.IndexRow;
-    if (previous.content_hash !== change.prior_digest) return rebuild;
+    if (previous.content_hash !== change.prior_digest) return rebuildDelta;
     if (change.staged) {
       const staged = JSON.parse(change.staged) as StagedNote;
       if (
@@ -213,14 +208,14 @@ export async function preparePCloudDeltaCommit(
         staged.note.content_hash !== change.digest ||
         replacementChunks.length + staged.chunks.length > MAX_CHUNKS
       )
-        return rebuild;
+        return rebuildDelta;
       const row = core.reuseResolvedIndexLinks(previous, staged.note);
-      if (!row || jsonBytes(row) > 262144) return rebuild;
+      if (!row || jsonBytes(row) > INLINE_NOTE_BYTES) return rebuildDelta;
       replacementNotes.push(String(previous.note_id));
       replacementChunks.push(...staged.chunks);
       noteWrites.push({ old: change.previous, row });
     } else {
-      if (change.prior_digest !== change.digest) return rebuild;
+      if (change.prior_digest !== change.digest) return rebuildDelta;
       const row = {
         ...previous,
         file_size: change.size,
@@ -244,7 +239,7 @@ export async function preparePCloudDeltaCommit(
     oldChunks.length > MAX_CHUNKS ||
     oldChunks.some((row) => row.indexed_chunk !== row.chunk_id)
   )
-    return rebuild;
+    return rebuildDelta;
   const previousChunks = oldChunks.map(
     (row) => JSON.parse(row.data) as core.IndexRow,
   );
@@ -267,7 +262,7 @@ export async function preparePCloudDeltaCommit(
     noteWrites.reduce((sum, n) => sum + jsonBytes(n.row), 0) +
     chunkDelta.upserts.reduce((sum, c) => sum + jsonBytes(c), 0) +
     jsonBytes(observations);
-  if (preparedBytes > DELTA_MAX_BYTES) return rebuild;
+  if (preparedBytes > DELTA_MAX_BYTES) return rebuildDelta;
 
   const chunksAfter =
     current.chunk_count + replacementChunks.length - previousChunks.length;
@@ -293,7 +288,7 @@ export async function preparePCloudDeltaCommit(
     !Number.isSafeInteger(bytesAfter) ||
     bytesAfter < 0
   )
-    return rebuild;
+    return rebuildDelta;
 
   const { statements, lexicalInserts, grams } = await prepareDeltaChunkWrites(
     env,
@@ -349,7 +344,7 @@ export async function preparePCloudDeltaCommit(
     );
   }
   if (grams > DELTA_MAX_GRAMS || statements.length + 10 > DELTA_MAX_STATEMENTS)
-    return rebuild;
+    return rebuildDelta;
   const nextManifest = {
     ...manifest,
     noteCount: current.note_count,

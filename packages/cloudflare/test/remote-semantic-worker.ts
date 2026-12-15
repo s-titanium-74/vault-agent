@@ -16,6 +16,7 @@ import * as core from "@vault-agent/core/portable";
 import { fixture, VAULT_ID } from "../scripts/fixture.js";
 import initialMigration from "../migrations/0001_retrieval.sql";
 import semanticMigration from "../migrations/0002_semantic.sql";
+import largeNotesMigration from "../migrations/0016_pcloud_large_notes.sql";
 
 export const multilingualFiles = {
   "Guide/Huerto.md":
@@ -67,7 +68,11 @@ async function action(
   operations: ProviderOperations,
 ): Promise<Record<string, unknown>> {
   if (name === "setup") {
-    for (const migration of [initialMigration, semanticMigration])
+    for (const migration of [
+      initialMigration,
+      semanticMigration,
+      largeNotesMigration,
+    ])
       for (const sql of migration
         .replace(/--[^\n]*/g, "")
         .split(";")

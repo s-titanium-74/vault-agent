@@ -65,7 +65,7 @@ export async function readPCloudLinkGraph(
       if (++queries > MAX_QUERIES || Date.now() >= deadline) budgetExceeded();
       const rows = await metadata.rows(
         `SELECT note_id,path,json_extract(data,'$.${projection}') AS ${projection}
-         FROM notes WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
+         FROM indexed_notes WHERE revision=? AND path>? ORDER BY path LIMIT ?`,
         [metadata.revision, cursor, pageSize + 1],
       );
       if (Date.now() >= deadline) budgetExceeded();

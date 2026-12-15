@@ -109,7 +109,11 @@ beforeAll(async () => {
   );
   db = (await mf.getD1Database("DB")) as unknown as D1Database;
   source = (await mf.getR2Bucket("SOURCE")) as unknown as R2Bucket;
-  for (const name of ["0001_retrieval.sql", "0002_semantic.sql"]) {
+  for (const name of [
+    "0001_retrieval.sql",
+    "0002_semantic.sql",
+    "0016_pcloud_large_notes.sql",
+  ]) {
     const sql = await readFile(`migrations/${name}`, "utf8");
     for (const statement of sql
       .replace(/--[^\n]*/g, "")

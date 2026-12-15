@@ -95,13 +95,15 @@ beforeAll(async () => {
   mf = new Miniflare(convertV4MiniflareOptions(workerOptions));
   db = await mf.getD1Database("DB");
   bucket = await mf.getR2Bucket("SOURCE");
-  const migration = await readFile("migrations/0001_retrieval.sql", "utf8");
-  // D1 exec accepts individual statements; migration deliberately contains no triggers.
-  for (const sql of migration
-    .replace(/--[^\n]*/g, "")
-    .split(";")
-    .filter((s) => s.trim()))
-    await db.prepare(sql).run();
+  // D1 exec accepts individual statements; these migrations contain no triggers.
+  for (const name of ["0001_retrieval.sql", "0016_pcloud_large_notes.sql"]) {
+    const migration = await readFile(`migrations/${name}`, "utf8");
+    for (const sql of migration
+      .replace(/--[^\n]*/g, "")
+      .split(";")
+      .filter((s) => s.trim()))
+      await db.prepare(sql).run();
+  }
   seed = await fixture();
   for (const sql of seed.statements) await db.prepare(sql).run();
   const fallbackIndex = await readFile(

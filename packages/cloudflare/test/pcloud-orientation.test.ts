@@ -81,6 +81,7 @@ beforeAll(async () => {
     "0005_source_observations.sql",
     "0007_r2_mutations.sql",
     "0012_pcloud_snapshot_sizes.sql",
+    "0016_pcloud_large_notes.sql",
   ]) {
     const sql = (await readFile(`migrations/${file}`, "utf8")).replace(
       /--[^\n]*/g,
