@@ -134,25 +134,32 @@ type ChangedNote = ScanEntry & {
   staged: string | null;
 };
 
+export function pcloudFtsDelete(
+  env: Env,
+  store: string,
+  id: string,
+  removed: boolean,
+) {
+  return [
+    env.DB.prepare(
+      `DELETE FROM ${ftsName(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
+    ).bind(store, id),
+    env.DB.prepare(
+      `DELETE FROM ${core.nativeTrigramTable(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
+    ).bind(store, id),
+    ...(removed
+      ? [
+          env.DB.prepare(
+            "DELETE FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?",
+          ).bind(store, id),
+        ]
+      : []),
+  ];
+}
+
 function pcloudFtsWrites(env: Env, store: string): DeltaFtsWrites {
   return {
-    delete(id, removed) {
-      return [
-        env.DB.prepare(
-          `DELETE FROM ${ftsName(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
-        ).bind(store, id),
-        env.DB.prepare(
-          `DELETE FROM ${core.nativeTrigramTable(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
-        ).bind(store, id),
-        ...(removed
-          ? [
-              env.DB.prepare(
-                "DELETE FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?",
-              ).bind(store, id),
-            ]
-          : []),
-      ];
-    },
+    delete: (id, removed) => pcloudFtsDelete(env, store, id, removed),
     insert: (id, text, normalized, replacing) =>
       pcloudFtsInsert(env, store, id, text, normalized, replacing),
   };

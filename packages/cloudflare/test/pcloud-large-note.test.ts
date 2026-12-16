@@ -295,7 +295,20 @@ it("resumes large pCloud notes and atomically publishes verified replacements", 
     expect((await chunks(job.targetRevision)).results.length).toBeGreaterThan(
       partial,
     );
+    job = await until(job, (value) => value.state === "validating");
+    const initialTarget = job.targetRevision;
+    api.set("Notes/Zebra.md", "# Zebra\n\nSynthetic first publication.\n");
+    api.requests.length = 0;
     job = await finish(job);
+    expect(job).toMatchObject({
+      targetRevision: initialTarget,
+      sourceRecovery: "SOURCE_VALIDATION_REOBSERVED",
+    });
+    expect(
+      api.requests
+        .filter((r) => r.host === api.downloadHost)
+        .map((r) => r.method),
+    ).toEqual([`/${api.files.get("Notes/Zebra.md")!.fileid}`]);
     await verify(job, old, "evergreen", expected);
 
     const rebuilt = await finish(await start("forced", "/reindex"));
@@ -347,6 +360,58 @@ it("resumes large pCloud notes and atomically publishes verified replacements", 
     });
     expect(await published()).toBe(job.targetRevision);
 
+    // Compare the existing restart path and staged repair on the same sources
+    // and the same edit, after both have already indexed the large note.
+    api.set(path, latest);
+    const comparison: Record<
+      string,
+      { rows: number; downloads: number; files: number }
+    > = {};
+    for (const label of ["validationRestart", "validationRepair"]) {
+      api.set("Notes/Zebra.md", "# Zebra\n\nSynthetic original anchor.\n");
+      let trial = await until(
+        await start(label, "/reindex"),
+        (value) => value.state === "validating",
+      );
+      const staged = trial.targetRevision;
+      if (label === "validationRestart") {
+        // Simulate an older staging store without reusable lexical row identities.
+        await db
+          .prepare(
+            "UPDATE ingestion_jobs SET data=json_set(data,'$.pcloudFtsLookup',json('false')) WHERE id=?",
+          )
+          .bind(trial.jobId)
+          .run();
+      }
+      const rowsBefore = metrics[label]!.rows;
+      api.requests.length = 0;
+      api.set("Notes/Zebra.md", "# Zebra\n\nSynthetic wisteria anchor.\n");
+      trial = await finish(trial);
+      const downloads = api.requests.filter((r) => r.host === api.downloadHost);
+      comparison[label] = {
+        rows: metrics[label]!.rows - rowsBefore,
+        downloads: downloads.length,
+        files: new Set(downloads.map((request) => request.method)).size,
+      };
+      if (label === "validationRestart") {
+        expect(trial.targetRevision).not.toBe(staged);
+        expect(trial.sourceRecovery).toBe(
+          "SOURCE_VALIDATION_REUSE_UNAVAILABLE",
+        );
+      } else {
+        expect(trial.targetRevision).toBe(staged);
+        expect(trial.sourceRecovery).toBe("SOURCE_VALIDATION_REOBSERVED");
+      }
+      expect((await search("wisteria")).results).toHaveLength(1);
+    }
+    expect(comparison.validationRestart!.downloads).toBeGreaterThan(1);
+    expect(comparison.validationRepair!.downloads).toBe(1);
+    expect(comparison.validationRestart!.files).toBe(2);
+    expect(comparison.validationRepair!.files).toBe(1);
+    expect(comparison.validationRepair!.rows).toBeLessThan(
+      comparison.validationRestart!.rows,
+    );
+
     if (process.env.VAULT_AGENT_MEASURE_PCLOUD)
       console.info(
         JSON.stringify({
@@ -355,6 +420,7 @@ it("resumes large pCloud notes and atomically publishes verified replacements", 
           chunkBytes,
           chunks: expected.chunks.length,
           metrics,
+          comparison,
         }),
       );
   } finally {

@@ -5,6 +5,10 @@ import {
   readPCloudEntry,
 } from "./source.js";
 import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
+import {
+  nextStagedPCloudChange,
+  prepareStagedPCloudChange,
+} from "./pcloud-staged-repair.js";
 import { resolvePCloudLinks, stagePCloudLinkNames } from "./pcloud-links.js";
 import {
   capturePCloudDiffBaseline,
@@ -112,6 +116,8 @@ type Data = {
   sourceRetryCount?: number;
   sourceRecovery?: string;
   pcloudReconciliations?: number;
+  pcloudRepairRounds?: number;
+  pcloudRepairCursor?: string;
   pcloudFileRepairs?: number;
   pcloudSingleFile?: boolean;
   pcloudChunkWrite?: {
@@ -1416,6 +1422,91 @@ async function step(
     await save("pcloud_scan_baseline");
     return;
   }
+  if (job.state === "pcloud_repair_reset") {
+    const remaining = await env.DB.prepare(
+      "SELECT rowid FROM pcloud_scan_nodes WHERE job=? AND pass IN ('repair','validating','publishing') LIMIT 256",
+    )
+      .bind(job.id)
+      .all<{ rowid: number }>();
+    if (remaining.results.length) {
+      await save("pcloud_repair_reset", [
+        env.DB.prepare(
+          "DELETE FROM pcloud_scan_nodes WHERE rowid IN (SELECT value FROM json_each(?))",
+        ).bind(JSON.stringify(remaining.results.map(({ rowid }) => rowid))),
+      ]);
+    } else {
+      await save("pcloud_repair_scan");
+    }
+    return;
+  }
+  if (job.state === "pcloud_repair_scan") {
+    let folder;
+    try {
+      folder = await scanPCloudFolder(env, job.id, "repair");
+    } catch (error) {
+      if (
+        !pcloudRevisionChanged(error) ||
+        ingestionErrorCode(error) === "SOURCE_EXCLUDED"
+      )
+        throw error;
+      await fallbackToFullScan("SOURCE_VALIDATION_REOBSERVATION_CHANGED");
+      return;
+    }
+    await save(
+      folder ? "pcloud_repair_scan" : "pcloud_repair_apply",
+      folder?.statements,
+    );
+    return;
+  }
+  if (job.state === "pcloud_repair_apply") {
+    const { change, cursor } = await nextStagedPCloudChange(
+      env,
+      job.id,
+      d.revision,
+      d.pcloudRepairCursor ?? "",
+    );
+    if (change) {
+      const repair = await prepareStagedPCloudChange(
+        env,
+        job.id,
+        d.revision,
+        d.manifest,
+        !!d.semantic,
+        change,
+      );
+      if (repair.done) d.pcloudRepairCursor = cursor;
+      d.chunksProcessed = (d.chunksProcessed ?? 0) - repair.chunksRemoved;
+      await save("pcloud_repair_apply", repair.statements);
+      return;
+    }
+    if (cursor !== undefined) {
+      d.pcloudRepairCursor = cursor;
+      await save("pcloud_repair_apply");
+      return;
+    }
+    const counts = await env.DB.prepare(
+      "SELECT count(*) AS accepted,coalesce(sum(processed),0) AS processed FROM ingestion_entries WHERE job=?",
+    )
+      .bind(job.id)
+      .first<{ accepted: number; processed: number }>();
+    d.filesAccepted = counts!.accepted;
+    d.filesProcessed = counts!.processed;
+    d.notesSkipped = counts!.processed;
+    d.pcloudResign = true;
+    delete d.pcloudRepairCursor;
+    delete d.planHash;
+    delete d.planCursor;
+    delete d.chunkCursor;
+    delete d.linkCursor;
+    delete d.linkCatalogCursor;
+    delete d.linkCatalogReady;
+    delete d.sizes;
+    delete d.vectorCursor;
+    delete d.embeddingError;
+    delete d.removedPaths;
+    await save("files");
+    return;
+  }
   if (job.state === "pcloud_selective") {
     const plan = d.pcloudSelective;
     if (!plan || !pcloudDiffEnabled(env)) {
@@ -1566,11 +1657,21 @@ async function step(
         ingestionErrorCode(error) === "SOURCE_EXCLUDED"
       )
         throw error;
-      await fallbackToFullScan(
-        job.state === "scanning"
-          ? "SOURCE_FOLDER_CHANGED"
-          : "SOURCE_VALIDATION_CHANGED",
-      );
+      if (job.state === "scanning" || d.incremental) {
+        await fallbackToFullScan(
+          job.state === "scanning"
+            ? "SOURCE_FOLDER_CHANGED"
+            : "SOURCE_VALIDATION_CHANGED",
+        );
+      } else if (!d.pcloudFtsLookup) {
+        await fallbackToFullScan("SOURCE_VALIDATION_REUSE_UNAVAILABLE");
+      } else if ((d.pcloudRepairRounds ?? 0) >= 2) {
+        await fallbackToFullScan("SOURCE_VALIDATION_REOBSERVATION_LIMIT");
+      } else {
+        d.pcloudRepairRounds = (d.pcloudRepairRounds ?? 0) + 1;
+        d.sourceRecovery = "SOURCE_VALIDATION_REOBSERVED";
+        await save("pcloud_repair_reset");
+      }
       return;
     }
     if (folder) {
@@ -2059,7 +2160,14 @@ async function step(
   if (job.state === "chunks") {
     if (isPCloud(env)) d.pcloudFtsLookup ??= d.chunkCursor === undefined;
     const { results: rows } = await env.DB.prepare(
-      "SELECT chunk_id,json_extract(data,'$.lexical_text') AS text FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT 4",
+      `SELECT c.chunk_id,json_extract(c.data,'$.lexical_text') AS text
+       FROM chunks c WHERE c.revision=? AND c.chunk_id>?
+       ${
+         d.pcloudRepairRounds
+           ? "AND NOT EXISTS (SELECT 1 FROM pcloud_fts_rows f WHERE f.revision=c.revision AND f.chunk_id=c.chunk_id)"
+           : ""
+       }
+       ORDER BY c.chunk_id LIMIT 4`,
     )
       .bind(d.revision, d.chunkCursor ?? "")
       .all<{ chunk_id: string; text: string }>();
@@ -2228,7 +2336,10 @@ async function step(
     if (extended)
       sql.push(
         env.DB.prepare(
-          "INSERT INTO pcloud_snapshot_sizes(revision,note_count,chunk_count,entry_count,indexed_bytes,fts_lookup) VALUES(?,?,?,?,?,?)",
+          `INSERT INTO pcloud_snapshot_sizes(revision,note_count,chunk_count,entry_count,indexed_bytes,fts_lookup) VALUES(?,?,?,?,?,?)
+           ON CONFLICT(revision) DO UPDATE SET note_count=excluded.note_count,
+             chunk_count=excluded.chunk_count,entry_count=excluded.entry_count,
+             indexed_bytes=excluded.indexed_bytes,fts_lookup=excluded.fts_lookup`,
         ).bind(
           d.revision,
           counts.notes,
@@ -2238,10 +2349,17 @@ async function step(
           d.pcloudFtsLookup ? 1 : 0,
         ),
       );
+    else if (d.pcloudRepairRounds)
+      sql.push(
+        env.DB.prepare(
+          "DELETE FROM pcloud_snapshot_sizes WHERE revision=?",
+        ).bind(d.revision),
+      );
     if (d.semantic)
       sql.push(
         env.DB.prepare(
-          "INSERT INTO embedding_generations VALUES(?,?,?,'pending')",
+          `INSERT INTO embedding_generations VALUES(?,?,?,'pending')
+           ON CONFLICT(revision) DO UPDATE SET state='pending'`,
         ).bind(
           d.revision,
           await core.contentRevision(

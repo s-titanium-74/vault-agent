@@ -528,7 +528,7 @@ it.each(["review", "direct"] as const)(
       expect(await run()).toMatchObject({ state: "complete" });
       // Stop between validation and publication, then mutate the source.
       api.set("Notes/Retry/New.md", "# New\n");
-      let job = (await request("/index", {})).data;
+      let job = (await request("/reindex", {})).data;
       for (
         let n = 0;
         n < 100 &&
@@ -543,22 +543,112 @@ it.each(["review", "direct"] as const)(
         ).data;
       expect(job.state).toBe("publishing");
       api.set("Notes/Retry/Race.md", "# Race\n");
-      const abandonedRevision = job.targetRevision;
+      api.files.set("Notes/Pear.md", api.files.get("Notes/Plum.md")!);
+      api.files.delete("Notes/Plum.md");
+      api.files.delete("Notes/Retry/New.md");
+      const stagedRevision = job.targetRevision;
+      const appleFts = await db
+        .prepare(
+          "SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?",
+        )
+        .bind(stagedRevision, `${id}:0`)
+        .first();
+      api.requests.length = 0;
       for (let n = 0; n < 10 && job.state === "publishing"; n++)
         job = await advance(job);
       expect(job).toMatchObject({
-        state: "pcloud_resetting",
-        sourceRecovery: "SOURCE_VALIDATION_CHANGED",
+        state: "pcloud_repair_reset",
+        sourceRecovery: "SOURCE_VALIDATION_REOBSERVED",
+        targetRevision: stagedRevision,
       });
-      expect(job.targetRevision).not.toBe(abandonedRevision);
-      expect((await request("/status")).data.deployment.activeRevision).toBe(
-        prior,
-      );
+      for (let n = 0; n < 20 && job.state !== "pcloud_repair_apply"; n++)
+        job = await advance(job);
+      expect(job.state).toBe("pcloud_repair_apply");
+      const repairCheckpoint = job;
+      job = await advance(job);
+      expect(job.checkpoint).toBe(repairCheckpoint.checkpoint + 1);
+      expect(await advance(repairCheckpoint)).toMatchObject({
+        checkpoint: job.checkpoint,
+      });
+      await db
+        .prepare(
+          "UPDATE ingestion_jobs SET lease='synthetic-expired',lease_until=1,attempts=1 WHERE id=?",
+        )
+        .bind(job.jobId)
+        .run();
+      expect(
+        await request("/search", { query: "gardens", mode: "lexical" }),
+      ).toMatchObject({
+        status: 200,
+        revision: { snapshot: prior },
+        data: {
+          results: [expect.objectContaining({ path: "Notes/Apple.md" })],
+        },
+      });
       expect(await run(job)).toMatchObject({
         jobId: job.jobId,
         state: "complete",
+        targetRevision: stagedRevision,
+      });
+      expect(
+        api.requests
+          .filter((r) => r.host === api.downloadHost)
+          .map((r) => r.method)
+          .sort(),
+      ).toEqual(
+        [
+          `/${api.files.get("Notes/Pear.md")!.fileid}`,
+          `/${api.files.get("Notes/Retry/Race.md")!.fileid}`,
+        ].sort(),
+      );
+      expect(
+        await db
+          .prepare(
+            "SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?",
+          )
+          .bind(stagedRevision, `${id}:0`)
+          .first(),
+      ).toEqual(appleFts);
+      expect(await request(`/links/notes/${id}`)).toMatchObject({
+        status: 200,
+        data: { outlinks: [expect.objectContaining({ resolved: true })] },
       });
       await compare();
+      if (mode === "direct") {
+        const published = stagedRevision;
+        let repairing = (await request("/reindex", {})).data;
+        for (let n = 0; n < 80 && repairing.state !== "validating"; n++)
+          repairing = await advance(repairing);
+        expect(repairing.state).toBe("validating");
+        const building = repairing.targetRevision;
+        const race = "Notes/Retry/Race.md";
+        api.set(race, "# Race\n\nSynthetic checkpoint edit.\n");
+        for (let n = 0; n < 20 && repairing.state !== "pcloud_repair_scan"; n++)
+          repairing = await advance(repairing);
+        expect(repairing.state).toBe("pcloud_repair_scan");
+        repairing = await advance(await advance(repairing));
+        expect(repairing.state).toBe("pcloud_repair_scan");
+        const queued = await db
+          .prepare(
+            "SELECT path FROM pcloud_scan_nodes WHERE job=? AND pass='repair' AND done=0",
+          )
+          .bind(repairing.jobId)
+          .first();
+        expect(queued).toEqual({ path: "Notes/Retry" });
+        api.files.set("Notes/Renamed/Race.md", api.files.get(race)!);
+        api.files.delete(race);
+        repairing = await advance(repairing);
+        expect(repairing).toMatchObject({
+          state: "pcloud_resetting",
+          sourceRecovery: "SOURCE_VALIDATION_REOBSERVATION_CHANGED",
+        });
+        expect(repairing.targetRevision).not.toBe(building);
+        expect((await request("/status")).data.deployment.activeRevision).toBe(
+          published,
+        );
+        expect(await run(repairing)).toMatchObject({ state: "complete" });
+        await compare();
+      }
       if (mode === "review") {
         const published = (await request("/status")).data.deployment
           .activeRevision;
