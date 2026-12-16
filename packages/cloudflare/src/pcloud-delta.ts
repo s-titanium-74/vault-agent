@@ -4,7 +4,6 @@ import { ftsName } from "./d1.js";
 import { descriptor } from "./provider.js";
 import {
   DELTA_MAX_BYTES,
-  DELTA_MAX_GRAMS,
   DELTA_MAX_STATEMENTS,
   rebuildDelta,
   prepareDeltaChunkWrites,
@@ -27,19 +26,26 @@ export function pcloudFtsInsert(
   revision: string,
   chunkId: string,
   text: string,
+  normalized: string,
   replacing = false,
 ) {
-  const insert = env.DB.prepare(
-    `INSERT INTO ${ftsName(revision)}(rowid,chunk_id,lexical_text)
-     SELECT fts_rowid,chunk_id,? FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?`,
-  ).bind(text, revision, chunkId);
-  if (replacing) return [insert];
+  const inserts = [
+    env.DB.prepare(
+      `INSERT INTO ${ftsName(revision)}(rowid,chunk_id,lexical_text)
+       SELECT fts_rowid,chunk_id,? FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?`,
+    ).bind(text, revision, chunkId),
+    env.DB.prepare(
+      `INSERT INTO ${core.nativeTrigramTable(revision)}(rowid,chunk_id,lexical_text)
+       SELECT fts_rowid,chunk_id,? FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?`,
+    ).bind(normalized, revision, chunkId),
+  ];
+  if (replacing) return inserts;
   return [
     env.DB.prepare(
       `INSERT INTO pcloud_fts_rows(revision,chunk_id,fts_rowid)
        SELECT ?,?,coalesce(max(fts_rowid),0)+1 FROM pcloud_fts_rows WHERE revision=?`,
     ).bind(revision, chunkId, revision),
-    insert,
+    ...inserts,
   ];
 }
 
@@ -135,6 +141,9 @@ function pcloudFtsWrites(env: Env, store: string): DeltaFtsWrites {
         env.DB.prepare(
           `DELETE FROM ${ftsName(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
         ).bind(store, id),
+        env.DB.prepare(
+          `DELETE FROM ${core.nativeTrigramTable(store)} WHERE rowid=(SELECT fts_rowid FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?)`,
+        ).bind(store, id),
         ...(removed
           ? [
               env.DB.prepare(
@@ -144,8 +153,8 @@ function pcloudFtsWrites(env: Env, store: string): DeltaFtsWrites {
           : []),
       ];
     },
-    insert: (id, text, replacing) =>
-      pcloudFtsInsert(env, store, id, text, replacing),
+    insert: (id, text, normalized, replacing) =>
+      pcloudFtsInsert(env, store, id, text, normalized, replacing),
   };
 }
 
@@ -290,16 +299,17 @@ export async function preparePCloudDeltaCommit(
   )
     return rebuildDelta;
 
-  const { statements, lexicalInserts, grams } = await prepareDeltaChunkWrites(
-    env,
-    job,
-    store,
-    manifest,
-    semantic,
-    previousChunks,
-    chunkDelta,
-    pcloudFtsWrites(env, store),
-  );
+  const { statements, lexicalInserts, lexicalBytes } =
+    await prepareDeltaChunkWrites(
+      env,
+      job,
+      store,
+      manifest,
+      semantic,
+      previousChunks,
+      chunkDelta,
+      pcloudFtsWrites(env, store),
+    );
   for (const { row } of noteWrites)
     statements.push(
       env.DB.prepare(
@@ -343,7 +353,10 @@ export async function preparePCloudDeltaCommit(
       ),
     );
   }
-  if (grams > DELTA_MAX_GRAMS || statements.length + 10 > DELTA_MAX_STATEMENTS)
+  if (
+    preparedBytes + lexicalBytes > DELTA_MAX_BYTES ||
+    statements.length + 10 > DELTA_MAX_STATEMENTS
+  )
     return rebuildDelta;
   const nextManifest = {
     ...manifest,

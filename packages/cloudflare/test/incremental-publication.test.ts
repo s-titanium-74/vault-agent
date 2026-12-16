@@ -5,6 +5,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import * as core from "../../core/src/portable/index.js";
 import { fixture, VAULT_ID } from "../scripts/fixture.js";
+import { D1MetadataStore } from "../src/d1.js";
 
 let mf: Miniflare, db: D1Database, bucket: R2Bucket;
 const token = randomBytes(32).toString("hex");
@@ -161,7 +162,7 @@ it("migrates legacy stores without rewriting data and fences legacy publishers",
       .split(";")
       .filter((s) => s.trim()))
       await legacy.prepare(sql).run();
-  const seed = await fixture();
+  const seed = await fixture({}, true);
   for (const sql of seed.statements) await legacy.prepare(sql).run();
   const before = (
     await legacy.prepare("SELECT * FROM notes ORDER BY note_id").all()
@@ -248,6 +249,70 @@ it("migrates legacy stores without rewriting data and fences legacy publishers",
     legacy
       .prepare(
         "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created) VALUES('old-writer','legacy','scan','scanning','{}',0)",
+      )
+      .run(),
+  ).rejects.toThrow();
+  for (const name of (await readdir("migrations"))
+    .filter(
+      (n) =>
+        n > "0005_source_observations.sql" && n < "0017_native_trigram.sql",
+    )
+    .sort())
+    for (const sql of (await readFile("migrations/" + name, "utf8"))
+      .replace(/--[^\n]*/g, "")
+      .split(";")
+      .filter((s) => s.trim()))
+      await legacy.prepare(sql).run();
+  await legacy
+    .prepare(
+      `INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created,lease)
+     VALUES('old-trigram','old-trigram','scan','chunks','{"layout":2,"observations":1,"manifest":{"schemaVersion":3}}',0,'old-token')`,
+    )
+    .run();
+  await legacy
+    .prepare(
+      `INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created)
+     VALUES('accepted-upload','accepted-upload','upload','applying','{"uploadContract":2}',0)`,
+    )
+    .run();
+  const index = new D1MetadataStore(
+    legacy as unknown as D1Database,
+    VAULT_ID,
+    seed.revision,
+    seed.manifest,
+    () => true,
+  );
+  const matches = await index.searchTrigrams("果樹園", 5);
+  expect(matches).not.toHaveLength(0);
+  for (const sql of (
+    await readFile("migrations/0017_native_trigram.sql", "utf8")
+  )
+    .replace(/--[^\n]*/g, "")
+    .split(";")
+    .filter((s) => s.trim()))
+    await legacy.prepare(sql).run();
+  expect(await index.searchTrigrams("果樹園", 5)).toEqual(matches);
+  expect(
+    await legacy
+      .prepare(
+        "SELECT state,error,lease FROM ingestion_jobs WHERE id='old-trigram'",
+      )
+      .first(),
+  ).toEqual({
+    state: "failed",
+    error: "INGESTION_UPGRADE_REQUIRED",
+    lease: null,
+  });
+  expect(
+    await legacy
+      .prepare("SELECT state FROM ingestion_jobs WHERE id='accepted-upload'")
+      .first(),
+  ).toEqual({ state: "applying" });
+  await expect(
+    legacy
+      .prepare(
+        `INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created)
+     VALUES('old-trigram-new','old-trigram-new','scan','scanning','{"layout":2,"observations":1,"manifest":{"schemaVersion":3}}',0)`,
       )
       .run(),
   ).rejects.toThrow();

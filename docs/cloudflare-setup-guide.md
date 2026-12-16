@@ -313,6 +313,12 @@ while coordinating an incompatible migration. Code rollback does not undo SQL
 or embedding descriptor changes; retain a known compatible version and source
 backup. Model/input-format changes require an explicit full embedding rebuild.
 
+Migration 0017 fences in-progress scans while retaining accepted uploads and
+the last published index. Quiesce old scan writers before applying it. The next
+reconciliation builds the new trigram index in a separate snapshot and leaves
+the previous snapshot searchable until publication. A Worker predating this
+migration cannot read trigram candidates from a new-format snapshot.
+
 For an editing agent, optionally add a distinct `READWRITE_TOKEN` Worker secret
 using `wrangler secret put READWRITE_TOKEN --config .cloudflare/wrangler.jsonc`.
 Use an independently generated 64-character lowercase hex secret. Give this

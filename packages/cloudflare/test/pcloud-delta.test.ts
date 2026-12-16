@@ -127,6 +127,7 @@ async function seed(label: string) {
     db.prepare(
       `CREATE VIRTUAL TABLE ${ftsName(store)} USING fts5(chunk_id UNINDEXED,lexical_text,tokenize='unicode61')`,
     ),
+    db.prepare(core.nativeTrigramCreateSql(store)),
     ...notes.map((note) =>
       db
         .prepare("INSERT INTO notes VALUES(?,?,?,?)")
@@ -168,14 +169,8 @@ async function seed(label: string) {
         store,
         String(chunk.chunk_id),
         String(chunk.lexical_text),
+        core.normalizeTrigramText(String(chunk.lexical_text)),
       ),
-      db
-        .prepare("INSERT INTO grams SELECT ?,?,value FROM json_each(?)")
-        .bind(
-          store,
-          chunk.chunk_id,
-          JSON.stringify(core.textToTrigrams(String(chunk.lexical_text))),
-        ),
       db
         .prepare(
           "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'ready')",
@@ -208,9 +203,17 @@ async function staged(
   await db.batch([
     db
       .prepare(
-        "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created) VALUES(?,?,'scan','planning','{\"layout\":2,\"observations\":1}',0)",
+        "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created) VALUES(?,?,'scan','planning',?,0)",
       )
-      .bind(job, job),
+      .bind(
+        job,
+        job,
+        JSON.stringify({
+          layout: 2,
+          observations: 1,
+          manifest: baseline.manifest,
+        }),
+      ),
     ...[replacement, baseline.sources[1]!].map(({ entry }) =>
       db
         .prepare(
