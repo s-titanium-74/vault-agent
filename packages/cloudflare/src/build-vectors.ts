@@ -17,7 +17,8 @@ export async function buildVectorBatch(
     `SELECT c.chunk_id,json_extract(c.data,'$.content_hash') AS hash,
             json_extract(c.data,'$.embedding_input_text') AS text,v.receipt
      FROM chunks c LEFT JOIN ingestion_vectors v ON v.revision=c.revision AND v.chunk_id=c.chunk_id
-     WHERE c.revision=? AND c.chunk_id>? ORDER BY c.chunk_id LIMIT ?`,
+     WHERE c.revision=? AND c.chunk_id>? AND coalesce(v.visible,0)=0
+     ORDER BY c.chunk_id LIMIT ?`,
   )
     .bind(revision, cursor, VECTOR_BATCH_SIZE)
     .all<{

@@ -3,7 +3,7 @@ import type { Env } from "./config.js";
 import { CloudError } from "./errors.js";
 import { pcloudSource } from "./source.js";
 
-type ScanPass = "scanning" | "validating" | "publishing";
+type ScanPass = "scanning" | "validating" | "publishing" | "repair";
 const BATCH_SIZE = 64;
 
 export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
@@ -37,15 +37,44 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
       folder.parentId,
       0,
     ]),
-    ...notes.map((note) => ["note", note.fileId, note.path, target.id, 1]),
+    ...notes.map((note) => [
+      "note",
+      note.fileId,
+      note.path,
+      target.id,
+      1,
+      pass === "repair"
+        ? { version: note.version, size: note.size, updated: note.updated }
+        : null,
+    ]),
   ];
   const statements: D1PreparedStatement[] = [];
+  const checks: D1PreparedStatement[] = [];
+  if (
+    pass === "repair" &&
+    new Set(nodes.map(([kind, id]) => `${kind}:${id}`)).size !== nodes.length
+  )
+    throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
   for (let i = 0; i < nodes.length; i += BATCH_SIZE) {
+    const batch = JSON.stringify(nodes.slice(i, i + BATCH_SIZE));
+    if (pass === "repair") {
+      checks.push(
+        env.DB.prepare(
+          `SELECT 1 FROM json_each(?1) actual
+           LEFT JOIN pcloud_scan_nodes path
+             ON path.job=?2 AND path.pass='repair' AND path.path=actual.value->>2
+           LEFT JOIN pcloud_scan_nodes identity
+             ON identity.job=?2 AND identity.pass='repair' AND identity.kind=actual.value->>0
+             AND identity.provider_id=actual.value->>1
+           WHERE path.rowid IS NOT NULL OR identity.rowid IS NOT NULL LIMIT 1`,
+        ).bind(batch, job),
+      );
+    }
     statements.push(
       env.DB.prepare(
-        `INSERT INTO pcloud_scan_nodes(job,pass,kind,provider_id,path,parent_id,done)
-       SELECT ?,?,value->>0,value->>1,value->>2,value->>3,value->>4 FROM json_each(?)`,
-      ).bind(job, pass, JSON.stringify(nodes.slice(i, i + BATCH_SIZE))),
+        `INSERT INTO pcloud_scan_nodes(job,pass,kind,provider_id,path,parent_id,done,observation)
+       SELECT ?,?,value->>0,value->>1,value->>2,value->>3,value->>4,value->>5 FROM json_each(?)`,
+      ).bind(job, pass, batch),
     );
   }
   if (queued) {
@@ -55,8 +84,7 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
       ).bind(job, pass, target.id),
     );
   }
-  const versionChecks: D1PreparedStatement[] = [];
-  for (let i = 0; i < notes.length; i += BATCH_SIZE) {
+  for (let i = 0; pass !== "repair" && i < notes.length; i += BATCH_SIZE) {
     const observed = JSON.stringify(notes.slice(i, i + BATCH_SIZE));
     if (pass === "scanning") {
       statements.push(
@@ -67,7 +95,7 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
         ).bind(job, observed),
       );
     } else {
-      versionChecks.push(
+      checks.push(
         env.DB.prepare(
           `SELECT 1 FROM json_each(?) actual
          LEFT JOIN ingestion_entries e ON e.job=? AND e.path=actual.value->>'path'
@@ -78,8 +106,8 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
       );
     }
   }
-  if (versionChecks.length) {
-    const results = await env.DB.batch(versionChecks);
+  if (checks.length) {
+    const results = await env.DB.batch(checks);
     if (results.some((result) => result.results.length > 0))
       throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
   }

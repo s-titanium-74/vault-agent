@@ -1,9 +1,145 @@
 import { it, expect } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { VAULT_ID } from "../scripts/fixture.js";
+import { SyntheticPCloud } from "../../core/test/helpers/pcloud.js";
+import { noteIdFromPath } from "@vault-agent/core/portable";
+
+it("retains visible vectors for untouched pCloud chunks during staged repair", async () => {
+  const api = new SyntheticPCloud();
+  api.set("Notes/Apple.md", "# Apple\n\nSynthetic orchard.");
+  api.set("Notes/Pear.md", "# Pear\n\nSynthetic tree.");
+  const admin = "a".repeat(64);
+  const { outputFiles } = await build({
+    entryPoints: ["test/ingestion-worker.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    tsconfig: "tsconfig.json",
+  });
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: outputFiles[0]!.text,
+      compatibilityDate: "2026-10-29",
+      d1Databases: { DB: "pcloud-semantic-repair" },
+      outboundService: async (request) =>
+        api.fetch(request.url, { body: await request.text() }),
+      ratelimits: {
+        REQUEST_LIMITER: {
+          namespace_id: "1051",
+          simple: { limit: 100000, period: 60 },
+        },
+      },
+      bindings: {
+        VAULT_ID,
+        READ_TOKEN: "b".repeat(64),
+        ADMIN_TOKEN: admin,
+        INCLUDE_PATHS: '["Notes"]',
+        EXCLUDE_PATHS: "[]",
+        ALLOWED_ORIGINS: "[]",
+        PROFILE_VALUE_ALLOWLIST: "[]",
+        INGESTION_ENABLED: "true",
+        EXTERNAL_EMBEDDING_CONSENT: "true",
+        EMBEDDING_MODEL: "@cf/baai/bge-m3",
+        EMBEDDING_MODEL_REVISION: "operator-v1",
+        SOURCE_PROVIDER: "pcloud",
+        PCLOUD_REGION: "eu",
+        PCLOUD_FOLDER_ID: "1",
+        PCLOUD_ACCESS_TOKEN: "synthetic-token",
+        PCLOUD_DIFF_ENABLED: "false",
+      },
+    }),
+  );
+  try {
+    const db = await mf.getD1Database("DB");
+    for (const migration of (await readdir("migrations"))
+      .filter((name) => name.endsWith(".sql"))
+      .sort())
+      for (const sql of (await readFile("migrations/" + migration, "utf8"))
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .filter((s) => s.trim()))
+        await db.prepare(sql).run();
+    await db.batch([
+      db.prepare(
+        "CREATE TABLE synthetic_vectors(id TEXT PRIMARY KEY,namespace TEXT,data TEXT)",
+      ),
+      db.prepare(
+        "CREATE TABLE synthetic_usage(calls INTEGER,visible INTEGER,fail INTEGER,runs INTEGER)",
+      ),
+      db.prepare("INSERT INTO synthetic_usage VALUES(0,1,0,0)"),
+    ]);
+    const request = async (route: string, body: object) => {
+      const response = await mf.dispatchFetch(
+        "https://vault.example.invalid" + route,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${admin}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        },
+      );
+      const result = (await response.json()) as {
+        error?: { code: string };
+        data: {
+          state: string;
+          checkpoint: number;
+          jobId: string;
+          targetRevision: string;
+          sourceRecovery: string;
+          error: unknown;
+        };
+      };
+      expect(response.ok, result.error?.code).toBe(true);
+      return result.data;
+    };
+    let job = await request("/reindex", { requireEmbeddings: true });
+    const advance = () =>
+      request(`/jobs/${job.jobId}/advance`, { checkpoint: job.checkpoint });
+    for (
+      let n = 0;
+      n < 80 && job.state !== "validating" && job.state !== "failed";
+      n++
+    )
+      job = await advance();
+    expect(job.state, JSON.stringify(job.error)).toBe("validating");
+    const target = job.targetRevision;
+    const receipt = async (path: string) =>
+      db
+        .prepare(
+          "SELECT receipt FROM ingestion_vectors WHERE revision=? AND chunk_id=? AND visible=1",
+        )
+        .bind(target, `${await noteIdFromPath(path)}:0`)
+        .first<string>("receipt");
+    const pear = await receipt("Notes/Pear.md");
+    const apple = await receipt("Notes/Apple.md");
+    expect(pear).toEqual(expect.any(String));
+    expect(apple).toEqual(expect.any(String));
+    api.set("Notes/Apple.md", "# Apple\n\nSynthetic evergreen grove.");
+    for (let n = 0; n < 100 && !["complete", "failed"].includes(job.state); n++)
+      job = await advance();
+    expect(job).toMatchObject({
+      state: "complete",
+      error: null,
+      targetRevision: target,
+      sourceRecovery: "SOURCE_VALIDATION_REOBSERVED",
+    });
+    expect(await receipt("Notes/Pear.md")).toBe(pear);
+    expect(await receipt("Notes/Apple.md")).not.toBe(apple);
+    expect(await receipt("Notes/Apple.md")).toEqual(expect.any(String));
+    expect(
+      await db.prepare("SELECT calls FROM synthetic_usage").first("calls"),
+    ).toBe(3);
+  } finally {
+    await mf.dispose();
+  }
+});
 
 it("caches unchanged embedding inputs, waits for visibility and revokes deleted vectors at publication", async () => {
   const bundle = await build({

@@ -241,3 +241,47 @@ token and delete D1/Vectorize and Worker resources separately.
 Worker cron advances up to eight checkpoints per invocation. Each scan lists
 metadata and reads changed originals. Local source data and staged derived
 rows remain private.
+
+### Prepublication changes during staged builds (#112)
+
+When either final folder pass detects a change during an initial or full
+staged build, keep the unpublished D1 store and its original job. Reobserve
+the scoped folders in bounded checkpoints. This metadata pass is authoritative
+even when the diff cursor is unavailable or its events cannot identify an
+affected path. The job reports `SOURCE_VALIDATION_REOBSERVED`.
+
+Compare paths, pCloud file identity and observed version with the staged
+manifest. Keep source, note, chunk and lexical rows for unchanged entries.
+A move removes the old path and adds the new path because note and chunk
+IDs are path-based. In bounded, fenced checkpoints, remove affected rows
+and update the manifest before ingesting changed and added originals. Retain
+the existing link catalog for unchanged notes, update it for changed
+membership and resolve links against the complete target. Reuse visible
+vectors for untouched chunks and wait for replacement vectors as required by
+the existing semantic policy.
+
+Recompute the source signature and counts, then run both confirmation
+passes again before the atomic publication switch. Continue serving the
+previous publication throughout. If a coherent reobservation is invalidated,
+the staged store lacks an FTS row map, or two repair rounds have already
+run, use the existing bounded full-rebuild recovery and expose the reason in
+`sourceRecovery`. Source admission and transient retry limits still apply.
+The local SQLite adapter continues to use its own transaction and source
+revalidation. Markdown preparation and link resolution remain shared.
+
+Apply D1 migration `0018_pcloud_staged_repair.sql` before deploying the Worker
+with staged repair support.
+
+The synthetic Miniflare comparison starts with the same two notes, including a
+645,841-byte note with 441 chunks. It edits the smaller note once, after chunk
+indexing, and counts work from the edit through publication. For the baseline,
+the test selects the existing full-restart recovery path.
+
+| Recovery      | D1 rows written | Files fetched again | Body requests |
+| ------------- | --------------: | ------------------: | ------------: |
+| Full restart  |           4,243 |                   2 |             7 |
+| Staged repair |             227 |                   1 |             1 |
+
+D1 row counts come from local binding `meta.rows_written`. The full restart
+fetches the large note across multiple chunk-write checkpoints. These numbers
+measure synthetic recovery work in Miniflare.
