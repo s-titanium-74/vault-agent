@@ -12,9 +12,13 @@ export class SyntheticPCloud {
   requests: { host: string; method: string; params: URLSearchParams }[] = [];
   failure: number | null = null;
   partial = false;
+  diffError: number | null = null;
+  restrictedFolder?: string;
+  diffPage?: (head: number) => unknown[];
   downloadHost = "c1.pcloud.com";
   onDownload?: () => void;
   private serial = 10;
+  private nextFolderId = 101;
   private readonly folderIds = new Map([["", 1]]);
   private readonly emptyFolders = new Set<string>();
   private diffHead = 0;
@@ -29,6 +33,25 @@ export class SyntheticPCloud {
   setBytes(path: string, bytes: Uint8Array<ArrayBuffer>) {
     this.set(path, "");
     this.files.get(path)!.bytes = bytes;
+  }
+  moveFolder(from: string, to: string) {
+    for (const [path, value] of this.files) {
+      if (!path.startsWith(from + "/")) continue;
+      this.files.delete(path);
+      this.files.set(to + path.slice(from.length), value);
+    }
+    for (const [path, id] of this.folderIds) {
+      if (path !== from && !path.startsWith(from + "/")) continue;
+      this.folderIds.delete(path);
+      this.folderIds.set(to + path.slice(from.length), id);
+    }
+  }
+  removeFolder(folder: string) {
+    for (const path of this.files.keys())
+      if (path.startsWith(folder + "/")) this.files.delete(path);
+    for (const path of this.folderIds.keys())
+      if (path === folder || path.startsWith(folder + "/"))
+        this.folderIds.delete(path);
   }
   fetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -52,6 +75,14 @@ export class SyntheticPCloud {
         error: "synthetic private provider text",
       });
     if (url.pathname === "/diff") {
+      if (this.diffError !== null)
+        return Response.json({ result: this.diffError });
+      if (params.has("diffid") && this.diffPage)
+        return Response.json({
+          result: 0,
+          diffid: this.diffHead,
+          entries: this.diffPage(this.diffHead),
+        });
       if (
         params.get("last") !== "0" ||
         params.has("block") ||
@@ -114,8 +145,7 @@ export class SyntheticPCloud {
       ]),
     ];
     const folderId = (p: string) => {
-      if (!this.folderIds.has(p))
-        this.folderIds.set(p, this.folderIds.size + 100);
+      if (!this.folderIds.has(p)) this.folderIds.set(p, this.nextFolderId++);
       return this.folderIds.get(p)!;
     };
     const build = (
@@ -160,10 +190,19 @@ export class SyntheticPCloud {
           })),
       ],
     });
-    const prefix = folders.find(
-      (p) => folderId(p) === Number(params.get("folderid")),
+    const selectedPath = params.get("path");
+    const prefix = folders.find((p) =>
+      selectedPath === null
+        ? folderId(p) === Number(params.get("folderid"))
+        : `/${p}` === selectedPath,
     );
     if (prefix === undefined) return Response.json({ result: 2002 });
+    if (
+      this.restrictedFolder !== undefined &&
+      prefix !== this.restrictedFolder &&
+      !prefix.startsWith(this.restrictedFolder + "/")
+    )
+      return Response.json({ result: 2003 });
     if (url.pathname === "/createfolderifnotexists") {
       const name = params.get("name")!;
       const child = prefix ? `${prefix}/${name}` : name;
@@ -191,6 +230,8 @@ export class SyntheticPCloud {
     if (url.pathname !== "/listfolder")
       throw new Error("Unexpected API mutation");
     const metadata = build(prefix, params.get("recursive") === "1");
+    if (selectedPath !== null && !params.has("recursive"))
+      metadata.path = selectedPath;
     if (this.partial) delete metadata.contents;
     return new Response(
       JSON.stringify({ result: 0, metadata }).replace(

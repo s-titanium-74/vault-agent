@@ -11,7 +11,7 @@ const [
   plan = "free",
   source = "r2",
   region = "us",
-  folderId,
+  folderSelector,
 ] = process.argv.slice(2);
 if (
   !/^[a-z][a-z0-9-]{1,46}[a-z0-9]$/.test(name ?? "") ||
@@ -21,10 +21,11 @@ if (
   !["free", "paid"].includes(plan) ||
   !["r2", "pcloud"].includes(source) ||
   (source === "pcloud" &&
-    (!["us", "eu"].includes(region) || !/^\d+$/.test(folderId ?? "")))
+    (!["us", "eu"].includes(region) ||
+      !/^(?:\d+|\/[^/].*)$/.test(folderSelector ?? "")))
 ) {
   console.error(
-    "Usage: configure NAME D1_UUID [lexical|semantic] [free|paid] [r2|pcloud] [us|eu] [FOLDER_ID]",
+    "Usage: configure NAME D1_UUID [lexical|semantic] [free|paid] [r2|pcloud] [us|eu] [FOLDER_ID|FOLDER_PATH]",
   );
   process.exit(2);
 }
@@ -45,7 +46,9 @@ if (source === "pcloud") {
   delete config.r2_buckets;
   config.vars.SOURCE_PROVIDER = "pcloud";
   config.vars.PCLOUD_REGION = region;
-  config.vars.PCLOUD_FOLDER_ID = folderId;
+  if (folderSelector.startsWith("/"))
+    config.vars.PCLOUD_FOLDER_PATH = folderSelector;
+  else config.vars.PCLOUD_FOLDER_ID = folderSelector;
   config.vars.INCLUDE_PATHS = '["Notes"]';
 } else config.r2_buckets[0].bucket_name = name;
 config.vars.VAULT_ID = randomUUID();

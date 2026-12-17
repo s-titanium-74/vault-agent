@@ -258,11 +258,19 @@ npx wrangler tail <worker-name> --config <private-config.jsonc> --format json
 ```
 
 Look for `event: "reconciliation"`, `result: "start"` followed by `unchanged`,
-`changed`, `resumed`, `deferred`, or `failed`. Outcomes include only counts,
-elapsed milliseconds and sanitized error codes. `deferred` means the read-only
-page/time budget was exhausted and a durable scan was admitted/resumed; it is
-not an unchanged result. Empty cache deletion is skipped, but eligible retention
+`changed`, `resumed`, `deferred`, or `failed`. Inspect `sync.reason` and `sync.result` to distinguish
+a change awaiting confirmation, a provider retry, and a resumed job. The
+`writes` breakdown reports D1 rows by phase. The `verification` and
+`cleanupBudget` fields include the provenance of timing and usage values.
+[Reading the synchronization logs](phases/cloudflare-deployment/specifications/idle-reconciliation.md)
+explains the fields and their limitations. Empty cache deletion is skipped, but eligible retention
 and optional semantic catch-up can still write during an unchanged tick.
+
+Set `vars.INDEX_CLEANUP_DAILY_WRITE_BUDGET` in the private Wrangler configuration
+to change the index cleanup allowance from its default of 10,000 D1 rows
+written per UTC day. A value of `"0"` pauses index cleanup. When the allowance
+runs low, cleanup waits for the next UTC day and source synchronization
+continues. Check the D1 dashboard for account usage.
 
 Opening a real-time viewer does not require persisted Workers Logs. Keep the
 template's `observability.enabled: false`; do not enable persisted history just
@@ -375,9 +383,7 @@ stay in pCloud.
 
 Use a dedicated pCloud folder and a synthetic Markdown note for the first
 deployment. Obtain a [pCloud OAuth access token](https://docs.pcloud.com/methods/oauth_2.0/authorize.html)
-and the numeric `folderid` using
-[pCloud listfolder](https://docs.pcloud.com/methods/folder/listfolder.html).
-This setup keeps originals in pCloud and stores the derived index in D1.
+in the region where the folder is stored. This setup keeps originals in pCloud and stores the derived index in D1.
 It requires no R2 bucket or R2 binding.
 
 From the repository root, install dependencies, authenticate Wrangler and
@@ -390,11 +396,12 @@ packages/cloudflare/node_modules/.bin/wrangler login
 packages/cloudflare/node_modules/.bin/wrangler d1 create my-pcloud-vault
 ```
 
-Replace `D1_UUID` and `123456` with the database UUID and pCloud folder ID.
-Choose `us` or `eu` to match the pCloud account region:
+Replace `D1_UUID` with the database UUID and `/Example Vault` with the absolute
+pCloud path. An existing numeric folder ID is also accepted. Choose `us` or
+`eu` to match the pCloud account region.
 
 ```sh
-npm run configure --prefix packages/cloudflare -- my-pcloud-vault D1_UUID lexical free pcloud eu 123456
+npm run configure --prefix packages/cloudflare -- my-pcloud-vault D1_UUID lexical free pcloud eu "/Example Vault"
 ```
 
 Review `vars.INCLUDE_PATHS` in the generated `.cloudflare/wrangler.jsonc`.
@@ -402,11 +409,22 @@ It defaults to the JSON array `["Notes"]` encoded as a string. Set it to the
 desired paths relative to the pCloud folder. The include list limits indexing
 scope. The OAuth token may have broader permissions.
 
+Before upgrading, apply all outstanding D1 migrations through `0024` in
+filename order. Migrations `0022` and `0023` build indexes on source observations and work records.
+Allow time for this step on large deployments. The cleanup reservation covers
+the extra index writes when deleting observations and pending entries. For an existing
+ID-only publication without a root identity, keep the ID-only configuration
+or start a fresh deployment before enabling path selection.
+
 The Worker checks the account's change cursor by default and periodically runs
 a complete folder scan. Set `vars.PCLOUD_DIFF_ENABLED` to the string `"false"`
-to always reconcile the full folder. After a cursor advance, the Worker can reconcile a
-small set of verified existing-note edits in an extended index. Unavailable
-cursors and other changes trigger a complete folder scan.
+to always reconcile the full folder. A compatible extended index groups changes
+for 120 seconds. Verified edits, additions, replacements and deletions can
+then be applied together. The Worker skips changes proven outside the vault
+and checks the entire vault if membership or link resolution is uncertain.
+After a full scan with a permission error from the diff feed, scheduled polling
+waits six hours. Transient failures use increasing retry intervals. Manual
+sync remains available.
 [pCloud change detection](phases/cloudflare-deployment/specifications/pcloud-diff.md)
 
 Set the pCloud credential and two independent vault access tokens as
@@ -420,6 +438,12 @@ packages/cloudflare/node_modules/.bin/wrangler secret put ADMIN_TOKEN --config .
 npm run build --prefix packages/cloudflare -- --config ../../.cloudflare/wrangler.jsonc
 npm run deploy --prefix packages/cloudflare -- --config ../../.cloudflare/wrangler.jsonc
 ```
+
+If you selected a folder by path, send an admin-authenticated
+`GET /pcloud/check` to the deployed HTTPS origin. Review the returned folder ID,
+includes and excludes. Set `vars.PCLOUD_FOLDER_ID` to the returned ID as a
+string in the generated config, keep `vars.PCLOUD_FOLDER_PATH`, and run the
+deploy command again. Source operations remain disabled until the ID is pinned.
 
 Put the sample note in an included pCloud path and wait for scheduled
 reconciliation. Set `VAULT_AGENT_SERVER_ENDPOINT` to the deployed HTTPS origin

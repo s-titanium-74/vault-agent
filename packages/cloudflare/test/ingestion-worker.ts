@@ -1,6 +1,7 @@
 // Test-only entry point: scheduled handler is exercised without a real timer.
 import worker from "../src/index.js";
-import { tick } from "../src/ingestion.js";
+import { measured } from "./remote-ingestion-worker.js";
+import { tick, type ReconciliationLog } from "../src/ingestion.js";
 import type { Env } from "../src/config.js";
 export default {
   async fetch(request: Request, env: Env) {
@@ -20,6 +21,15 @@ export default {
           },
         }),
       };
+    const selector = request.headers.get("X-Synthetic-PCloud-Selector");
+    if (selector !== null) {
+      const [path, folderId] = selector.split("|");
+      env = {
+        ...env,
+        PCLOUD_FOLDER_PATH: path || undefined,
+        PCLOUD_FOLDER_ID: folderId,
+      };
+    }
     if (request.headers.has("X-Synthetic-Disable-Ingestion"))
       env = { ...env, INGESTION_ENABLED: "false" } as Env;
     if (request.headers.has("X-Synthetic-Disable-Semantic"))
@@ -113,6 +123,7 @@ export default {
       });
       env = { ...env, DB };
     }
+    const scale = request.headers.has("X-Synthetic-Scale");
     if (String(env.EXTERNAL_EMBEDDING_CONSENT) === "true") {
       const index = {
         async describe() {
@@ -159,9 +170,18 @@ export default {
           ).first<{ visible: number }>();
           const rows = (
             await env.DB.prepare(
-              "SELECT data FROM synthetic_vectors WHERE namespace=?",
+              scale
+                ? options.filter
+                  ? "SELECT data FROM synthetic_vectors WHERE namespace=? AND json_extract(data,'$.metadata.chunkId')=? LIMIT 1"
+                  : "SELECT data FROM synthetic_vectors WHERE namespace=? LIMIT ?"
+                : "SELECT data FROM synthetic_vectors WHERE namespace=?",
             )
-              .bind(options.namespace)
+              .bind(
+                options.namespace,
+                ...(scale
+                  ? [options.filter?.chunkId ?? options.topK ?? 100]
+                  : []),
+              )
               .all<{ data: string }>()
           ).results;
           const matches = control?.visible
@@ -203,10 +223,17 @@ export default {
       };
     }
     if (new URL(request.url).pathname === "/__tick") {
-      await tick(env);
-      return Response.json({ ok: true });
+      const logs: ReconciliationLog[] = [];
+      await tick(env, (entry) => logs.push(entry));
+      return Response.json({ ok: true, logs });
     }
-    const response = await worker.fetch(request, env);
+    const measurement = scale ? measured(env) : null;
+    const response = await worker.fetch(request, measurement?.env ?? env);
+    if (measurement)
+      response.headers.set(
+        "X-Synthetic-Scale-Counts",
+        JSON.stringify(measurement.counts),
+      );
     if (request.headers.has("X-Synthetic-Measure-Source"))
       response.headers.set(
         "X-Synthetic-Source-Counts",

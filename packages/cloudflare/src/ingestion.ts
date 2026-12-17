@@ -1,9 +1,13 @@
+import { cronWriteMeter, type CronWrites } from "./cron-write-meter.js";
 import {
   isPCloud,
   pcloudSource,
+  pcloudRootIdentity,
+  assertPublishedPCloudIndexRoot,
   readPCloudEntries,
   readPCloudEntry,
 } from "./source.js";
+import { mutationEpoch } from "./mutation-state.js";
 import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
 import {
   nextStagedPCloudChange,
@@ -14,6 +18,7 @@ import {
   capturePCloudDiffBaseline,
   pcloudDiffBaselineStatements,
   pcloudDiffEnabled,
+  pcloudDiffScope,
   probePCloudDiff,
   type PCloudDiffBaseline,
 } from "./pcloud-diff.js";
@@ -38,6 +43,11 @@ import {
   acknowledgeUpload,
 } from "./upload-baseline.js";
 import * as core from "@vault-agent/core/portable";
+import {
+  deleteCleanupPage,
+  indexCleanupBudget,
+  type IndexCleanupBudget,
+} from "./index-cleanup-budget.js";
 import { config, type Env } from "./config.js";
 import { CloudError, boundedBytes } from "./errors.js";
 import { D1MetadataStore } from "./d1.js";
@@ -79,7 +89,7 @@ type Data = {
   parent: string | null;
   cursor?: string;
   signature?: string;
-  manifest: core.IndexManifest;
+  manifest: core.IndexManifest & { pcloudRoot?: string };
   includes?: string[];
   deletes?: string[];
   requireEmbeddings?: boolean;
@@ -93,6 +103,7 @@ type Data = {
   planCursor?: string;
   planHash?: string;
   pcloudDiffBaseline?: PCloudDiffBaseline | null;
+  pcloudDiffFailure?: core.PCloudDiffFailure | null;
   pcloudSelective?: PCloudSelectivePlan;
   pcloudDeltaPaths?: string[];
   pcloudFtsLookup?: boolean;
@@ -164,6 +175,8 @@ type SourceProbe = {
   pages: number;
   files: number;
   selective?: SelectiveAdmission;
+  diffFailure?: core.PCloudDiffFailure;
+  syncReason?: core.SyncReason;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -301,6 +314,7 @@ async function policyDigest(env: Env) {
       core.INDEX_SCHEMA_VERSION,
       core.TARGET_CHUNK_SIZE,
       core.MAX_CHUNK_SIZE,
+      ...(env.PCLOUD_FOLDER_PATH === undefined ? [] : [env.PCLOUD_FOLDER_PATH]),
     ]),
   );
 }
@@ -387,52 +401,79 @@ async function detectionFence(env: Env) {
 
 async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
   if (isPCloud(env)) {
-    const changed = { result: "changed" as const, pages: 0, files: 0 };
-    if (!pcloudDiffEnabled(env)) return changed;
+    const changed = {
+      result: "changed" as const,
+      pages: 0,
+      files: 0,
+      syncReason: "full_verification" as const,
+    };
+    if (!pcloudDiffEnabled(env))
+      return { ...changed, syncReason: "diff_unavailable" };
     const before = await detectionFence(env);
     if (
       !before?.store ||
       !before.signature ||
       before.error ||
       before.state !== "complete" ||
-      before.diff_captured_at === null ||
       before.upload
     )
       return changed;
     const policy = await policyDigest(env);
-    const result = await probePCloudDiff(env, policy, deadline);
+    const result = await probePCloudDiff(
+      env,
+      policy,
+      deadline,
+      before.diff_captured_at !== null,
+    );
     const summary = {
       result: result.result,
       pages: result.pages,
       files: result.files,
+      syncReason:
+        result.reason === "permission_denied" ||
+        result.reason === "temporary_failure"
+          ? ("diff_unavailable" as const)
+          : result.result === "unchanged"
+            ? ("no_changes" as const)
+            : result.result === "deferred"
+              ? ("deferred" as const)
+              : ("full_verification" as const),
     };
-    if (!result.nextHead && result.result !== "unchanged") return summary;
+    if (!result.nextHead && !result.failure && result.result === "changed")
+      return summary;
     const after = await detectionFence(env);
     if (JSON.stringify(before) !== JSON.stringify(after)) return changed;
+    if (result.failure) return { ...summary, diffFailure: result.failure };
     if (
       result.nextHead &&
       before.job &&
       before.snapshot &&
       before.epoch !== null
     ) {
-      const plan = await planSelectivePCloudDiff(
+      const fence = {
+        store: before.store,
+        job: before.job,
+        snapshot: before.snapshot,
+        epoch: before.epoch,
+      };
+      const outcome = await planSelectivePCloudDiff(
         env,
-        {
-          store: before.store,
-          policy,
-          nextHead: result.nextHead,
-        },
+        fence,
+        policy,
+        result.nextHead,
         deadline,
       );
-      if (plan)
+      if (outcome?.kind === "wait")
+        return { ...summary, result: "deferred", syncReason: "deferred" };
+      if (outcome?.kind === "outside")
+        return { ...summary, result: "unchanged", syncReason: "outside_scope" };
+      if (outcome?.kind === "selective")
         return {
           ...summary,
+          syncReason: "apply_diff",
           selective: {
-            plan,
-            job: before.job,
-            store: before.store,
-            snapshot: before.snapshot,
-            epoch: before.epoch,
+            plan: outcome.plan,
+            ...fence,
             policy,
           },
         };
@@ -490,6 +531,11 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
 }
 async function newData(env: Env, parent: string | null): Promise<Data> {
   const current = await publication(env);
+  const pcloudRoot = await pcloudRootIdentity(env);
+  const manifest = {
+    ...emptyManifest(env),
+    ...(pcloudRoot ? { pcloudRoot } : {}),
+  };
   return {
     layout: 2,
     observations: 1,
@@ -497,7 +543,7 @@ async function newData(env: Env, parent: string | null): Promise<Data> {
     parentEpoch: current?.epoch ?? 0,
     revision: await core.contentRevision(crypto.randomUUID()),
     parent,
-    manifest: emptyManifest(env),
+    manifest,
     semantic: config(env).semantic,
     policy: await policyDigest(env),
   };
@@ -809,6 +855,23 @@ export async function commitUpload(env: Env, id: string) {
   return jobStatus(env, id);
 }
 
+function recordObservation(env: Env, job: Job, data: Data, publish: boolean) {
+  const verified =
+    isPCloud(env) && job.kind === "scan" && !data.pcloudSelective;
+  const time = Date.now();
+  return env.DB.prepare(
+    `UPDATE ingestion_state SET observed=?,error=NULL
+    ${publish ? ",signature=?" : ""}
+    ${verified ? ",full_verified_at=?" : ""}
+    WHERE id=1 AND job=?`,
+  ).bind(
+    time,
+    ...(publish ? [data.signature] : []),
+    ...(verified ? [time] : []),
+    job.id,
+  );
+}
+
 // Every D1 step mutation and checkpoint shares a transaction with a lease guard.
 // A delayed worker that lost its fencing token cannot mutate staged rows/publish.
 async function fenced(
@@ -825,7 +888,11 @@ async function fenced(
     ).bind(job.id, token, job.checkpoint, Date.now()),
     ...statements,
     ...(state === "complete" && job.kind === "scan" && isPCloud(env)
-      ? pcloudDiffBaselineStatements(env, data.pcloudDiffBaseline ?? undefined)
+      ? pcloudDiffBaselineStatements(
+          env,
+          data.pcloudDiffBaseline,
+          data.pcloudDiffFailure,
+        )
       : []),
     env.DB.prepare(
       "UPDATE ingestion_jobs SET state=?,data=?,checkpoint=checkpoint+1,lease=NULL,lease_until=0,error=NULL,attempts=0 WHERE id=? AND lease=?",
@@ -837,8 +904,9 @@ async function startScan(
   force = false,
   requireEmbeddings = false,
   newScan = false,
-  selective?: SelectiveAdmission,
+  probe?: SourceProbe,
 ) {
+  await assertPublishedPCloudIndexRoot(env);
   if (requireEmbeddings && !config(env).semantic)
     throw new CloudError("EMBEDDING_UNAVAILABLE", 503);
   const existing = await env.DB.prepare(
@@ -860,6 +928,15 @@ async function startScan(
   const data = await newData(env, await active(env));
   data.force = force;
   data.requireEmbeddings = requireEmbeddings;
+  const selective = probe?.selective;
+  if (
+    probe?.diffFailure &&
+    pcloudDiffEnabled(env) &&
+    probe.diffFailure.scope === (await pcloudDiffScope(env, data.policy!))
+  ) {
+    data.pcloudDiffFailure = probe.diffFailure;
+    data.pcloudDiffBaseline = null;
+  }
   if (
     selective &&
     existing?.job === selective.job &&
@@ -982,8 +1059,10 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
       job.kind === "scan" &&
       config(env).semantic &&
       (await publication(env))?.snapshot === completed.revision
-    )
+    ) {
+      await assertPublishedPCloudIndexRoot(env);
       await advanceSemantic(env);
+    }
     return jobStatus(env, id);
   }
   if (["failed", "uploading", "preparing"].includes(job.state))
@@ -1325,7 +1404,7 @@ async function step(
       parentSnapshot: d.parentSnapshot,
       parentEpoch: d.parentEpoch,
       revision: await core.contentRevision(crypto.randomUUID()),
-      manifest: emptyManifest(env),
+      manifest: { ...emptyManifest(env), pcloudRoot: d.manifest.pcloudRoot },
       policy: d.policy,
       semantic: d.semantic,
       force: d.force,
@@ -1393,9 +1472,18 @@ async function step(
           d.manifest,
           !!d.semantic,
           d.pcloudDeltaPaths,
+          d.pcloudSelective?.changes,
         );
+  const captureDiff = async () => {
+    const capture = await capturePCloudDiffBaseline(
+      env,
+      d.policy ?? (await policyDigest(env)),
+    );
+    d.pcloudDiffBaseline = capture.baseline;
+    d.pcloudDiffFailure = capture.failure;
+  };
   if (job.state === "pcloud_scan_baseline") {
-    d.pcloudDiffBaseline = await capturePCloudDiffBaseline(env, d.policy!);
+    await captureDiff();
     await save("scanning");
     return;
   }
@@ -1509,11 +1597,14 @@ async function step(
   }
   if (job.state === "pcloud_selective") {
     const plan = d.pcloudSelective;
-    if (!plan || !pcloudDiffEnabled(env)) {
+    if (!plan?.changes || !pcloudDiffEnabled(env)) {
       await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
-    d.pcloudDeltaPaths = plan.entries.map(({ path }) => path);
+    const current = plan.changes.flatMap(({ path, current }) =>
+      current ? [{ path, ...current }] : [],
+    );
+    d.pcloudDeltaPaths = plan.changes.map(({ path }) => path);
     d.pcloudDiffBaseline = plan.baseline;
     d.signature = await core.contentRevision(
       JSON.stringify([
@@ -1526,12 +1617,16 @@ async function step(
     d.updatePath = "incremental";
     d.manifest.embeddingModel = plan.manifest.embeddingModel;
     d.manifest.embeddingDimension = plan.manifest.embeddingDimension;
-    d.filesAccepted = plan.total;
-    d.filesProcessed = plan.total - plan.entries.length;
+    d.filesAccepted =
+      plan.total +
+      plan.changes.filter((change) => change.current && change.addition)
+        .length -
+      plan.changes.filter((change) => !change.current).length;
+    d.filesProcessed = d.filesAccepted - current.length;
     d.notesSkipped = d.filesProcessed;
     await save(
       "delta_files",
-      plan.entries.map((entry) =>
+      current.map((entry) =>
         env.DB.prepare(
           "INSERT INTO ingestion_entries(job,path,kind,size,etag,updated,object_version) VALUES(?,?,'note',?,?,?,?)",
         ).bind(
@@ -1546,11 +1641,9 @@ async function step(
     );
     return;
   }
-  if (
-    d.pcloudSelective &&
-    (job.state === "validating" || job.state === "publishing")
-  ) {
+  if (d.pcloudSelective && job.state === "validating") {
     if (
+      !d.pcloudSelective.changes ||
       !(await validateSelectivePCloudDiff(
         env,
         d.pcloudSelective,
@@ -1562,10 +1655,8 @@ async function step(
       await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
-    if (job.state === "validating") {
-      await save("publishing");
-      return;
-    }
+    await save("publishing");
+    return;
   }
   if (job.state === "applying") {
     const entry = await env.DB.prepare(
@@ -1640,17 +1731,20 @@ async function step(
       pcloudDiffEnabled(env) &&
       d.pcloudDiffBaseline === undefined
     ) {
-      d.pcloudDiffBaseline = await capturePCloudDiffBaseline(
-        env,
-        d.policy ?? (await policyDigest(env)),
-      );
+      await captureDiff();
       await save("scanning");
       return;
     }
     let folder;
     try {
       folder = await scanPCloudFolder(env, job.id, job.state);
-      if (!folder) await assertPCloudScanComplete(env, job.id, job.state);
+      if (!folder)
+        await assertPCloudScanComplete(
+          env,
+          job.id,
+          job.state,
+          d.filesAccepted ?? 0,
+        );
     } catch (error) {
       if (
         !pcloudRevisionChanged(error) ||
@@ -1768,11 +1862,7 @@ async function step(
         d.revision = d.parentSnapshot ?? d.parent!;
         d.manifest = parentManifest;
         d.notesSkipped = d.manifest.noteCount;
-        await save("complete", [
-          env.DB.prepare(
-            "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
-          ).bind(Date.now(), job.id),
-        ]);
+        await save("complete", [recordObservation(env, job, d, false)]);
         return;
       }
       if (!d.force && !d.requireEmbeddings && d.parent) {
@@ -1868,11 +1958,7 @@ async function step(
         if (parentManifest) d.manifest = parentManifest;
         d.notesSkipped = d.manifest.noteCount;
       }
-      await save("complete", [
-        env.DB.prepare(
-          "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
-        ).bind(Date.now(), job.id),
-      ]);
+      await save("complete", [recordObservation(env, job, d, false)]);
       return;
     }
     const fallback = await env.DB.prepare(
@@ -2477,21 +2563,53 @@ async function step(
       "INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN coalesce((SELECT epoch FROM publications WHERE store=?),0)=? AND (SELECT revision FROM deployment WHERE id=1) IS ? THEN 1 ELSE 0 END)",
     ).bind(d.parent, d.parentEpoch, d.parent);
     if (d.incremental) {
+      if (d.pcloudSelective && !d.pcloudSelective.changes) {
+        await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+        return;
+      }
       const delta = await prepareDelta();
       if (!delta.fits && d.pcloudSelective) {
         await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
         return;
       }
       if (!delta.fits) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+      const selectiveGuard: D1PreparedStatement[] = [];
+      if (d.pcloudSelective) {
+        const mutation = await mutationEpoch(env);
+        if (
+          !(await validateSelectivePCloudDiff(
+            env,
+            d.pcloudSelective,
+            d.policy!,
+            Date.now() + 15000,
+            true,
+          ))
+        ) {
+          await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+          return;
+        }
+        selectiveGuard.push(
+          env.DB.prepare(
+            `INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN
+           (SELECT epoch FROM r2_mutation_meta WHERE id=1) IS ? AND EXISTS (
+             SELECT 1 FROM pcloud_diff_baseline WHERE id=1 AND cursor=? AND scope=? AND captured_at=?
+           ) THEN 1 ELSE 0 END)`,
+          ).bind(
+            mutation,
+            d.pcloudSelective.previousCursor,
+            d.pcloudSelective.baseline.scope,
+            d.pcloudSelective.baseline.captured_at,
+          ),
+        );
+      }
       await save("complete", [
         guard,
+        ...selectiveGuard,
         ...delta.statements,
         env.DB.prepare(
           "INSERT INTO publications VALUES(?,?,?) ON CONFLICT(store) DO UPDATE SET snapshot=excluded.snapshot,epoch=excluded.epoch",
         ).bind(d.parent, d.revision, d.parentEpoch! + 1),
-        env.DB.prepare(
-          "UPDATE ingestion_state SET signature=?,observed=?,error=NULL WHERE id=1 AND job=?",
-        ).bind(d.signature, Date.now(), job.id),
+        recordObservation(env, job, d, true),
       ]);
       return;
     }
@@ -2509,14 +2627,81 @@ async function step(
         d.revision,
         d.parentEpoch! + 1,
       ),
-      env.DB.prepare(
-        "UPDATE ingestion_state SET signature=?,observed=?,error=NULL WHERE id=1 AND job=?",
-      ).bind(d.signature, Date.now(), job.id),
+      recordObservation(env, job, d, true),
     ]);
     return;
   }
   throw new CloudError("INVALID_JOB_STATE", 409);
 }
+type CronPhase =
+  | "mutationMaintenance"
+  | "indexCleanup"
+  | "detection"
+  | "ingestion"
+  | "semanticCatchup";
+type VerificationSummary = {
+  lastVerifiedAt:
+    { source: "measured"; time: number } | { source: "unavailable" };
+  nextDueAt: { source: "estimated"; time: number } | { source: "unavailable" };
+};
+type CleanupBudgetSummary = {
+  dailyLimit: number;
+  utcDay?: string;
+  chargedRows:
+    { source: "estimated"; rows: number } | { source: "unavailable" };
+};
+
+async function verificationSummary(env: Env): Promise<VerificationSummary> {
+  const unavailable = { source: "unavailable" } as const;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT full_verified_at,
+       (SELECT captured_at FROM pcloud_diff_baseline WHERE id=1) AS captured_at,
+       (SELECT retry_at FROM pcloud_diff_retry WHERE id=1) AS retry_at
+       FROM ingestion_state WHERE id=1`,
+    ).first<{
+      full_verified_at: number | null;
+      captured_at: number | null;
+      retry_at: number | null;
+    }>();
+    const full = row?.full_verified_at;
+    const next = !pcloudDiffEnabled(env)
+      ? null
+      : (row?.retry_at ??
+        (row?.captured_at
+          ? core.pcloudFullVerificationDue(row.captured_at)
+          : null));
+    return {
+      lastVerifiedAt: full ? { source: "measured", time: full } : unavailable,
+      nextDueAt: next ? { source: "estimated", time: next } : unavailable,
+    };
+  } catch {
+    return { lastVerifiedAt: unavailable, nextDueAt: unavailable };
+  }
+}
+
+async function cleanupBudgetSummary(
+  db: D1Database,
+  limit: number,
+): Promise<CleanupBudgetSummary> {
+  try {
+    const row = await db
+      .prepare(
+        "SELECT date('now') AS utc_day,IIF(day=date('now'),spent,0) AS spent FROM index_cleanup_budget WHERE id=1",
+      )
+      .first<{ utc_day: string; spent: number }>();
+    return {
+      dailyLimit: limit,
+      ...(row ? { utcDay: row.utc_day } : {}),
+      chargedRows: row
+        ? { source: "estimated", rows: row.spent }
+        : { source: "unavailable" },
+    };
+  } catch {
+    return { dailyLimit: limit, chargedRows: { source: "unavailable" } };
+  }
+}
+
 export type ReconciliationLog = {
   event: "reconciliation";
   result: "start" | "unchanged" | "changed" | "resumed" | "deferred" | "failed";
@@ -2525,8 +2710,14 @@ export type ReconciliationLog = {
   elapsedMs?: number;
   errorCode?: string;
   mutationMaintenance?: MutationMaintenanceSummary;
+  indexCleanupFailed?: true;
+  sync?: core.SyncObservation;
+  writes?: Partial<Record<CronPhase, CronWrites>>;
+  verification?: VerificationSummary;
+  cleanupBudget?: CleanupBudgetSummary;
 };
 const logCodes = new Set([
+  "INDEX_INCOMPATIBLE",
   ...indexRowLimitErrors,
   "CONFIG_INVALID",
   "UPLOAD_TOO_LARGE",
@@ -2554,6 +2745,14 @@ export async function tick(
   log: (entry: ReconciliationLog) => void = (entry) => console.log(entry),
 ) {
   const start = Date.now();
+  const meter = cronWriteMeter(env.DB);
+  env = { ...env, DB: meter.db };
+  const writes: Partial<Record<CronPhase, CronWrites>> = {};
+  let phase: CronPhase = "mutationMaintenance";
+  const enter = (next: CronPhase) => {
+    writes[phase] = meter.collect();
+    phase = next;
+  };
   if (!ingestionEnabled(env)) {
     const maintenance = await maintainMutations(env, start + 2000);
     if (
@@ -2567,16 +2766,27 @@ export async function tick(
         result: maintenance.failed ? "failed" : "resumed",
         elapsedMs: Date.now() - start,
         mutationMaintenance: maintenance,
+        writes: { mutationMaintenance: meter.collect() },
       });
     return;
   }
   log({ event: "reconciliation", result: "start" });
+  let reason: core.SyncReason = "deferred";
   try {
-    config(env);
+    const { cleanupBudget } = config(env);
+    await assertPublishedPCloudIndexRoot(env);
     const deadline = start + 20000;
     const maintenance = await maintainMutations(env, start + 2000);
-    await cleanupIncremental(env);
-    await cleanupStep(env);
+    enter("indexCleanup");
+    let indexCleanupFailed: true | undefined;
+    try {
+      const budget = await indexCleanupBudget(env.DB, cleanupBudget);
+      if (budget && !(await cleanupIncremental(env, budget)))
+        await cleanupStep(env, budget);
+    } catch {
+      indexCleanupFailed = true;
+    }
+    enter("detection");
     // Resume durable work before a read-only probe; uploads must remain autonomous.
     const state = await detectionFence(env);
     const resumed =
@@ -2587,12 +2797,27 @@ export async function tick(
         ? state.job
         : null);
     const probe = resumed
-      ? { result: "resumed" as const, files: 0, pages: 0 }
+      ? {
+          result: "resumed" as const,
+          files: 0,
+          pages: 0,
+          syncReason: "resume" as const,
+        }
       : state?.state === "failed" && state.stop_pcloud_cron && isPCloud(env)
-        ? { result: "deferred" as const, files: 0, pages: 0 }
+        ? {
+            result: "deferred" as const,
+            files: 0,
+            pages: 0,
+            syncReason: "deferred" as const,
+          }
         : await probeSources(env, deadline);
+    reason =
+      probe.syncReason ??
+      (probe.result === "unchanged" ? "no_changes" : "full_verification");
     let failure: string | undefined;
     let waiting: string | undefined;
+    let completed = false;
+    enter("ingestion");
     if (
       probe.result !== "unchanged" &&
       !(isPCloud(env) && probe.result === "deferred")
@@ -2604,7 +2829,7 @@ export async function tick(
           false,
           false,
           false,
-          "selective" in probe ? probe.selective : undefined,
+          probe.result === "changed" ? probe : undefined,
         ));
       for (let n = 0; n < 8 && Date.now() < deadline; n++) {
         const result = await advance(env, id);
@@ -2612,20 +2837,41 @@ export async function tick(
           failure = logCode(result.error?.code ?? "");
         else if (result.retryAt !== null)
           waiting = logCode(result.error?.code ?? "");
-        if (
-          ["complete", "failed"].includes(result.state) ||
-          result.error !== null
-        )
-          break;
+        completed = result.state === "complete";
+        if (completed || failure || result.error !== null) break;
       }
     }
+    enter("semanticCatchup");
     if (Date.now() < deadline) await advanceSemantic(env);
+    writes[phase] = meter.collect();
+    const verification = isPCloud(env)
+      ? await verificationSummary(env)
+      : undefined;
+    const cleanupUsage = await cleanupBudgetSummary(env.DB, cleanupBudget);
     log({
       event: "reconciliation",
+      ...(indexCleanupFailed ? { indexCleanupFailed } : {}),
       files: probe.files,
       pages: probe.pages,
       result: failure ? "failed" : waiting ? "deferred" : probe.result,
       elapsedMs: Date.now() - start,
+      sync: {
+        reason,
+        result: failure
+          ? "failed"
+          : waiting
+            ? "deferred"
+            : completed
+              ? "completed"
+              : probe.result === "deferred"
+                ? "deferred"
+                : probe.result === "unchanged"
+                  ? "unchanged"
+                  : "in_progress",
+      },
+      writes,
+      ...(verification ? { verification } : {}),
+      cleanupBudget: cleanupUsage,
       ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||
@@ -2636,16 +2882,20 @@ export async function tick(
     });
   } catch (error) {
     const code = logCode(error instanceof CloudError ? error.code : "");
+    writes[phase] = meter.collect();
     log({
       event: "reconciliation",
       result: "failed",
       elapsedMs: Date.now() - start,
       errorCode: code,
+      sync: { reason, result: "failed" },
+      writes,
     });
     // The platform may log uncaught exceptions: never rethrow raw binding errors.
     throw new CloudError(code, 503);
   }
 }
+
 export async function detectionStatus(env: Env) {
   if (!ingestionEnabled(env)) return null;
   const row = await env.DB.prepare(
@@ -2685,28 +2935,54 @@ export async function detectionStatus(env: Env) {
   };
 }
 
+// Use this same predicate at selection and inside the destructive transaction.
+const expiredSnapshot = `vault_id=? AND created<?
+  AND NOT EXISTS(SELECT 1 FROM deployment WHERE revision=snapshots.revision)
+  AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('failed','complete')
+    AND snapshots.revision IN (json_extract(data,'$.revision'),json_extract(data,'$.parent')))`;
+const expiredJob = `created<? AND state IN ('complete','failed','uploading','preparing')
+  AND id IS NOT (SELECT job FROM ingestion_state WHERE id=1)
+  AND lease_until<=unixepoch()*1000`;
+
 /** One bounded cleanup step; retain snapshots and resumable plans for 24h. */
-async function cleanupStep(env: Env) {
+async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
   const cutoff = Date.now() - 86400000;
   const old = await env.DB.prepare(
-    "SELECT revision,manifest FROM snapshots WHERE vault_id=? AND created<? AND revision NOT IN (SELECT revision FROM deployment) AND revision NOT IN (SELECT json_extract(data,'$.revision') FROM ingestion_jobs WHERE state NOT IN ('failed','complete')) ORDER BY created LIMIT 1",
+    `SELECT revision,manifest FROM snapshots WHERE ${expiredSnapshot} ORDER BY created LIMIT 1`,
   )
     .bind(env.VAULT_ID, cutoff)
     .first<{ revision: string; manifest: string }>();
   if (old) {
     if (!revisionPattern.test(old.revision))
       throw new CloudError("INDEX_INCOMPATIBLE", 409);
-    const legacy =
-      (JSON.parse(old.manifest) as core.IndexManifest).schemaVersion <
-      core.NATIVE_TRIGRAM_SCHEMA_VERSION;
+    const guard = `EXISTS(SELECT 1 FROM snapshots WHERE revision=? AND ${expiredSnapshot})`;
+    const guardArgs = [old.revision, env.VAULT_ID, cutoff];
+    const deleteRows = (table: string, max: number, writesPerRow: number) =>
+      deleteCleanupPage(
+        env.DB,
+        budget,
+        table,
+        "revision=?",
+        [old.revision],
+        max,
+        writesPerRow,
+        guard,
+        guardArgs,
+      );
+    // Process grams independently of chunk size or manifest version. A former
+    // writer may have left grams behind next to a native trigram index.
+    if (await deleteRows("grams", 512, 3)) return;
+    const chunkWrites = isPCloud(env) ? 9 : 6;
+    const chunkLimit = budget.units(16, chunkWrites);
     const chunks = (
       await env.DB.prepare(
-        "SELECT chunk_id FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT 16",
+        "SELECT chunk_id FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT ?",
       )
-        .bind(old.revision)
+        .bind(old.revision, Math.max(1, chunkLimit))
         .all<{ chunk_id: string }>()
     ).results;
     if (chunks.length) {
+      if (!chunkLimit) return;
       const work = (
         await env.DB.prepare(
           "SELECT vector_id FROM vector_work WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
@@ -2755,7 +3031,8 @@ async function cleanupStep(env: Env) {
           return;
         }
       }
-      await env.DB.batch(
+      await budget.run(
+        chunks.length * chunkWrites,
         chunks.flatMap((c) => [
           ...(isPCloud(env)
             ? [
@@ -2767,17 +3044,12 @@ async function cleanupStep(env: Env) {
           env.DB.prepare(
             "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
-          ...(legacy
-            ? [
-                env.DB.prepare(
-                  "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-                ).bind(old.revision, c.chunk_id),
-              ]
-            : []),
           env.DB.prepare(
             "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
         ]),
+        guard,
+        guardArgs,
       );
       return;
     }
@@ -2791,72 +3063,75 @@ async function cleanupStep(env: Env) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
     }
-    if (isPCloud(env)) {
-      let moreLexicalRows = false;
-      const tables = [
-        `fts_${old.revision}`,
-        core.nativeTrigramTable(old.revision),
-      ];
-      for (const fts of tables) {
-        const exists = await env.DB.prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        )
-          .bind(fts)
-          .first();
-        if (!exists) continue;
-        const trimmed = await env.DB.prepare(
-          `DELETE FROM ${fts} WHERE rowid IN (SELECT rowid FROM ${fts} ORDER BY rowid LIMIT 256)`,
-        ).run();
-        moreLexicalRows ||= (trimmed.meta.changes ?? 0) >= 256;
-      }
-      if (moreLexicalRows) return;
-      const notes = await env.DB.prepare(
-        "SELECT path FROM notes WHERE revision=? ORDER BY path LIMIT 64",
+    for (const table of [
+      `fts_${old.revision}`,
+      core.nativeTrigramTable(old.revision),
+    ]) {
+      const exists = await env.DB.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
       )
-        .bind(old.revision)
-        .all<{ path: string }>();
-      if (notes.results.length) {
-        const paths = JSON.stringify(notes.results.map((note) => note.path));
-        await env.DB.batch(
-          ["notes", "sources", "source_observations"].map((table) =>
-            env.DB.prepare(
-              `DELETE FROM ${table} WHERE revision=? AND path IN (SELECT value FROM json_each(?))`,
-            ).bind(old.revision, paths),
+        .bind(table)
+        .first();
+      if (!exists) continue;
+      const row = await env.DB.prepare(
+        `SELECT rowid FROM ${table} LIMIT 1`,
+      ).first();
+      const lexicalRows = Math.max(1, budget.units(16, 32));
+      await budget.run(
+        "fts",
+        [
+          env.DB.prepare(
+            row
+              ? `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} ORDER BY rowid LIMIT ${lexicalRows})`
+              : `DROP TABLE IF EXISTS ${table}`,
           ),
-        );
-        return;
-      }
+        ],
+        guard,
+        guardArgs,
+      );
+      return;
     }
-    await env.DB.batch([
-      env.DB.prepare(`DROP TABLE IF EXISTS fts_${old.revision}`),
-      env.DB.prepare(
-        `DROP TABLE IF EXISTS ${core.nativeTrigramTable(old.revision)}`,
-      ),
-      env.DB.prepare("DELETE FROM notes WHERE revision=?").bind(old.revision),
-      env.DB.prepare("DELETE FROM sources WHERE revision=?").bind(old.revision),
-      env.DB.prepare("DELETE FROM source_objects WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM source_observations WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM publications WHERE store=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_vectors WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM embedding_generations WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM snapshots WHERE revision=?").bind(
-        old.revision,
-      ),
-    ]);
+    for (const [table, cost] of [
+      ["notes", 6], // Four index/table writes plus a large-note row and its index.
+      ["sources", 2],
+      ["source_objects", 3],
+      ["source_observations", 4], // Row, primary key, file and parent ID indexes.
+      ["publications", 2],
+      ["ingestion_vectors", 3],
+      ["embedding_generations", 2],
+    ] as const) {
+      if (table === "publications") {
+        if (
+          await deleteCleanupPage(
+            env.DB,
+            budget,
+            table,
+            "store=?",
+            [old.revision],
+            1,
+            cost,
+            guard,
+            guardArgs,
+          )
+        )
+          return;
+      } else if (await deleteRows(table, 64, cost)) return;
+    }
+    // The snapshot and its optional pCloud size row each have a primary index.
+    await budget.run(
+      4,
+      [
+        env.DB.prepare("DELETE FROM snapshots WHERE revision=?").bind(
+          old.revision,
+        ),
+      ],
+      guard,
+      guardArgs,
+    );
     return;
   }
   const abandoned = await env.DB.prepare(
-    "SELECT id,kind,data FROM ingestion_jobs WHERE created<? AND state IN ('complete','failed','uploading','preparing') AND id IS NOT (SELECT job FROM ingestion_state WHERE id=1) ORDER BY created LIMIT 1",
+    `SELECT id,kind,data FROM ingestion_jobs WHERE ${expiredJob} ORDER BY created LIMIT 1`,
   )
     .bind(cutoff)
     .first<{ id: string; kind: string; data: string }>();
@@ -2864,34 +3139,40 @@ async function cleanupStep(env: Env) {
     const data = JSON.parse(abandoned.data) as Data & {
       cleanupCursor?: string;
     };
+    const guard = `EXISTS(SELECT 1 FROM ingestion_jobs WHERE id=? AND ${expiredJob})`;
+    const guardArgs = [abandoned.id, cutoff];
     // A crash after R2 PUT but before the fenced checkpoint can leave no receipt.
-    // Discover those objects by the owned job prefix; never delete published refs.
     if (
       !isPCloud(env) &&
       abandoned.kind === "scan" &&
       data.parent &&
-      revisionPattern.test(data.parent)
+      revisionPattern.test(data.parent) &&
+      data.cleanupCursor !== ""
     ) {
+      const limit = budget.units(100, 2) - 1;
+      if (limit < 1) return;
       const page = await env.SOURCE!.list({
         prefix: `${env.VAULT_ID}/${data.parent}/.updates/${abandoned.id}/`,
-        limit: 100,
+        limit,
         cursor: data.cleanupCursor,
       });
-      if (page.objects.length)
-        await env.DB.prepare(
-          "INSERT OR IGNORE INTO retired_objects SELECT value,? FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM source_objects WHERE object_key=value)",
-        )
-          .bind(
-            Date.now(),
-            JSON.stringify(page.objects.map((object) => object.key)),
-          )
-          .run();
-      if (page.truncated) {
-        await env.DB.prepare(
-          "UPDATE ingestion_jobs SET data=json_set(data,'$.cleanupCursor',?) WHERE id=?",
-        )
-          .bind(page.cursor, abandoned.id)
-          .run();
+      if (page.objects.length || page.truncated || data.cleanupCursor) {
+        await budget.run(
+          page.objects.length * 2 + 1,
+          [
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO retired_objects SELECT value,? FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM source_objects WHERE object_key=value)",
+            ).bind(
+              Date.now(),
+              JSON.stringify(page.objects.map((object) => object.key)),
+            ),
+            env.DB.prepare(
+              "UPDATE ingestion_jobs SET data=json_set(data,'$.cleanupCursor',?) WHERE id=?",
+            ).bind(page.truncated ? page.cursor : "", abandoned.id),
+          ],
+          guard,
+          guardArgs,
+        );
         return;
       }
     }
@@ -2903,42 +3184,58 @@ async function cleanupStep(env: Env) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
     }
-    if (isPCloud(env) && abandoned.kind === "scan") {
-      const pruned = await env.DB.batch(
-        ["pcloud_scan_nodes", "pcloud_link_names", "ingestion_entries"].map(
-          (table) =>
-            env.DB.prepare(
-              `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE job=? LIMIT 500)`,
-            ).bind(abandoned.id),
-        ),
-      );
-      if (pruned.some((result) => (result.meta.changes ?? 0) >= 500)) return;
+    for (const [table, cost] of [
+      ...(isPCloud(env)
+        ? ([
+            ["pcloud_scan_nodes", 4],
+            ["pcloud_link_names", 2],
+          ] as const)
+        : []),
+      ["prepared_deltas", 2],
+      ["ingestion_entries", 4], // Row, primary key, pending and provider ID indexes.
+    ] as const) {
+      if (
+        await deleteCleanupPage(
+          env.DB,
+          budget,
+          table,
+          "job=?",
+          [abandoned.id],
+          128,
+          cost,
+          guard,
+          guardArgs,
+        )
+      )
+        return;
     }
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM prepared_deltas WHERE job=?").bind(
-        abandoned.id,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_entries WHERE job=?").bind(
-        abandoned.id,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_jobs WHERE id=?").bind(
-        abandoned.id,
-      ),
-    ]);
+    await budget.run(
+      3,
+      [
+        env.DB.prepare("DELETE FROM ingestion_jobs WHERE id=?").bind(
+          abandoned.id,
+        ),
+      ],
+      guard,
+      guardArgs,
+    );
     return;
   }
   // Keep exact-input cache entries while a target can still reference them.
-  const cache = await env.DB.prepare(
-    "SELECT 1 FROM embedding_cache c WHERE c.created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key) AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing')) LIMIT 1",
-  )
-    .bind(cutoff)
-    .first();
-  if (!cache) return;
-  await env.DB.prepare(
-    "DELETE FROM embedding_cache WHERE key IN (SELECT c.key FROM embedding_cache c WHERE c.created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key) LIMIT 16) AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))",
-  )
-    .bind(cutoff)
-    .run();
+  const idle =
+    "NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))";
+  await deleteCleanupPage(
+    env.DB,
+    budget,
+    "embedding_cache",
+    `created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=embedding_cache.key)
+    AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=embedding_cache.key) AND ${idle}`,
+    [cutoff],
+    16,
+    2,
+    idle,
+    [],
+  );
 }
 
 async function cleanupPending(env: Env) {

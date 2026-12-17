@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, it, expect } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fixture, VAULT_ID } from "../scripts/fixture.js";
 let mf: Miniflare;
@@ -9,7 +9,8 @@ const read = randomBytes(32).toString("hex"),
   admin = randomBytes(32).toString("hex");
 let active: Awaited<ReturnType<typeof fixture>>,
   old: Awaited<ReturnType<typeof fixture>>,
-  young: Awaited<ReturnType<typeof fixture>>;
+  young: Awaited<ReturnType<typeof fixture>>,
+  resumable: Awaited<ReturnType<typeof fixture>>;
 let fenceId: string;
 beforeAll(async () => {
   const bundle = await build({
@@ -50,15 +51,9 @@ beforeAll(async () => {
   );
   const db = await mf.getD1Database("DB"),
     bucket = await mf.getR2Bucket("SOURCE");
-  for (const file of [
-    "0001_retrieval.sql",
-    "0002_semantic.sql",
-    "0003_ingestion.sql",
-    "0004_incremental.sql",
-    "0005_source_observations.sql",
-    "0006_upload_baselines.sql",
-    "0016_pcloud_large_notes.sql",
-  ])
+  for (const file of (await readdir("migrations"))
+    .filter((name) => name.endsWith(".sql"))
+    .sort())
     for (const sql of (await readFile("migrations/" + file, "utf8"))
       .replace(/--[^\n]*/g, "")
       .split(";")
@@ -76,15 +71,14 @@ beforeAll(async () => {
   old = await fixture({
     "Guide/Legacy.md": "# Legacy\nSynthetic old apple note.\n",
   });
-  for (const seed of [old, young, active]) {
+  resumable = await fixture({
+    "Guide/Resumable.md": "# Resumable\nSynthetic old staged note.\n",
+  });
+  for (const seed of [old, young, resumable, active]) {
     for (const sql of seed.statements) await db.prepare(sql).run();
     for (const object of seed.objects)
       await bucket.put(object.key, object.content);
   }
-  await db
-    .prepare("UPDATE snapshots SET created=? WHERE revision=?")
-    .bind(Date.now(), active.revision)
-    .run();
   await db
     .prepare("UPDATE snapshots SET created=? WHERE revision=?")
     .bind(Date.now(), young.revision)
@@ -101,7 +95,7 @@ beforeAll(async () => {
       JSON.stringify({
         layout: 2,
         observations: 1,
-        revision: "f".repeat(64),
+        revision: resumable.revision,
         parent: active.revision,
         manifest: active.manifest,
       }),
@@ -145,7 +139,7 @@ it("rejects read tokens and unlisted origins before executing cleanup", async ()
 it("cleans expired native snapshot rows/FTS/objects but preserves active/source/unrelated data", async () => {
   const db = await mf.getD1Database("DB"),
     bucket = await mf.getR2Bucket("SOURCE");
-  for (let n = 0; n < 6; n++) expect((await tick(admin)).status).toBe(200);
+  for (let n = 0; n < 24; n++) expect((await tick(admin)).status).toBe(200);
   expect(
     await db
       .prepare("SELECT revision FROM snapshots WHERE revision=?")
@@ -166,6 +160,17 @@ it("cleans expired native snapshot rows/FTS/objects but preserves active/source/
   ).toHaveLength(0);
   expect(await bucket.head(active.objects[0]!.key)).not.toBeNull();
   expect(await bucket.head(young.objects[0]!.key)).not.toBeNull();
+  expect(await bucket.head(resumable.objects[0]!.key)).not.toBeNull();
+  expect(
+    await db
+      .prepare("SELECT revision FROM snapshots WHERE revision=?")
+      .bind(resumable.revision)
+      .first(),
+  ).not.toBeNull();
+  await db
+    .prepare("UPDATE snapshots SET created=? WHERE revision=?")
+    .bind(Date.now(), resumable.revision)
+    .run();
   expect(
     await db
       .prepare("SELECT revision FROM snapshots WHERE revision=?")
@@ -238,4 +243,110 @@ it("reclaims expired staging and guards cache eviction with active work", async 
       .prepare("SELECT key FROM embedding_cache WHERE key='synthetic-orphan'")
       .first(),
   ).toBeNull();
+});
+
+it("reserves one shared budget when concurrent Cron ticks encounter a large legacy chunk", async () => {
+  const db = await mf.getD1Database("DB");
+  const published = await db.prepare("SELECT revision FROM deployment").first();
+  // Keep the source probe pinned so other snapshots do not become eligible
+  // during the multi-tick budget assertions.
+  await db
+    .prepare(
+      "UPDATE ingestion_jobs SET state='scanning',lease='synthetic-retention-fence',lease_until=? WHERE id=?",
+    )
+    .bind(Date.now() + 3600000, fenceId)
+    .run();
+  await db
+    .prepare("UPDATE ingestion_state SET job=? WHERE id=1")
+    .bind(fenceId)
+    .run();
+  await db.prepare("UPDATE snapshots SET created=?").bind(Date.now()).run();
+
+  const legacy = await fixture(
+    { "Guide/Legacy budget.md": "# Budget\nSynthetic oversized gram index." },
+    true,
+  );
+  for (const sql of legacy.statements)
+    if (
+      !sql.startsWith("INSERT OR REPLACE INTO deployment") &&
+      !sql.startsWith("UPDATE deployment")
+    )
+      await db.prepare(sql).run();
+  // A single legacy chunk contains enough grams to exceed the entire allowance.
+  await db
+    .prepare(
+      `WITH RECURSIVE synthetic(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM synthetic WHERE n<11000)
+     INSERT INTO grams SELECT ?, (SELECT chunk_id FROM chunks WHERE revision=? LIMIT 1),
+     printf('synthetic-%05d',n) FROM synthetic`,
+    )
+    .bind(legacy.revision, legacy.revision)
+    .run();
+  const gramCount = async (revision: string) =>
+    Number(
+      (
+        await db
+          .prepare("SELECT count(*) AS n FROM grams WHERE revision=?")
+          .bind(revision)
+          .first()
+      )?.n,
+    );
+  const before = await gramCount(legacy.revision);
+  const initialSpent = 9994; // At most one gram can be reserved with six writes left.
+  await db
+    .prepare(
+      "UPDATE index_cleanup_budget SET day=date('now'), spent=?,lease_until=0",
+    )
+    .bind(initialSpent)
+    .run();
+  const responses = await Promise.all([tick(admin), tick(admin), tick(admin)]);
+  expect(responses.every(({ status }) => status === 200)).toBe(true);
+  expect(await gramCount(legacy.revision)).toBe(before - 1);
+  const charged = await db
+    .prepare("SELECT spent FROM index_cleanup_budget")
+    .first();
+  expect(charged!.spent).toBeGreaterThan(initialSpent);
+  expect(charged!.spent).toBeLessThanOrEqual(10000);
+  expect((await tick(admin)).status).toBe(200);
+  expect(await gramCount(legacy.revision)).toBe(before - 1);
+
+  // Inject a write failure after reservation. Simulate lease expiration and
+  // UTC rollover by changing the stored ledger day instead of waiting.
+  await db
+    .prepare("UPDATE index_cleanup_budget SET day=date('now','-1 day')")
+    .run();
+  await db
+    .prepare(
+      "CREATE TRIGGER synthetic_cleanup_failure BEFORE DELETE ON grams BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+    )
+    .run();
+  expect((await tick(admin)).status).toBe(200);
+  expect(await gramCount(legacy.revision)).toBe(before - 1);
+  const failed = await db
+    .prepare("SELECT spent,lease_until FROM index_cleanup_budget")
+    .first();
+  expect(failed!.spent).toBeGreaterThan(0);
+  expect(failed!.lease_until).toBeGreaterThan(0);
+  await db.prepare("DROP TRIGGER synthetic_cleanup_failure").run();
+  await db
+    .prepare(
+      "UPDATE index_cleanup_budget SET day=date('now','-1 day'),lease_until=0",
+    )
+    .run();
+  expect((await tick(admin)).status).toBe(200);
+  expect(await gramCount(legacy.revision)).toBe(before - 1 - 512);
+  expect(
+    await db
+      .prepare("SELECT day FROM index_cleanup_budget WHERE day=date('now')")
+      .first(),
+  ).not.toBeNull();
+  // Native snapshots remain intact while cleanup makes partial legacy progress.
+  expect(await db.prepare("SELECT revision FROM deployment").first()).toEqual({
+    revision: active.revision,
+  });
+  expect(
+    await db
+      .prepare("SELECT revision FROM snapshots WHERE revision=?")
+      .bind(young.revision)
+      .first(),
+  ).not.toBeNull();
 });

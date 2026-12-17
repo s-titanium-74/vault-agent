@@ -5,6 +5,7 @@ import {
 import type { SubtleCrypto as WorkersSubtleCrypto } from "@cloudflare/workers-types";
 import {
   sourcePolicy,
+  validatePCloudFolderPath,
   mutationSettingsSchema,
 } from "@vault-agent/core/portable";
 import { CloudError } from "./errors.js";
@@ -27,8 +28,10 @@ export type Env = Omit<
   SOURCE_PROVIDER?: "r2" | "pcloud";
   PCLOUD_REGION?: "us" | "eu";
   PCLOUD_FOLDER_ID?: string;
+  PCLOUD_FOLDER_PATH?: string;
   PCLOUD_ACCESS_TOKEN?: string;
   PCLOUD_DIFF_ENABLED?: string;
+  INDEX_CLEANUP_DAILY_WRITE_BUDGET?: string;
   READ_TOKEN: string;
   ADMIN_TOKEN: string;
   READWRITE_TOKEN?: string;
@@ -48,15 +51,22 @@ function strings(value: string): string[] {
     throw new CloudError("CONFIG_INVALID", 503);
   return parsed;
 }
-export function config(env: Env) {
+export function config(env: Env, allowUnpinnedPCloud = false) {
   try {
+    if (
+      env.SOURCE_PROVIDER === "pcloud" &&
+      env.PCLOUD_FOLDER_PATH !== undefined
+    )
+      validatePCloudFolderPath(env.PCLOUD_FOLDER_PATH);
     if (
       !env.DB ||
       (env.SOURCE_PROVIDER !== "pcloud" && !env.SOURCE) ||
       (env.SOURCE_PROVIDER !== undefined &&
         !["r2", "pcloud"].includes(env.SOURCE_PROVIDER)) ||
       (env.SOURCE_PROVIDER === "pcloud" &&
-        (!/^[0-9]+$/.test(env.PCLOUD_FOLDER_ID ?? "") ||
+        ((env.PCLOUD_FOLDER_ID === undefined
+          ? !allowUnpinnedPCloud || env.PCLOUD_FOLDER_PATH === undefined
+          : !/^[0-9]+$/.test(env.PCLOUD_FOLDER_ID)) ||
           !["us", "eu"].includes(env.PCLOUD_REGION ?? "") ||
           !env.PCLOUD_ACCESS_TOKEN)) ||
       !env.REQUEST_LIMITER ||
@@ -135,7 +145,15 @@ export function config(env: Env) {
         !/^[A-Za-z0-9._-]{1,64}$/.test(env.EMBEDDING_MODEL_REVISION))
     )
       throw new Error();
+    const cleanupBudgetInput = env.INDEX_CLEANUP_DAILY_WRITE_BUDGET ?? "10000";
+    const cleanupBudget = Number(cleanupBudgetInput);
+    if (
+      !/^\d+$/.test(cleanupBudgetInput) ||
+      !Number.isSafeInteger(cleanupBudget)
+    )
+      throw new Error();
     return {
+      cleanupBudget,
       semantic,
       write,
       allowed: sourcePolicy(includes, strings(env.EXCLUDE_PATHS)),

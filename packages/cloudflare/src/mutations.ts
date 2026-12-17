@@ -1,4 +1,8 @@
-import { isPCloud, pcloudSource } from "./source.js";
+import {
+  assertPublishedPCloudIndexRoot,
+  isPCloud,
+  pcloudSource,
+} from "./source.js";
 import * as core from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
 import { boundedBytes, CloudError } from "./errors.js";
@@ -88,6 +92,7 @@ export class R2MutationService {
   ) {}
   static async open(env: Env, options: R2MutationOptions) {
     config(env);
+    await assertPublishedPCloudIndexRoot(env);
     const parsed = core.mutationSettingsSchema.safeParse(options.settings);
     if (!parsed.success || parsed.data.max_batch_bytes > 20 * 1024 * 1024)
       fail("INVALID_REQUEST", 400);
@@ -103,7 +108,14 @@ export class R2MutationService {
         "internal-r2-v1",
         env.VAULT_ID,
         ...(isPCloud(env)
-          ? ["pcloud", env.PCLOUD_REGION, env.PCLOUD_FOLDER_ID]
+          ? [
+              "pcloud",
+              env.PCLOUD_REGION,
+              env.PCLOUD_FOLDER_ID,
+              ...(env.PCLOUD_FOLDER_PATH === undefined
+                ? []
+                : [env.PCLOUD_FOLDER_PATH]),
+            ]
           : []),
         env.INCLUDE_PATHS,
         env.EXCLUDE_PATHS,

@@ -172,6 +172,14 @@ it.each(["review", "direct"] as const)(
         return { status: response.status, ...((await response.json()) as any) };
       };
 
+      const expireDiffBatch = () =>
+        db.prepare("UPDATE pcloud_diff_pending SET started_at=0").run();
+      const readyTick = async () => {
+        expect((await request("/__tick")).status).toBe(200);
+        await expireDiffBatch();
+        expect((await request("/__tick")).status).toBe(200);
+      };
+
       const metadataStart = api.requests.length;
       expect(await request("/agent-guidance")).toMatchObject({
         status: 200,
@@ -788,7 +796,7 @@ it.each(["review", "direct"] as const)(
             "SELECT cursor,captured_at FROM pcloud_diff_baseline WHERE id=1",
           )
           .first<{ cursor: string; captured_at: number }>();
-        expect((await request("/__tick")).status).toBe(200);
+        await readyTick();
         const scan = await db
           .prepare("SELECT job FROM ingestion_state WHERE id=1")
           .first<{ job: string }>();
@@ -826,6 +834,173 @@ it.each(["review", "direct"] as const)(
             .results.length,
         ).toBeGreaterThan(0);
         await compare();
+        const selectedNote = "Notes/Marigold.md";
+        const parentId = JSON.parse(observed!.object_version)[4];
+        const eventTime = "Mon, 02 Nov 2026 00:00:00 +0000";
+        const jobId = () =>
+          db
+            .prepare("SELECT job FROM ingestion_state WHERE id=1")
+            .first<string>("job");
+        const cursorState = () =>
+          db
+            .prepare("SELECT cursor,captured_at FROM pcloud_diff_baseline")
+            .first<{ cursor: string; captured_at: number }>();
+        const currentStore = () =>
+          db
+            .prepare("SELECT revision FROM deployment")
+            .first<string>("revision");
+        const fetchActive = async () =>
+          run((await request(`/jobs/${await jobId()}`)).data);
+        const scopedEvent =
+          (event: string, metadata: Record<string, unknown>) =>
+          (head: number) => [
+            {
+              event,
+              diffid: head,
+              time: eventTime,
+              metadata: {
+                isfolder: false,
+                ismine: true,
+                isshared: false,
+                ...metadata,
+              },
+            },
+          ];
+
+        const beforeOutside = await cursorState();
+        const beforeJob = await jobId();
+        api.set("SyntheticOutside.md", "# Synthetic excluded edit");
+        api.diffPage = scopedEvent("modifyfile", {
+          fileid: api.files.get("SyntheticOutside.md")!.fileid,
+          parentfolderid: 0,
+          name: "SyntheticOutside.md",
+          hash: "18446744073709551615",
+          size: 10,
+          modified: eventTime,
+        });
+        api.requests.length = 0;
+        expect((await request("/__tick")).logs.at(-1).sync).toEqual({
+          reason: "deferred",
+          result: "deferred",
+        });
+        const pending = () =>
+          db
+            .prepare("SELECT started_at FROM pcloud_diff_pending")
+            .first("started_at");
+        const opened = await pending();
+        expect(opened).toEqual(expect.any(Number));
+        expect((await request("/__tick")).status).toBe(200);
+        expect(await pending()).toBe(opened);
+        expect(await jobId()).toBe(beforeJob);
+        expect(await cursorState()).toEqual(beforeOutside);
+        await expireDiffBatch();
+        expect((await request("/__tick")).logs.at(-1).sync).toEqual({
+          reason: "outside_scope",
+          result: "unchanged",
+        });
+        expect(await jobId()).toBe(beforeJob);
+        expect(await cursorState()).toEqual({
+          cursor: expect.not.stringMatching(`^${beforeOutside!.cursor}$`),
+          captured_at: beforeOutside!.captured_at,
+        });
+        expect(
+          api.requests.every((request) => request.method === "/diff"),
+        ).toBe(true);
+
+        const beforeMembership = await currentStore();
+        const body = "# Marigold\n\nSynthetic goldpetal.";
+        api.set(selectedNote, body);
+        const file = api.files.get(selectedNote)!;
+        api.diffPage = scopedEvent("createfile", {
+          fileid: file.fileid,
+          parentfolderid: parentId,
+          name: "Marigold.md",
+          hash: file.hash,
+          size: Buffer.byteLength(body),
+          modified: eventTime,
+        });
+        await readyTick();
+        const added = await fetchActive();
+        expect(added).toMatchObject({
+          state: "complete",
+          updatePath: "incremental",
+        });
+        expect(await currentStore()).toBe(beforeMembership);
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(added.jobId)
+            .first("n"),
+        ).toBe(0);
+        expect(
+          (await request("/search", { query: "goldpetal", mode: "lexical" }))
+            .data.results,
+        ).toHaveLength(1);
+
+        api.files.delete(selectedNote);
+        await api.fetch("https://eapi.pcloud.com/diff", { body: "last=0" });
+        const replacementBody = "# Marigold\n\nSynthetic copperpetal.";
+        api.set(selectedNote, replacementBody);
+        const replacement = api.files.get(selectedNote)!;
+        api.diffPage = (head) => [
+          ...scopedEvent("deletefile", {
+            fileid: file.fileid,
+            parentfolderid: parentId,
+            name: "Marigold.md",
+            isdeleted: true,
+          })(head - 1),
+          ...scopedEvent("createfile", {
+            fileid: replacement.fileid,
+            parentfolderid: parentId,
+            name: "Marigold.md",
+            hash: replacement.hash,
+            size: Buffer.byteLength(replacementBody),
+            modified: eventTime,
+          })(head),
+        ];
+        await readyTick();
+        const replaced = await fetchActive();
+        expect(replaced).toMatchObject({
+          state: "complete",
+          updatePath: "incremental",
+        });
+        expect(await currentStore()).toBe(beforeMembership);
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(replaced.jobId)
+            .first("n"),
+        ).toBe(0);
+        expect(
+          (await request("/search", { query: "copperpetal", mode: "lexical" }))
+            .data.results,
+        ).toHaveLength(1);
+
+        api.files.delete(selectedNote);
+        api.diffPage = scopedEvent("deletefile", {
+          fileid: replacement.fileid,
+          parentfolderid: parentId,
+          name: "Marigold.md",
+          isdeleted: true,
+        });
+        await readyTick();
+        const removed = await fetchActive();
+        expect(removed).toMatchObject({
+          state: "complete",
+          updatePath: "incremental",
+        });
+        expect(await currentStore()).toBe(beforeMembership);
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(removed.jobId)
+            .first("n"),
+        ).toBe(0);
+        expect(
+          (await request("/search", { query: "copperpetal", mode: "lexical" }))
+            .data.results,
+        ).toHaveLength(0);
+        api.diffPage = undefined;
         api.set(
           "Notes/Apple.md",
           "---\naliases: [Citrus]\n---\n# Apple\n\nSynthetic citrus gardens. [[Pear]]\n",
@@ -834,7 +1009,7 @@ it.each(["review", "direct"] as const)(
           path: "Notes/Apple.md",
           parentId: JSON.parse(observed!.object_version)[4],
         };
-        expect((await request("/__tick")).status).toBe(200);
+        await readyTick();
         const fallback = await db
           .prepare("SELECT job FROM ingestion_state WHERE id=1")
           .first<{ job: string }>();
@@ -876,6 +1051,7 @@ it.each(["review", "direct"] as const)(
         expect((await request("/__tick")).status).toBe(200);
       // Cron checks pCloud metadata without requiring a bucket.
       api.set("Notes/Plum.md", "# Pear\n\nSynthetic bloom.\n");
+      await readyTick();
       for (let n = 0; n < 12; n++)
         expect((await request("/__tick")).status).toBe(200);
       expect(
@@ -886,6 +1062,94 @@ it.each(["review", "direct"] as const)(
           .first<{ data: string }>())!.data,
       ).toContain("Synthetic bloom.");
       await compare();
+      if (mode === "review") {
+        const retry = () =>
+          db
+            .prepare("SELECT reason,retry_at FROM pcloud_diff_retry WHERE id=1")
+            .first<{ reason: string; retry_at: number }>();
+        const activeJob = () =>
+          db.prepare("SELECT job FROM ingestion_state").first<string>("job");
+        const baseline = () =>
+          db
+            .prepare("SELECT cursor,captured_at FROM pcloud_diff_baseline")
+            .first();
+        const finishScheduled = async () => {
+          const current = (await request(`/jobs/${await activeJob()}`)).data;
+          expect(await run(current)).toMatchObject({ state: "complete" });
+        };
+        const previous = await baseline();
+        api.diffError = 2096;
+        api.requests.length = 0;
+        const denied = await request("/__tick");
+        expect(denied.status).toBe(200);
+        expect(denied.logs.at(-1)).toMatchObject({
+          sync: { reason: "diff_unavailable" },
+          writes: {
+            detection: { source: "measured", rows: 0 },
+            ingestion: { source: "measured", rows: expect.any(Number) },
+          },
+        });
+        expect(denied.logs.at(-1).writes.ingestion.rows).toBeGreaterThan(0);
+        await finishScheduled();
+        expect(api.requests.filter((r) => r.method === "/diff")).toHaveLength(
+          1,
+        );
+        expect(api.requests.map((r) => r.method)).toContain("/listfolder");
+        expect(await baseline()).toEqual(previous);
+        const waitingJob = await activeJob();
+        const waiting = await retry();
+        expect(waiting?.reason).toBe("permission_denied");
+        expect(waiting!.retry_at - Date.now()).toBeGreaterThan(
+          6 * 60 * 60 * 1000 - 30_000,
+        );
+        api.requests.length = 0;
+        for (let n = 0; n < 3; n++) {
+          const deferred = await request("/__tick");
+          expect(deferred.status).toBe(200);
+          expect(deferred.logs.at(-1)).toMatchObject({
+            sync: { reason: "diff_unavailable", result: "deferred" },
+            verification: {
+              lastVerifiedAt: { source: "measured", time: expect.any(Number) },
+              nextDueAt: { source: "estimated", time: waiting!.retry_at },
+            },
+            writes: {
+              detection: { source: "measured", rows: 0 },
+              ingestion: { source: "measured", rows: 0 },
+            },
+          });
+        }
+        expect(api.requests).toHaveLength(0);
+        expect(await retry()).toEqual(waiting);
+        expect(await activeJob()).toBe(waitingJob);
+
+        // Expire the stored deadline while keeping the live workerd clock.
+        await db.prepare("UPDATE pcloud_diff_retry SET retry_at=0").run();
+        expect((await request("/__tick")).status).toBe(200);
+        await finishScheduled();
+        expect(await activeJob()).not.toBe(waitingJob);
+        expect(await retry()).toMatchObject({ reason: "permission_denied" });
+        expect(await baseline()).toEqual(previous);
+        api.diffError = null;
+        api.requests.length = 0;
+        expect(await run()).toMatchObject({ state: "complete" });
+        expect(api.requests.map((r) => r.method)).toContain("/listfolder");
+        expect(await retry()).toBeNull();
+        expect(await baseline()).not.toEqual(previous);
+        api.requests.length = 0;
+        const recovered = await request("/__tick");
+        expect(recovered.status).toBe(200);
+        expect(recovered.logs.at(-1)).toMatchObject({
+          sync: { reason: "no_changes", result: "unchanged" },
+          verification: {
+            lastVerifiedAt: { source: "measured", time: expect.any(Number) },
+            nextDueAt: { source: "estimated", time: expect.any(Number) },
+          },
+        });
+        expect(JSON.stringify(recovered.logs)).not.toMatch(
+          /synthetic-token|Notes\//,
+        );
+        expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
+      }
       const tool = async (
         name: string,
         args: unknown,
@@ -1539,3 +1803,200 @@ it("batches deep sibling reads and skips unchanged link rows during pCloud build
     await mf.dispose();
   }
 });
+
+it("requires a pinned Worker folder and isolates publications and cursors when configuration changes", async () => {
+  const api = new SyntheticPCloud();
+  const root = "Synthetic Library/Example Vault";
+  api.set(root + "/Notes/Apple.md", "# Apple\n\nSynthetic orchard.\n");
+  api.set(root + "/Private/Secret.md", "# Unselected\n");
+  api.set("Outside.md", "# Outside\n");
+  const bundle = await build({
+    entryPoints: ["test/ingestion-worker.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    tsconfig: "tsconfig.json",
+  });
+  const admin = "a".repeat(64);
+  const reader = "b".repeat(64);
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: bundle.outputFiles[0]!.text,
+      compatibilityDate: "2026-10-29",
+      d1Databases: { DB: "pcloud-path-synthetic" },
+      outboundService: async (request) =>
+        api.fetch(request.url, {
+          method: request.method,
+          body: request.method === "POST" ? await request.text() : undefined,
+        }),
+      ratelimits: {
+        REQUEST_LIMITER: {
+          namespace_id: "1051",
+          simple: { limit: 100000, period: 60 },
+        },
+      },
+      bindings: {
+        VAULT_ID: "11111111-1111-4111-8111-111111111111",
+        READ_TOKEN: reader,
+        ADMIN_TOKEN: admin,
+        INCLUDE_PATHS: '["Notes"]',
+        EXCLUDE_PATHS: "[]",
+        ALLOWED_ORIGINS: "[]",
+        PROFILE_VALUE_ALLOWLIST: "[]",
+        INGESTION_ENABLED: "true",
+        EXTERNAL_EMBEDDING_CONSENT: "false",
+        SOURCE_PROVIDER: "pcloud",
+        PCLOUD_REGION: "eu",
+        PCLOUD_FOLDER_PATH: "/" + root,
+        PCLOUD_ACCESS_TOKEN: "synthetic-token",
+      },
+    }),
+  );
+  try {
+    const db = await mf.getD1Database("DB");
+    for (const file of (await readdir("migrations"))
+      .filter((f) => f.endsWith(".sql"))
+      .sort())
+      for (const sql of (await readFile("migrations/" + file, "utf8"))
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .filter((s) => s.trim()))
+        await db.prepare(sql).run();
+    let selector: string | undefined;
+    const request = async (route: string, payload?: unknown, token = admin) => {
+      const response = await mf.dispatchFetch(
+        "https://vault.example.invalid" + route,
+        {
+          method: payload === undefined ? "GET" : "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            ...(selector === undefined
+              ? {}
+              : { "X-Synthetic-PCloud-Selector": selector }),
+          },
+          ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+        },
+      );
+      return { status: response.status, ...((await response.json()) as any) };
+    };
+    expect((await request("/pcloud/check", undefined, reader)).status).toBe(
+      403,
+    );
+    expect(await request("/index", {})).toMatchObject({
+      status: 503,
+      error: { code: "CONFIG_INVALID" },
+    });
+    expect(api.requests).toHaveLength(0);
+    const checked = await request("/pcloud/check");
+    expect(checked).toMatchObject({
+      status: 200,
+      data: {
+        folderPath: "/" + root,
+        includes: ["Notes"],
+        excludes: [],
+        region: "eu",
+      },
+    });
+    expect(api.requests).toHaveLength(1);
+    expect(api.requests[0]!.params.get("path")).toBe("/" + root);
+    expect(
+      await db.prepare("SELECT count(*) AS n FROM ingestion_jobs").first("n"),
+    ).toBe(0);
+
+    const id = checked.data.folderId;
+    selector = `/${root}|${id}`;
+    api.restrictedFolder = root;
+    const finish = async (job: {
+      jobId: string;
+      checkpoint: number;
+      state: string;
+    }) => {
+      for (
+        let i = 0;
+        i < 90 && !["complete", "failed"].includes(job.state);
+        ++i
+      )
+        job = (
+          await request(`/jobs/${job.jobId}/advance`, {
+            checkpoint: job.checkpoint,
+          })
+        ).data;
+      expect(job).toMatchObject({ state: "complete" });
+      return job;
+    };
+    await finish((await request("/index", {})).data);
+    const baseline = () =>
+      db
+        .prepare("SELECT scope FROM pcloud_diff_baseline WHERE id=1")
+        .first("scope");
+    const originalScope = await baseline();
+    expect(originalScope).toMatch(/^[\da-f]{64}$/);
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 200,
+    });
+    expect(
+      (await request("/search", { query: "Unselected" })).data.results,
+    ).toEqual([]);
+    const previousPublication = await db
+      .prepare("SELECT revision FROM deployment")
+      .first("revision");
+
+    selector = `/${root}|9999`;
+    expect(await request("/pcloud/check")).toMatchObject({
+      status: 409,
+      error: { code: "SOURCE_REVISION_MISMATCH" },
+    });
+    expect(await request("/index", {})).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    expect(await baseline()).toBe(originalScope);
+    expect(
+      await db.prepare("SELECT revision FROM deployment").first("revision"),
+    ).toBe(previousPublication);
+
+    selector = `/${root}|${id}`;
+    api.set(root + "/Notes/Apple.md", "# Apple\n\nUpdated orchard.\n");
+    await finish((await request("/index", {})).data);
+    expect(await request("/search", { query: "Updated" })).toMatchObject({
+      status: 200,
+    });
+
+    const moved = "Elsewhere/Renamed Vault";
+    api.moveFolder(root, moved);
+    api.restrictedFolder = moved;
+    expect(await request("/pcloud/check")).toMatchObject({
+      status: 404,
+      error: { code: "SOURCE_NOT_FOUND" },
+    });
+    selector = `/${moved}|${id}`;
+    await finish((await request("/reindex", {})).data);
+    expect(await baseline()).not.toBe(originalScope);
+    expect(await request("/search", { query: "Updated" })).toMatchObject({
+      status: 200,
+    });
+
+    await db
+      .prepare(
+        "UPDATE snapshots SET manifest=json_remove(manifest,'$.pcloudRoot') WHERE revision=(SELECT revision FROM deployment)",
+      )
+      .run();
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    selector = `|${id}`;
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 200,
+    });
+  } finally {
+    await mf.dispose();
+  }
+}, 60000);

@@ -2,7 +2,10 @@ import {
   capturePCloudCursor,
   contentRevision,
   probePCloudCursor,
+  schedulePCloudDiffRetry,
   type PCloudDiffBaseline,
+  type PCloudDiffFailure,
+  type PCloudDiffRetry,
 } from "@vault-agent/core/portable";
 export {
   freshPCloudDiffBaseline,
@@ -34,12 +37,19 @@ export function getPCloudDiffBaseline(env: Env) {
   ).first<PCloudDiffBaseline>();
 }
 
+function getPCloudDiffRetry(env: Env) {
+  return env.DB.prepare(
+    "SELECT scope,reason,attempts,retry_at FROM pcloud_diff_retry WHERE id=1",
+  ).first<PCloudDiffRetry>();
+}
+
 export async function capturePCloudDiffBaseline(env: Env, policy: string) {
-  if (!pcloudDiffEnabled(env)) return null;
+  if (!pcloudDiffEnabled(env)) return { baseline: null, failure: null };
   const source = pcloudSource(env);
   return capturePCloudCursor(
     (signal) => source.readDiffHead(signal),
     await pcloudDiffScope(env, policy),
+    await getPCloudDiffRetry(env),
   );
 }
 
@@ -47,29 +57,46 @@ export async function probePCloudDiff(
   env: Env,
   policy: string,
   deadline: number,
+  allowBaseline = true,
 ): ReturnType<typeof probePCloudCursor> {
   if (!pcloudDiffEnabled(env))
-    return { result: "changed" as const, pages: 0, files: 0 };
+    return probePCloudCursor(
+      null,
+      () => pcloudDiffScope(env, policy),
+      null,
+      deadline,
+    );
   const source = pcloudSource(env);
   return probePCloudCursor(
-    await getPCloudDiffBaseline(env),
+    allowBaseline ? await getPCloudDiffBaseline(env) : null,
     () => pcloudDiffScope(env, policy),
     (signal) => source.readDiffHead(signal),
     deadline,
+    await getPCloudDiffRetry(env),
   );
 }
 
 export function pcloudDiffBaselineStatements(
   env: Env,
-  baseline?: PCloudDiffBaseline | null,
+  baseline: PCloudDiffBaseline | null | undefined,
+  failure: PCloudDiffFailure | null | undefined,
 ) {
-  if (!pcloudDiffEnabled(env)) return [];
-  if (!baseline)
-    return [env.DB.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1")];
+  if (pcloudDiffEnabled(env) && failure) {
+    const retry = schedulePCloudDiffRetry(failure);
+    return [
+      env.DB.prepare(
+        `INSERT INTO pcloud_diff_retry(id,scope,reason,attempts,retry_at) VALUES(1,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,reason=excluded.reason,attempts=excluded.attempts,retry_at=excluded.retry_at`,
+      ).bind(retry.scope, retry.reason, retry.attempts, retry.retry_at),
+    ];
+  }
   return [
-    env.DB.prepare(
-      `INSERT INTO pcloud_diff_baseline(id,cursor,scope,captured_at) VALUES(1,?,?,?)
-     ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,scope=excluded.scope,captured_at=excluded.captured_at`,
-    ).bind(baseline.cursor, baseline.scope, baseline.captured_at),
+    env.DB.prepare("DELETE FROM pcloud_diff_retry WHERE id=1"),
+    pcloudDiffEnabled(env) && baseline
+      ? env.DB.prepare(
+          `INSERT INTO pcloud_diff_baseline(id,cursor,scope,captured_at) VALUES(1,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,scope=excluded.scope,captured_at=excluded.captured_at`,
+        ).bind(baseline.cursor, baseline.scope, baseline.captured_at)
+      : env.DB.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1"),
   ];
 }

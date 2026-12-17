@@ -331,23 +331,22 @@ record for the remaining live verification items.
 Install the CLI using the [local install steps](#1-install). Start with a
 dedicated pCloud folder containing a synthetic Markdown note under `Notes/`.
 Obtain a [pCloud OAuth access token](https://docs.pcloud.com/methods/oauth_2.0/authorize.html)
-and look up the folder's numeric `folderid` using
-[pCloud listfolder](https://docs.pcloud.com/methods/folder/listfolder.html).
+for the region where the folder is stored.
 
 Add this section to your user-local `config.toml`:
 
 ```toml
 [vault.pcloud]
 region = "eu"
-folder_id = "123456"
+folder_path = "/Example Vault"
 includes = ["Notes"]
 poll_seconds = 300
 ```
 
-Use `us` or `eu` to match your pCloud account region. Replace the example ID
-and set `includes` to the Markdown paths you want indexed, relative to that
-folder. The include list limits indexing scope. The OAuth token may have
-broader permissions.
+Use `us` or `eu` to match your pCloud account region. Set `includes` to the
+paths you want indexed, relative to the selected folder. You can use
+`folder_id` alone if you already know the ID or your token only supports
+ID-based access. The same scope rules apply with Full Access credentials.
 
 Scheduled pCloud polling checks the change cursor first. Set
 `diff_enabled = false` in `[vault.pcloud]` to reconcile the full folder on each
@@ -358,8 +357,12 @@ Supply the token through your secret manager or a hidden Bash prompt:
 ```bash
 read -rs -p 'pCloud access token: ' VAULT_AGENT_PCLOUD_ACCESS_TOKEN
 export VAULT_AGENT_PCLOUD_ACCESS_TOKEN
-vault-agent serve
+vault-agent pcloud check
 ```
+
+Review the returned scope. Save its `folderId` as `folder_id` in the same
+config table and keep `folder_path` to verify the pin against the path. Start
+the server with `vault-agent serve`.
 
 From another terminal, run `vault-agent status` to check source freshness, then
 `vault-agent search "<term from the sample note>"` and

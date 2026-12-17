@@ -1,4 +1,9 @@
-import { isPCloud, pcloudSource, PCloudSnapshotSource } from "./source.js";
+import {
+  assertPCloudIndexRoot,
+  isPCloud,
+  pcloudSource,
+  PCloudSnapshotSource,
+} from "./source.js";
 import {
   detectionStatus,
   ingestionEnabled,
@@ -186,6 +191,8 @@ export class RetrievalService {
       }
       throw new CloudError("INDEX_NOT_FOUND", 409);
     }
+    const manifest = JSON.parse(row.manifest);
+    await assertPCloudIndexRoot(env, manifest);
     if (row.vault_id !== env.VAULT_ID)
       throw new CloudError("INDEX_INCOMPATIBLE", 409);
     if (
@@ -198,7 +205,7 @@ export class RetrievalService {
     return new RetrievalService(
       env,
       row.public_snapshot,
-      JSON.parse(row.manifest),
+      manifest,
       row.revision,
       row.epoch,
       incremental,

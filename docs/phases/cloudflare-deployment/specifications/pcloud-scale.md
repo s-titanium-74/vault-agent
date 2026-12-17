@@ -46,11 +46,95 @@ rate limits preserve the job and trigger capped backoff. The local adapter
 and live guidance and attachment reads continue to use their existing paths.
 [pCloud listfolder API](https://docs.pcloud.com/methods/folder/listfolder.html)
 
+### Compact folder checkpoints (#118)
+
+Discovery uses the existing `ingestion_entries` record as the sole per-note
+work record. The adapter checks prior paths sharing a provider file ID through
+an index on that record. Core rejects duplicate file IDs within the current
+folder. The folder queue and manifest rows still commit together behind the
+job lease. An incomplete traversal cannot remove published notes.
+
+Each validation or publication checkpoint compares its complete folder
+observation against the existing manifest. Core compares each note's path,
+kind, provider version, size and timestamp. The adapter commits only the
+verified note count with the completed folder, using the existing work table.
+The final count must match the manifest after the queue drains. Each path can
+be counted only in its own parent folder, and the queue preserves unique
+folder paths and provider folder IDs. Previous checkpoints that wrote
+individual confirmation rows remain readable during rollout. There is still
+a new provider observation for each confirmation pass.
+
+The staged repair pass retains its complete changed-membership evidence
+because repair needs individual paths and versions. Both confirmation passes
+still run after repair. The new format changes only the representation of
+discovery and completed confirmation observations. It leaves folder checkpoint
+size, providers, publication fences and cleanup ownership in place.
+
+Apply migration `0023_pcloud_ingestion_file_id.sql` before deploying this
+Worker. It adds an index to the existing D1 work table. No additional storage
+service is required.
+
+#### Synthetic comparison
+
+Four Miniflare runs used the same 24-note vault, four note subfolders, lexical
+mode and a complete scan with cursor polling disabled. Each run published an
+initial index, repeated the scan, edited one note, and moved and deleted a
+note after validation began. Every run retained the previous publication
+during repair and converged on the same final paths. Retrying an already
+committed checkpoint incurred one read and zero writes in all four runs.
+
+Measurements use D1 `rows_read` and `rows_written` from the binding metadata.
+Each cell shows **reads / writes / elapsed ms**. Elapsed time is summed from
+local Worker requests within the phase and varies between runs. These are
+single local runs and do not measure hosted latency or migration cost.
+
+| Scenario and phase                         |    Previous scanner |         Counts only |    Entry reuse only |            Combined |
+| ------------------------------------------ | ------------------: | ------------------: | ------------------: | ------------------: |
+| Initial · scan                             |     162 / 224 / 224 |     138 / 224 / 219 |     138 / 152 / 285 |     138 / 152 / 241 |
+| Initial · planning and preparation         |   743 / 707 / 1,422 |   743 / 707 / 1,361 |   743 / 707 / 1,396 |   743 / 707 / 1,303 |
+| Initial · validation                       |     186 / 128 / 189 |      168 / 56 / 186 |     192 / 128 / 175 |      168 / 56 / 151 |
+| Initial · publication                      |     194 / 134 / 184 |      176 / 62 / 182 |     200 / 134 / 187 |      176 / 62 / 144 |
+| Unchanged · scan                           |     162 / 224 / 166 |     138 / 224 / 173 |     138 / 152 / 189 |     138 / 152 / 162 |
+| Unchanged · planning and preparation       |         58 / 5 / 26 |         58 / 5 / 37 |         58 / 5 / 30 |         58 / 5 / 27 |
+| One edit · scan                            |     164 / 224 / 156 |     138 / 224 / 172 |     138 / 152 / 177 |     139 / 152 / 157 |
+| One edit · planning and preparation        |      416 / 42 / 123 |      414 / 42 / 141 |      414 / 42 / 144 |      416 / 42 / 119 |
+| One edit · validation                      |     188 / 128 / 175 |      168 / 56 / 178 |     192 / 128 / 169 |      170 / 56 / 168 |
+| One edit · publication                     |     373 / 145 / 178 |      353 / 73 / 202 |     377 / 145 / 190 |      355 / 73 / 186 |
+| Move and delete · scan                     |     164 / 224 / 151 |     139 / 224 / 192 |     138 / 152 / 185 |     138 / 152 / 141 |
+| Move and delete · planning and preparation | 1,268 / 873 / 1,982 | 1,259 / 873 / 2,081 | 1,264 / 873 / 3,243 | 1,264 / 873 / 1,616 |
+| Move and delete · validation               |     300 / 224 / 349 |     291 / 107 / 340 |     304 / 224 / 931 |     289 / 107 / 274 |
+| Move and delete · repair checkpoints       |   1,272 / 207 / 397 |   1,192 / 191 / 434 |   1,264 / 207 / 494 |   1,184 / 191 / 311 |
+| Move and delete · publication              |     192 / 131 / 195 |      175 / 62 / 197 |     197 / 131 / 725 |      174 / 62 / 163 |
+| Unchanged · cleanup                        |       346 / 55 / 28 |       348 / 55 / 26 |      252 / 31 / 287 |       252 / 31 / 20 |
+
+Entry reuse removed 72 writes from unchanged discovery, including the prior
+work-table index updates. Folder counts removed 72 writes from each
+confirmation of a 24-note inventory. Combining both changes saved work
+during unchanged and changed scans. Unchanged scans complete at planning and
+therefore have no confirmation or publication checkpoints. Cleanup measured
+retirement of the same completed unchanged job. Each repair listed 30 folders
+and fetched one original body from the point of the injected move and deletion
+through publication.
+
+The comparison isolates scanner changes. In a separate run with the daily
+cleanup budget, parent lookup index and synchronization telemetry enabled,
+unchanged discovery used 139 reads and 152 writes in 145 ms. Planning added
+61 reads and five writes in 24 ms. Retirement of that job took three ticks,
+554 reads and 40 writes in 88 ms, including budget accounting. The repair
+still used 30 folder listings and one body download. Run the
+`pcloud-scan-compact.test.ts` Worker test with `VAULT_AGENT_SCAN_METRICS=1`
+to repeat the integrated measurement.
+
+Each folder remains one fenced checkpoint. The confirmation count combines
+its note proofs into one committed field. Batching several provider folder
+listings into one fenced checkpoint would increase the amount of work retried
+after failure and was outside the measured variants. Each individual folder
+already has its own 4 MiB response budget.
+
 ### Change detection
 
 Scheduled pCloud scans check the account cursor by default. A complete folder
-observation establishes the baseline. A
-bounded page of existing-note edits can use selective reconciliation on an
+observation establishes the baseline. A bounded page of verified note changes can use selective reconciliation on an
 extended store. The Worker falls back to complete observation if it cannot
 verify membership, source versions, link evidence or event coverage.
 [pCloud change detection](pcloud-diff.md)
@@ -178,13 +262,15 @@ rebuild. Initial builds expose no partial index.
 
 ### Remaining work
 
-Updates that change membership or link resolution evidence still use staged
-rebuilds. Targeted reconciliation for additions, deletions and subtree changes
-requires more evidence from the provider feed.
+The [selective event path](pcloud-selective-events.md) can verify small
+additions, replacements and deletions. Subtree changes and ambiguous moves
+still need full observations. Membership changes discovered by a full scan
+and changes affecting link resolution still require staged rebuilds.
 
 Use small synthetic fixtures to verify build, search, updates, moves, deletion,
 rebuild and restart behavior, including transient errors, execution budgets
-and storage exhaustion. The large synthetic and hosted benchmarks are deferred.
+and storage exhaustion. The [local 10,000-chunk trial](pcloud-scale-validation.md)
+passed. The hosted 50,000-chunk benchmark remains pending.
 
 ### Synthetic ingestion measurements (#104–#106)
 
@@ -239,3 +325,11 @@ repeat the measurement, run the following from the repository root.
 ```sh
 VAULT_AGENT_MEASURE_PCLOUD=1 npm run test --prefix packages/cloudflare -- test/pcloud-large-note.test.ts --reporter=default --silent=false
 ```
+
+### Reproducible scale validation
+
+The optional [scale harness and hosted runbook](pcloud-scale-validation.md)
+cover actual chunk counts, publication, restart, search latency, source edits,
+and rebuild. The local harness simulates service behavior and records
+local timing and operation counts. The hosted run measures Cloudflare CPU,
+storage, and service usage.

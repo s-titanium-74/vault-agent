@@ -22,7 +22,8 @@ import {
 export interface PCloudOptions {
   vaultId: string;
   region: "us" | "eu";
-  folderId: string;
+  folderId?: string;
+  folderPath?: string;
   accessToken: string;
   includes: readonly string[];
   excludes?: readonly string[];
@@ -31,6 +32,13 @@ export interface PCloudOptions {
   writesEnabled?: boolean;
   fetch?: typeof fetch;
 }
+export function validatePCloudFolderPath(path: string): string {
+  if (typeof path !== "string" || !path.startsWith("/") || path.length > 512)
+    throw new SourceError("INVALID_PATH");
+  canonicalSourcePath(path.slice(1));
+  return path;
+}
+
 export interface PCloudObservation<K extends SourceEntry["kind"] = "note"> {
   path: string;
   kind: K;
@@ -39,6 +47,22 @@ export interface PCloudObservation<K extends SourceEntry["kind"] = "note"> {
   /** Provider evidence, deliberately distinct from the verified body digest. */
   version: string;
 }
+/** Compare durable provider evidence before reusing a planned note or body. */
+export function matchesPCloudObservation(
+  expected: PCloudObservation<SourceEntry["kind"]>,
+  actual: PCloudObservation<SourceEntry["kind"]> | null | undefined,
+): boolean {
+  return (
+    actual !== null &&
+    actual !== undefined &&
+    actual.path === expected.path &&
+    actual.kind === expected.kind &&
+    actual.version === expected.version &&
+    actual.size === expected.size &&
+    actual.updated === expected.updated
+  );
+}
+
 export interface PCloudFolder {
   id: string;
   path: string;
@@ -53,51 +77,98 @@ export interface PCloudDiffModification {
   version: string;
 }
 
-/** Match ordered events to published observations without allowing membership changes. */
-export function matchPCloudDiffModifications(
-  modifications: readonly PCloudDiffModification[],
-  published: ReadonlyMap<string, { path: string; version: string }>,
-): Omit<PCloudObservation, "kind">[] | null {
-  const owners = new Map<string, { path: string; parentId: string }>();
-  const paths = new Set<string>();
-  for (const [fileId, { path, version }] of published) {
-    let marker: unknown;
-    try {
-      marker = JSON.parse(version);
-    } catch {
-      return null;
-    }
-    if (
-      !Array.isArray(marker) ||
-      marker.length !== 5 ||
-      marker[0] !== fileId ||
-      typeof marker[4] !== "string" ||
-      paths.has(path)
-    )
-      return null;
-    owners.set(fileId, { path, parentId: marker[4] });
-    paths.add(path);
-  }
-  const entries = new Map<string, Omit<PCloudObservation, "kind">>();
-  for (const {
-    fileId,
-    parentId,
-    name,
-    size,
-    updated,
-    version,
-  } of modifications) {
-    const owner = owners.get(fileId);
-    if (
-      !owner ||
-      owner.parentId !== parentId ||
-      owner.path.split("/").at(-1) !== name
-    )
-      return null;
-    entries.set(owner.path, { path: owner.path, size, updated, version });
-  }
-  return [...entries.values()];
+export type PCloudDiffEvent = {
+  fileId: string;
+  parentId: string;
+  name: string;
+} & (
+  | { action: "delete" }
+  | (PCloudDiffModification & { action: "create" | "modify" })
+);
+
+export type PCloudDiffChange =
+  | { path: string; parentId: string; removedId: string; current?: undefined }
+  | {
+      path: string;
+      parentId: string;
+      removedId?: string;
+      current: PCloudDiffModification;
+      addition?: true;
+    };
+
+export function pcloudEventParent(path: string) {
+  return path.slice(0, Math.max(0, path.lastIndexOf("/")));
 }
+
+/** Validate every event before reducing a complete page to its final changes. */
+export function planPCloudDiffEvents(
+  events: readonly PCloudDiffEvent[],
+  published: ReadonlyMap<string, { path: string; version: string }>,
+  parents: ReadonlyMap<string, string>,
+  rootId: string,
+  allowed: (path: string) => boolean,
+): PCloudDiffChange[] | null {
+  const locations = new Map<string, { parentId: string; name: string }>();
+  const changes = new Map<string, PCloudDiffChange>();
+  for (const event of events) {
+    const { fileId, parentId, name, action } = event;
+    const earlier = locations.get(fileId);
+    if (earlier && (earlier.parentId !== parentId || earlier.name !== name))
+      return null;
+    locations.set(fileId, event);
+    const old = published.get(fileId);
+    if (!old && rootId !== "0" && parentId === "0") continue;
+    const parent = parentId === rootId ? "" : parents.get(parentId);
+    if (!old && parent === undefined) return null;
+    const path = old?.path ?? (parent ? parent + "/" + name : name);
+    if (old) {
+      let marker: unknown;
+      try {
+        marker = JSON.parse(old.version);
+      } catch {
+        return null;
+      }
+      if (
+        !Array.isArray(marker) ||
+        marker.length !== 5 ||
+        marker[0] !== fileId ||
+        marker[4] !== parentId ||
+        path.split("/").at(-1) !== name
+      )
+        return null;
+    }
+    if (!allowed(path)) {
+      if (old) return null;
+      continue;
+    }
+    if (uploadKind(path) !== "note") return null;
+    const existing = changes.get(path);
+    if (action === "delete") {
+      if (!old || (existing && existing.current?.fileId !== fileId))
+        return null;
+      changes.set(path, { path, parentId, removedId: fileId });
+    } else if (action === "create") {
+      if (old || existing?.current) return null;
+      changes.set(path, {
+        path,
+        parentId,
+        current: event,
+        removedId: existing?.removedId,
+        ...(!existing ? { addition: true as const } : {}),
+      });
+    } else {
+      if (existing) {
+        if (existing.current?.fileId !== fileId) return null;
+        changes.set(path, { ...existing, current: event });
+      } else {
+        if (!old) return null;
+        changes.set(path, { path, parentId, current: event });
+      }
+    }
+  }
+  return [...changes.values()];
+}
+
 type Metadata = Record<string, unknown>;
 export const PCLOUD_MAX_NOTE_BYTES = 2 * 1024 * 1024;
 export const PCLOUD_READ_BATCH_SIZE = 4;
@@ -186,7 +257,8 @@ export class PCloudSource implements VaultSource {
     if (
       !options.includes.length ||
       !["us", "eu"].includes(options.region) ||
-      !/^\d+$/.test(options.folderId) ||
+      (options.folderId === undefined && options.folderPath === undefined) ||
+      (options.folderId !== undefined && !/^\d+$/.test(options.folderId)) ||
       !options.accessToken ||
       (options.maxNotes !== undefined &&
         (!Number.isSafeInteger(options.maxNotes) || options.maxNotes < 1)) ||
@@ -196,6 +268,8 @@ export class PCloudSource implements VaultSource {
           options.timeoutMs > 120000))
     )
       throw unavailable();
+    if (options.folderPath !== undefined)
+      validatePCloudFolderPath(options.folderPath);
     this.vaultId = options.vaultId;
     this.allowed = sourcePolicy(options.includes, options.excludes);
     this.api =
@@ -270,6 +344,8 @@ export class PCloudSource implements VaultSource {
     );
     if ([1000, 2000, 2094].includes(Number(data.result)))
       throw new SourceError("SOURCE_AUTH_FAILED");
+    if (method === "diff" && Number(data.result) === 2096)
+      throw new SourceError("SOURCE_DIFF_PERMISSION_DENIED");
     if (Number(data.result) === 2003) throw new SourceError("SOURCE_EXCLUDED");
     if (reportTemporaryErrors && Number(data.result) === 4000)
       throw new SourceError("SOURCE_RATE_LIMITED");
@@ -323,6 +399,82 @@ export class PCloudSource implements VaultSource {
       throw unavailable();
     return m;
   }
+  /** Inspect a folder selector without downloading files or altering source state. */
+  async checkConnection(signal?: AbortSignal) {
+    const folderId = await this.operation(signal, (signal) =>
+      this.resolveFolderSelection(signal),
+    );
+    return {
+      region: this.options.region,
+      folderId,
+      ...(this.options.folderPath === undefined
+        ? {}
+        : { folderPath: this.options.folderPath }),
+      includes: [...this.options.includes],
+      excludes: [...(this.options.excludes ?? [])],
+    };
+  }
+
+  private async resolveFolderSelection(signal: AbortSignal) {
+    const path = this.options.folderPath;
+    const data = await this.call(
+      "listfolder",
+      path === undefined ? { folderid: this.rootId } : { path },
+      signal,
+    );
+    const metadata = record(data.metadata);
+    const folderId = id(metadata.folderid);
+    this.folder(metadata, folderId);
+    this.verifyFolderPath(metadata);
+    if (
+      data.truncated ||
+      data.has_more ||
+      metadata.truncated ||
+      metadata.has_more
+    )
+      throw unavailable();
+    if (
+      (path !== undefined &&
+        (metadata.name !== path.split("/").at(-1) || /^0+$/.test(folderId))) ||
+      (this.options.folderId !== undefined &&
+        folderId !== this.options.folderId)
+    )
+      throw new SourceError("SOURCE_REVISION_MISMATCH");
+    return folderId;
+  }
+
+  private folderSelector(
+    folderid: string,
+    relativePath = "",
+  ): Record<string, string> {
+    const root = this.options.folderPath;
+    return root === undefined
+      ? { folderid }
+      : {
+          path: relativePath
+            ? `${root}/${canonicalSourcePath(relativePath)}`
+            : root,
+        };
+  }
+
+  private verifyFolderPath(metadata: Metadata, relativePath = "") {
+    const root = this.options.folderPath;
+    if (root === undefined) return;
+    const expected = relativePath ? `${root}/${relativePath}` : root;
+    if (metadata.path !== expected)
+      throw new SourceError("SOURCE_REVISION_MISMATCH");
+  }
+
+  private async confirmPinnedConnection(signal: AbortSignal) {
+    if (this.options.folderId === undefined) throw unavailable();
+    await this.resolveFolderSelection(signal);
+  }
+
+  private get rootId(): string {
+    if (this.options.folderId === undefined) throw unavailable();
+    return this.options.folderId;
+  }
+
   private observation<K extends SourceEntry["kind"]>(
     m: Metadata,
     path: string,
@@ -365,6 +517,10 @@ export class PCloudSource implements VaultSource {
   /** Read the account change cursor without requesting event payloads. */
   async readDiffHead(signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
+      if (this.options.folderPath !== undefined) {
+        // A diff cursor alone cannot establish that the pinned path still exists.
+        await this.confirmPinnedConnection(signal);
+      }
       const data = await this.call(
         "diff",
         { last: "0" },
@@ -385,14 +541,11 @@ export class PCloudSource implements VaultSource {
     });
   }
 
-  /** Accept a single complete page of owned file modifications through a sampled head. */
-  async readDiffModifications(
-    after: string,
-    head: string,
-    signal?: AbortSignal,
-  ) {
+  /** Accept a single complete page of owned file events through a sampled head. */
+  async readDiffEvents(after: string, head: string, signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
       if (
+        this.options.folderId === undefined ||
         !isPCloudDiffCursor(after) ||
         !isPCloudDiffCursor(head) ||
         BigInt(after) >= BigInt(head)
@@ -415,14 +568,16 @@ export class PCloudSource implements VaultSource {
       )
         throw unavailable();
       let previous = BigInt(after);
-      const files: PCloudDiffModification[] = [];
+      const files: PCloudDiffEvent[] = [];
       for (const value of data.entries as unknown[]) {
         const entry = record(value);
         const cursor = id(entry.diffid);
         if (
           !isPCloudDiffCursor(cursor) ||
           BigInt(cursor) <= previous ||
-          entry.event !== "modifyfile" ||
+          !["createfile", "modifyfile", "deletefile"].includes(
+            String(entry.event),
+          ) ||
           !Number.isFinite(Date.parse(String(entry.time)))
         )
           throw unavailable();
@@ -430,6 +585,9 @@ export class PCloudSource implements VaultSource {
         const file = record(entry.metadata);
         if (
           !ownedUnshared(file) ||
+          file.isfolder !== false ||
+          file.encrypted ||
+          file.isencrypted ||
           Object.hasOwn(file, "deletedfileid") ||
           typeof file.name !== "string" ||
           file.name.includes("/")
@@ -438,6 +596,10 @@ export class PCloudSource implements VaultSource {
         const name = canonicalSourcePath(file.name);
         const fileId = id(file.fileid);
         const parentId = id(file.parentfolderid);
+        if (entry.event === "deletefile") {
+          files.push({ action: "delete", fileId, parentId, name });
+          continue;
+        }
         const { size, updated, version } = this.observation(
           file,
           name,
@@ -445,30 +607,99 @@ export class PCloudSource implements VaultSource {
           "note",
         );
         if (size > PCLOUD_MAX_NOTE_BYTES) throw unavailable();
-        files.push({ fileId, parentId, name, size, updated, version });
+        files.push({
+          action: entry.event === "createfile" ? "create" : "modify",
+          fileId,
+          parentId,
+          name,
+          size,
+          updated,
+          version,
+        });
       }
       if (previous !== BigInt(head)) throw unavailable();
       return files;
     });
   }
 
-  /** Confirm a scoped note's version and ownership through the configured root. */
-  async observeOwnedNote(path: string, signal?: AbortSignal) {
-    if (this.check(path) !== "note") throw new SourceError("SOURCE_EXCLUDED");
-    return this.operation(
-      signal,
-      async (signal) =>
-        (await this.locate(path, signal, false, true, true))?.entry ?? null,
-    );
+  /** Identify direct folders through the configured root without entering them. */
+  async readDiffParentPaths(ids: ReadonlySet<string>, signal?: AbortSignal) {
+    const parents = new Map<string, string>();
+    if (!ids.size) return parents;
+    return this.operation(signal, async (signal) => {
+      const root = this.rootId;
+      const data = await this.call(
+        "listfolder",
+        this.folderSelector(root),
+        signal,
+        undefined,
+        true,
+      );
+      const folder = this.folder(data.metadata, root);
+      this.verifyFolderPath(folder);
+      if (
+        data.truncated ||
+        data.has_more ||
+        folder.truncated ||
+        folder.has_more ||
+        !ownedUnshared(folder)
+      )
+        throw unavailable();
+      const names = new Set<string>();
+      for (const value of folder.contents as unknown[]) {
+        const child = record(value);
+        if (
+          typeof child.name !== "string" ||
+          child.name.includes("/") ||
+          names.has(child.name)
+        )
+          throw unavailable();
+        names.add(child.name);
+        if (child.isfolder !== true) continue;
+        const folderId = id(child.folderid);
+        if (!ids.has(folderId)) continue;
+        this.checkChild(child, root, true);
+        if (parents.has(folderId)) throw unavailable();
+        parents.set(folderId, canonicalSourcePath(child.name));
+      }
+      return parents;
+    });
+  }
+
+  /** Recheck a scoped file or its absence in the identified owned parent. */
+  async confirmDiffChange(change: PCloudDiffChange, signal?: AbortSignal) {
+    if (this.check(change.path) !== "note")
+      throw new SourceError("SOURCE_EXCLUDED");
+    return this.operation(signal, async (signal) => {
+      const target = await this.locate(change.path, signal, false, true, true);
+      if (
+        !target ||
+        target.folderId !== change.parentId ||
+        (target.entry?.version ?? null) !== (change.current?.version ?? null)
+      )
+        return false;
+      if (!change.removedId) return true;
+      return (target.folder.contents as unknown[]).every((item) => {
+        const child = record(item);
+        this.checkChild(child, target.folderId);
+        if (child.isfolder === true) return true;
+        return (
+          child.isfolder === false && id(child.fileid) !== change.removedId
+        );
+      });
+    });
   }
   /** Observe one complete direct-child list for a durable indexing scan. */
   async observeFolder(target: PCloudFolder, signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
+      const rootId = this.rootId;
+      if (!target.path && target.id !== rootId)
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
       let data;
       try {
         data = await this.call(
           "listfolder",
-          { folderid: target.id },
+          this.folderSelector(target.id, target.path),
           signal,
           undefined,
           true,
@@ -480,7 +711,14 @@ export class PCloudSource implements VaultSource {
           throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
         throw error;
       }
-      const folder = this.folder(data.metadata, target.id);
+      const metadata = record(data.metadata);
+      if (
+        this.options.folderPath !== undefined &&
+        id(metadata.folderid) !== target.id
+      )
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
+      const folder = this.folder(metadata, target.id);
+      this.verifyFolderPath(folder, target.path);
       if (
         data.truncated ||
         data.has_more ||
@@ -497,6 +735,7 @@ export class PCloudSource implements VaultSource {
       const folders: PCloudFolder[] = [];
       const notes: (PCloudObservation & { fileId: string })[] = [];
       const seen = new Set<string>();
+      const fileIds = new Set<string>();
       for (const value of folder.contents as unknown[]) {
         const child = record(value);
         if (
@@ -533,7 +772,11 @@ export class PCloudSource implements VaultSource {
           const note = this.observation(child, path, target.id, "note");
           if (note.size > PCLOUD_MAX_NOTE_BYTES)
             throw new SourceError("SOURCE_TOO_LARGE");
-          notes.push({ ...note, fileId: id(child.fileid) });
+          const fileId = id(child.fileid);
+          if (fileIds.has(fileId))
+            throw new SourceError("SOURCE_REVISION_MISMATCH");
+          fileIds.add(fileId);
+          notes.push({ ...note, fileId });
         }
       }
       return { folders, notes };
@@ -549,9 +792,11 @@ export class PCloudSource implements VaultSource {
     signal?: AbortSignal,
   ): Promise<PCloudObservation<K>[]> {
     return this.operation(signal, async (signal) => {
+      if (this.options.folderPath !== undefined)
+        await this.confirmPinnedConnection(signal);
       const data = await this.call(
         "listfolder",
-        { folderid: this.options.folderId, recursive: "1" },
+        { folderid: this.rootId, recursive: "1" },
         signal,
       );
       if (data.truncated || data.has_more) throw unavailable();
@@ -596,7 +841,7 @@ export class PCloudSource implements VaultSource {
           }
         }
       };
-      walk(data.metadata, this.options.folderId, "", 0);
+      walk(data.metadata, this.rootId, "", 0);
       return items.sort((a, b) =>
         a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
       );
@@ -629,16 +874,24 @@ export class PCloudSource implements VaultSource {
     const kind = this.check(path);
     const segments = path.split("/");
     if (segments.length > 64) throw new SourceError("SOURCE_EXCLUDED");
-    let folderId = this.options.folderId;
+    let folderId = this.rootId;
     for (let i = 0; i < segments.length; i++) {
+      const parentPath = segments.slice(0, i).join("/");
       const data = await this.call(
         "listfolder",
-        { folderid: folderId },
+        this.folderSelector(folderId, parentPath),
         signal,
         undefined,
         reportTemporaryErrors,
       );
-      const folder = this.folder(data.metadata, folderId);
+      const metadata = record(data.metadata);
+      if (
+        this.options.folderPath !== undefined &&
+        id(metadata.folderid) !== folderId
+      )
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
+      const folder = this.folder(metadata, folderId);
+      this.verifyFolderPath(folder, parentPath);
       if (
         data.truncated ||
         data.has_more ||
@@ -774,11 +1027,7 @@ export class PCloudSource implements VaultSource {
         signal,
         reportTemporaryErrors,
       );
-      if (
-        !before ||
-        before.kind !== entry.kind ||
-        before.version !== entry.version
-      )
+      if (!matchesPCloudObservation(entry, before))
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       const bytes = await this.downloadObserved(
         entry,
@@ -790,7 +1039,10 @@ export class PCloudSource implements VaultSource {
         signal,
         reportTemporaryErrors,
       );
-      if (bytes.length !== entry.size || after?.version !== entry.version)
+      if (
+        bytes.length !== entry.size ||
+        !matchesPCloudObservation(entry, after)
+      )
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       return this.verifiedBody(entry, bytes);
     });
@@ -824,10 +1076,7 @@ export class PCloudSource implements VaultSource {
           false,
           true,
         );
-        if (
-          located?.entry?.version !== first.version ||
-          located.entry.size !== first.size
-        )
+        if (!located || !matchesPCloudObservation(first, located.entry))
           throw new SourceError("SOURCE_REVISION_MISMATCH");
         for (const entry of entries.slice(1)) {
           const child = this.pathChild(
@@ -843,10 +1092,7 @@ export class PCloudSource implements VaultSource {
             located.folderId,
             "note",
           );
-          if (
-            observed.version !== entry.version ||
-            observed.size !== entry.size
-          )
+          if (!matchesPCloudObservation(entry, observed))
             throw new SourceError("SOURCE_REVISION_MISMATCH");
         }
       };

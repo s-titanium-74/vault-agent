@@ -26,6 +26,14 @@ CREATE TABLE IF NOT EXISTS pcloud_diff_baseline (
   captured_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pcloud_diff_retry (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  scope TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  retry_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS notes (
   note_id TEXT PRIMARY KEY,
   path TEXT NOT NULL,
