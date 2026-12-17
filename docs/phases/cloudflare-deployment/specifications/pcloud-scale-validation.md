@@ -59,3 +59,29 @@ latency, billing, and provider quotas require a hosted run.
    Keep workspace and provider identifiers, tokens, and raw logs out of
    the results. Use the dedicated resource metrics to avoid counts from
    unrelated account activity.
+
+## Local 10,000-chunk result
+
+The preliminary Miniflare run passed with 100 synthetic notes and 10,000
+indexed chunks. It resumed the initial build across a runtime restart.
+After the edit, rename, and delete, the active index had 9,900 chunks and
+the renamed and deleted note IDs were revoked. Forced rebuild verified that
+the previous publication remained readable during replacement.
+
+| Operation                                        | Wall time | Active chunks per minute | D1 rows read | D1 rows written | Peak sampled local D1 bytes | AI inputs | Vector upserts |
+| ------------------------------------------------ | --------: | -----------------------: | -----------: | --------------: | --------------------------: | --------: | -------------: |
+| Initial build with restart                       |   386.9 s |                    1,551 |      290,339 |         183,929 |                 156,147,712 |    10,000 |         10,000 |
+| Edit, rename, delete through semantic visibility |   246.6 s |                    2,408 |      402,945 |         152,698 |                 268,996,608 |         2 |          9,900 |
+| Forced rebuild                                   |   244.7 s |                    2,428 |      519,262 |         152,396 |                 381,882,368 |         1 |          9,900 |
+
+| Search mode | Client p95 (20 requests) | D1 rows read (20 requests) |
+| ----------- | -----------------------: | -------------------------: |
+| Lexical     |                  84.1 ms |                  3,208,120 |
+| Embedding   |                  96.6 ms |                  2,608,620 |
+| Hybrid      |                 166.0 ms |                  5,408,760 |
+
+The Vectorize query counts and dimensions from this run are omitted because
+the measurement excluded typed arrays. The simulated vector store contributes
+to local D1 file size. Storage measurements include retained generations, and
+throughput for the edit uses the resulting active corpus size. Hosted CPU,
+provider usage, and the 50,000-chunk target remain to be measured.

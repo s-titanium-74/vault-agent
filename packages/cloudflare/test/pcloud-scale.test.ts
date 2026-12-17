@@ -225,11 +225,17 @@ it.skipIf(!target)(
         true,
       );
       expect(await count()).toBe(chunks);
+      expect(totals.vectorUpserts).toBe(chunks);
+      expect(totals.vectorQueries).toBeGreaterThanOrEqual(chunks);
+      expect(totals.vectorQueryDimensions).toBe(totals.vectorQueries! * 1024);
       summarize("initial-build-with-restart", chunks);
       for (const mode of ["lexical", "embedding", "hybrid"]) {
         begin();
         for (let n = 0; n < 20; n++)
           expect((await search(mode)).results.length).toBeGreaterThan(0);
+        const expectedQueries = mode === "lexical" ? 0 : 20;
+        expect(totals.vectorQueries).toBe(expectedQueries);
+        expect(totals.vectorQueryDimensions).toBe(expectedQueries * 1024);
         summarize(mode);
       }
 
