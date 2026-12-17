@@ -1,12 +1,19 @@
 import { pcloudSource } from "./source.js";
 import {
   capturePCloudCursor,
+  freshPCloudDiffBaseline,
   probePCloudCursor,
   schedulePCloudDiffRetry,
   type PCloudDiffBaseline,
   type PCloudDiffFailure,
   type PCloudDiffRetry,
 } from "../portable/pcloud-diff.js";
+import {
+  pcloudEventParent,
+  planPCloudDiffEvents,
+  type PCloudSource,
+} from "../portable/pcloud.js";
+import { sourcePolicy, SourceError } from "../portable/source-policy.js";
 import { contentRevision } from "../portable/identifiers.js";
 import {
   mutationSequence,
@@ -55,6 +62,82 @@ export interface LocalIndexUpdateOptions {
   publishStagedIndex?: () => void;
   pcloudPoll?: boolean;
 }
+async function advanceOutsidePCloudCursor(
+  store: IndexStore,
+  remote: PCloudSource,
+  config: Config,
+  prior: PCloudDiffBaseline,
+  head: string,
+  sequence: number,
+  priorManifest: string,
+  deadline: number,
+) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return false;
+  const signal = AbortSignal.timeout(remaining);
+  const db = store.getDb();
+  const pcloud = config.vault.pcloud!;
+  try {
+    const events = await remote.readDiffEvents(prior.cursor, head, signal);
+    const published = new Map<string, { path: string; version: string }>();
+    const parents = new Map<string, string>();
+    const knownFile = db.prepare(
+      `SELECT path,version FROM pcloud_observations
+       WHERE CASE WHEN json_valid(version) THEN json_extract(version,'$[0]') END=? LIMIT 2`,
+    );
+    const knownParent = db.prepare(
+      `SELECT path FROM pcloud_observations
+       WHERE CASE WHEN json_valid(version) THEN json_extract(version,'$[4]') END=? LIMIT 1`,
+    );
+    for (const id of new Set(events.map((event) => event.fileId))) {
+      const matches = knownFile.all(id) as { path: string; version: string }[];
+      if (matches.length > 1) return false;
+      if (matches[0]) published.set(id, matches[0]);
+    }
+    const unknownParents = new Set<string>();
+    for (const id of new Set(events.map((event) => event.parentId))) {
+      if (id === "0" || id === pcloud.folder_id) continue;
+      const match = knownParent.get(id) as { path: string } | undefined;
+      if (match) parents.set(id, pcloudEventParent(match.path));
+      else unknownParents.add(id);
+    }
+    for (const [id, path] of await remote.readDiffParentPaths(
+      unknownParents,
+      signal,
+    ))
+      parents.set(id, path);
+    const plan = planPCloudDiffEvents(
+      events,
+      published,
+      parents,
+      pcloud.folder_id,
+      sourcePolicy(pcloud.includes, config.vault.exclude),
+    );
+    if (
+      plan?.length !== 0 ||
+      (await remote.readDiffHead(signal)) !== head ||
+      Date.now() >= deadline ||
+      !freshPCloudDiffBaseline(prior)
+    )
+      return false;
+    return withMutationPublication(
+      store.getDbPath(),
+      sequence,
+      () =>
+        JSON.stringify(store.getManifest()) === priorManifest &&
+        db
+          .prepare(
+            "UPDATE pcloud_diff_baseline SET cursor=? WHERE id=1 AND cursor=? AND scope=? AND captured_at=?",
+          )
+          .run(head, prior.cursor, prior.scope, prior.captured_at).changes ===
+          1,
+    );
+  } catch (error) {
+    if (!(error instanceof SourceError)) throw error;
+    return false;
+  }
+}
+
 /** Runtime adapter: asynchronous preparation, then one synchronous SQLite publication. */
 export async function updateLocalIndex(
   store: IndexStore,
@@ -100,14 +183,30 @@ export async function updateLocalIndex(
           "SELECT cursor,scope,captured_at FROM pcloud_diff_baseline WHERE id=1",
         )
         .get() as PCloudDiffBaseline | undefined;
+      const deadline = Date.now() + 15000;
       const probe = await probePCloudCursor(
         previous ?? null,
         () => scope(mutationSequence(store.getDbPath())),
         readHead,
-        Date.now() + 15000,
+        deadline,
         retry,
       );
-      if (probe.result !== "changed")
+      if (
+        probe.result !== "changed" ||
+        (previous &&
+          probe.nextHead &&
+          previous.scope === captureScope &&
+          (await advanceOutsidePCloudCursor(
+            store,
+            remote,
+            config,
+            previous,
+            probe.nextHead,
+            sourceSequence,
+            priorSignature,
+            deadline,
+          )))
+      )
         return {
           mode: "incremental",
           notesIndexed: 0,

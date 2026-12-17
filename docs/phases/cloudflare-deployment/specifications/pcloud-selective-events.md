@@ -1,36 +1,74 @@
-# Selective pCloud reconciliation (#100)
+# Selective pCloud reconciliation (#100, #119)
 
-A Cron probe with cursor checks enabled can use the diff feed for small edits to existing
-Markdown notes in an extended pCloud index with a complete FTS row lookup. The
-previous full observation must still be fresh and must match the current vault,
-policy, credential and mutation epoch. Explicit index commands and stores
-without compatible incremental publication use a complete observation.
+A Cron probe can use a complete account diff page when the last full observation
+is fresh and matches the current vault, policy, credential and mutation epoch.
+Explicit index commands and SQLite use a complete folder observation for
+in-scope changes. Workers use the existing in-place publication budget when
+the active pCloud index has a complete FTS row lookup.
 
-Request one bounded page of events after the stored cursor. It must advance to
-the head sampled by the probe, contain ordered event IDs, and end at that head.
-The provider can coalesce events, so event IDs can have gaps. A page that fills
-the limit, rewinds, has an uncertain shape, or fails to account for the sampled
-head falls back to a complete observation. [Diff API](https://docs.pcloud.com/methods/general/diff.html)
+## Complete pages and batching
 
-Admit at most four modified file IDs and require every event to be a
-`modifyfile` for an owned, unshared file. Match the file ID to exactly one
-published note and require the file name and parent ID to stay the same.
-Reject atomic replacement markers and any unrecognized, membership-changing,
-folder, or share event. Intermediate event names and parent IDs must also match
-the published observation. [Event types](https://docs.pcloud.com/structures/event.html)
-[Provider metadata fields](https://docs.pcloud.com/structures/metadata.html)
+Request one bounded page after the stored cursor. Require strictly increasing
+event IDs, a returned cursor equal to the sampled head, and a final event at
+that head. Event IDs may have gaps. A full page, partial response, unexpected
+event or rewind requires complete reconciliation. The page and affected files
+remain subject to the existing size and count budgets.
+[pCloud diff API](https://docs.pcloud.com/methods/general/diff.html)
 
-Durably stage only the latest observed version of each changed note. Re-read
-its metadata by traversing its path from the configured root and require the
-file and each traversed folder to remain owned and unshared. Confirmation also
-checks that the account head, source policy and mutation epoch still agree.
-An inconclusive observation or an incompatible content delta leads to full
-reconciliation. Selective processing does not delete sources or change index
-membership.
+For a compatible Workers store, the first detected advance starts a
+120-second window tied to the current baseline. Later edits do not reset the
+window. A restart preserves the opening time. At expiry, classify the page
+through the newly sampled head and collapse repeated edits by file ID. A
+manual sync, active job, or due 24-hour verification proceeds independently
+of that window. SQLite uses the same event classification for changes it can
+prove are outside the vault.
 
-Publish the new cursor and lexical delta in the same fenced D1 transaction.
-Retain the original full observation's timestamp when advancing its cursor
-through selective jobs, so continuous edits cannot postpone the periodic
-full scan. A failed or interrupted selective attempt leaves the previous
-publication and cursor in place. Files and folder locators in event payloads
-stay transient, apart from the admitted path and version needed by the job.
+## Classifying events
+
+Accept owned, unshared file events with valid identifiers, names and parent
+IDs. Match known files to their published parent and path for every event.
+A mismatched identity, movement across paths or parents, unknown parent,
+folder or share event, or unsupported combination selects a complete
+observation. [pCloud event types](https://docs.pcloud.com/structures/event.html)
+
+An unknown file directly under the account root is outside a configured
+non-root vault. A file in a parent whose current location is independently
+known can also be excluded when the source policy rules out its full path.
+For previously unseen parent IDs, one complete listing of the configured root
+can verify its direct children, including empty directories. No listing of
+folders beyond the vault root is needed. An unknown file ID alone supplies no scope evidence. Account-root proof
+requires every event for that ID to remain there. Known indexed identities
+can never be skipped using outside evidence. A page of exclusively outside
+events may advance only the cursor, with the original full observation time
+and current publication preserved.
+
+Only plain Markdown note changes are eligible for selective publication.
+Verify an addition against an independently observed parent and existing
+membership. Confirm replacement only when the page contains an explicit
+deletion and subsequent creation at the same path and parent, the prior file
+ID is absent, and the current identity and version match the new file.
+Ambiguous rename replacement markers require complete observation. Verify deletion by matching the event to
+the exact published note, traversing from the configured root to the same
+owned, unshared parent, and obtaining a complete listing in which both the
+name and original file ID are absent. A same-name object of any kind,
+reappearance of the ID, or unconfirmed parent requires complete observation.
+[pCloud folder listing](https://docs.pcloud.com/methods/folder/listfolder.html)
+
+## Publication
+
+Before publishing, repeat in-scope file or absence checks and verify the
+sampled account head, source policy, mutation epoch and baseline. Recheck
+the active store and publication epoch in the fenced write. Publish source,
+note, chunk, lexical and semantic bookkeeping together with the cursor.
+Membership adjustments use the bounded delta only when unchanged notes'
+link resolutions cannot be affected. If a removed or added path or name
+could affect another note, or if an incoming note's links need resolution,
+the complete observation resolves links against final membership.
+
+Cursor-only updates are conditional on the same baseline, scope and active
+publication. Neither cursor-only updates nor selective publication extend
+the 24-hour full-verification deadline. Interrupted or failed publication
+leaves the previous cursor and index intact. Event payloads are transient.
+Persist only baseline metadata and the scoped paths, identities and versions
+needed to validate admitted work. Do not record out-of-scope file IDs, paths,
+event bodies, credentials or provider responses in logs or job status.

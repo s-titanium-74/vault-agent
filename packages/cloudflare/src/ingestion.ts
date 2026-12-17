@@ -4,6 +4,7 @@ import {
   readPCloudEntries,
   readPCloudEntry,
 } from "./source.js";
+import { mutationEpoch } from "./mutation-state.js";
 import { assertPCloudScanComplete, scanPCloudFolder } from "./pcloud-scan.js";
 import {
   nextStagedPCloudChange,
@@ -424,24 +425,28 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
       before.snapshot &&
       before.epoch !== null
     ) {
-      const plan = await planSelectivePCloudDiff(
+      const fence = {
+        store: before.store,
+        job: before.job,
+        snapshot: before.snapshot,
+        epoch: before.epoch,
+      };
+      const outcome = await planSelectivePCloudDiff(
         env,
-        {
-          store: before.store,
-          policy,
-          nextHead: result.nextHead,
-        },
+        fence,
+        policy,
+        result.nextHead,
         deadline,
       );
-      if (plan)
+      if (outcome?.kind === "wait") return { ...summary, result: "deferred" };
+      if (outcome?.kind === "outside")
+        return { ...summary, result: "unchanged" };
+      if (outcome?.kind === "selective")
         return {
           ...summary,
           selective: {
-            plan,
-            job: before.job,
-            store: before.store,
-            snapshot: before.snapshot,
-            epoch: before.epoch,
+            plan: outcome.plan,
+            ...fence,
             policy,
           },
         };
@@ -1415,6 +1420,7 @@ async function step(
           d.manifest,
           !!d.semantic,
           d.pcloudDeltaPaths,
+          d.pcloudSelective?.changes,
         );
   const captureDiff = async () => {
     const capture = await capturePCloudDiffBaseline(
@@ -1539,11 +1545,14 @@ async function step(
   }
   if (job.state === "pcloud_selective") {
     const plan = d.pcloudSelective;
-    if (!plan || !pcloudDiffEnabled(env)) {
+    if (!plan?.changes || !pcloudDiffEnabled(env)) {
       await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
-    d.pcloudDeltaPaths = plan.entries.map(({ path }) => path);
+    const current = plan.changes.flatMap(({ path, current }) =>
+      current ? [{ path, ...current }] : [],
+    );
+    d.pcloudDeltaPaths = plan.changes.map(({ path }) => path);
     d.pcloudDiffBaseline = plan.baseline;
     d.signature = await core.contentRevision(
       JSON.stringify([
@@ -1556,12 +1565,16 @@ async function step(
     d.updatePath = "incremental";
     d.manifest.embeddingModel = plan.manifest.embeddingModel;
     d.manifest.embeddingDimension = plan.manifest.embeddingDimension;
-    d.filesAccepted = plan.total;
-    d.filesProcessed = plan.total - plan.entries.length;
+    d.filesAccepted =
+      plan.total +
+      plan.changes.filter((change) => change.current && change.addition)
+        .length -
+      plan.changes.filter((change) => !change.current).length;
+    d.filesProcessed = d.filesAccepted - current.length;
     d.notesSkipped = d.filesProcessed;
     await save(
       "delta_files",
-      plan.entries.map((entry) =>
+      current.map((entry) =>
         env.DB.prepare(
           "INSERT INTO ingestion_entries(job,path,kind,size,etag,updated,object_version) VALUES(?,?,'note',?,?,?,?)",
         ).bind(
@@ -1576,11 +1589,9 @@ async function step(
     );
     return;
   }
-  if (
-    d.pcloudSelective &&
-    (job.state === "validating" || job.state === "publishing")
-  ) {
+  if (d.pcloudSelective && job.state === "validating") {
     if (
+      !d.pcloudSelective.changes ||
       !(await validateSelectivePCloudDiff(
         env,
         d.pcloudSelective,
@@ -1592,10 +1603,8 @@ async function step(
       await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
       return;
     }
-    if (job.state === "validating") {
-      await save("publishing");
-      return;
-    }
+    await save("publishing");
+    return;
   }
   if (job.state === "applying") {
     const entry = await env.DB.prepare(
@@ -2504,14 +2513,48 @@ async function step(
       "INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN coalesce((SELECT epoch FROM publications WHERE store=?),0)=? AND (SELECT revision FROM deployment WHERE id=1) IS ? THEN 1 ELSE 0 END)",
     ).bind(d.parent, d.parentEpoch, d.parent);
     if (d.incremental) {
+      if (d.pcloudSelective && !d.pcloudSelective.changes) {
+        await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+        return;
+      }
       const delta = await prepareDelta();
       if (!delta.fits && d.pcloudSelective) {
         await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
         return;
       }
       if (!delta.fits) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+      const selectiveGuard: D1PreparedStatement[] = [];
+      if (d.pcloudSelective) {
+        const mutation = await mutationEpoch(env);
+        if (
+          !(await validateSelectivePCloudDiff(
+            env,
+            d.pcloudSelective,
+            d.policy!,
+            Date.now() + 15000,
+            true,
+          ))
+        ) {
+          await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+          return;
+        }
+        selectiveGuard.push(
+          env.DB.prepare(
+            `INSERT OR REPLACE INTO ingestion_guard VALUES(1,CASE WHEN
+           (SELECT epoch FROM r2_mutation_meta WHERE id=1) IS ? AND EXISTS (
+             SELECT 1 FROM pcloud_diff_baseline WHERE id=1 AND cursor=? AND scope=? AND captured_at=?
+           ) THEN 1 ELSE 0 END)`,
+          ).bind(
+            mutation,
+            d.pcloudSelective.previousCursor,
+            d.pcloudSelective.baseline.scope,
+            d.pcloudSelective.baseline.captured_at,
+          ),
+        );
+      }
       await save("complete", [
         guard,
+        ...selectiveGuard,
         ...delta.statements,
         env.DB.prepare(
           "INSERT INTO publications VALUES(?,?,?) ON CONFLICT(store) DO UPDATE SET snapshot=excluded.snapshot,epoch=excluded.epoch",

@@ -50,7 +50,7 @@ and live guidance and attachment reads continue to use their existing paths.
 
 Scheduled pCloud scans check the account cursor by default. A complete folder
 observation establishes the baseline. A
-bounded page of existing-note edits can use selective reconciliation on an
+bounded page of verified note changes can use selective reconciliation on an
 extended store. The Worker falls back to complete observation if it cannot
 verify membership, source versions, link evidence or event coverage.
 [pCloud change detection](pcloud-diff.md)

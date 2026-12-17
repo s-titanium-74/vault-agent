@@ -86,6 +86,92 @@ it("checks the pCloud cursor on scheduled polls by default and preserves it on a
     await rm(dir, { recursive: true, force: true });
   }
 });
+it("rejects selective deletion when the old ID survives a rename or the parent is inconclusive", async () => {
+  const { api, source } = make();
+  const path = "Notes/Apple.md";
+  const original = api.files.get(path)!;
+  const [entry] = await source.observe();
+  const parentId = JSON.parse(entry!.version)[4];
+  const change = { path, parentId, removedId: String(original.fileid) };
+  api.files.set("Notes/Moved.md", original);
+  api.files.delete(path);
+  expect(await source.confirmDiffChange(change)).toBe(false);
+  api.files.delete("Notes/Moved.md");
+  api.set(
+    "Notes/Sibling.md",
+    "# Synthetic sibling that keeps the parent present",
+  );
+  const parents = await source.readDiffParentPaths(new Set([parentId]));
+  expect(parents).toEqual(new Map([[parentId, "Notes"]]));
+  expect(await source.confirmDiffChange(change)).toBe(true);
+  expect(await source.confirmDiffChange({ ...change, parentId: "404" })).toBe(
+    false,
+  );
+  api.partial = true;
+  await expect(source.confirmDiffChange(change)).rejects.toMatchObject({
+    code: "SOURCE_UNAVAILABLE",
+  });
+});
+it("advances only the SQLite cursor for an outside account event", async () => {
+  const { api } = make();
+  vi.stubGlobal("fetch", api.fetch);
+  const config = structuredClone(DEFAULT_CONFIG);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-outside-"));
+  config.index.dir = dir;
+  config.vault.pcloud = {
+    region: "eu",
+    folder_id: "1",
+    access_token: "synthetic-token",
+    includes: ["Notes"],
+    poll_seconds: 300,
+  };
+  const poll = { pcloudPoll: true };
+  try {
+    await indexVault(config, poll);
+    const store = await IndexStore.open(getIndexPath(config));
+    try {
+      const baseline = () =>
+        store
+          .getDb()
+          .prepare("SELECT cursor,captured_at FROM pcloud_diff_baseline")
+          .get();
+      const before = baseline();
+      const manifest = store.getManifest();
+      api.set("Outside.md", "# Synthetic note outside the vault");
+      api.diffPage = (head) => [
+        {
+          diffid: head,
+          event: "createfile",
+          time: "Mon, 02 Nov 2026 00:00:00 +0000",
+          metadata: {
+            fileid: api.files.get("Outside.md")!.fileid,
+            parentfolderid: 0,
+            name: "Outside.md",
+            ismine: true,
+            isshared: false,
+            isfolder: false,
+            size: 33,
+            modified: "Mon, 02 Nov 2026 00:00:00 +0000",
+            hash: "1234",
+          },
+        },
+      ];
+      api.requests.length = 0;
+      expect(await indexVault(config, poll)).toMatchObject({ notesSkipped: 1 });
+      expect(api.requests.map(({ method }) => method)).toEqual([
+        "/diff",
+        "/diff",
+        "/diff",
+      ]);
+      expect(baseline()).toEqual({ ...before, cursor: "2" });
+      expect(store.getManifest()).toEqual(manifest);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 it("persists pCloud permission backoff across scheduled SQLite opens and bypasses it manually", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { api } = make();

@@ -1,10 +1,14 @@
 import {
   isPCloudDiffCursor,
-  matchPCloudDiffModifications,
+  pcloudDiffBatchReady,
+  pcloudEventParent,
+  planPCloudDiffEvents,
   SourceError,
   type IndexManifest,
+  type PCloudDiffChange,
 } from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
+import { mutationEpoch } from "./mutation-state.js";
 import { pcloudDeltaParent } from "./pcloud-delta.js";
 import {
   freshPCloudDiffBaseline,
@@ -17,37 +21,121 @@ import { pcloudSource } from "./source.js";
 
 const MAX_FILES = 4;
 
-export type PCloudSelectiveEntry = {
-  path: string;
-  size: number;
-  updated: string;
-  version: string;
-};
-
-export type PCloudSelectivePlan = {
+type CursorAdvance = {
   previousCursor: string;
   baseline: PCloudDiffBaseline;
-  entries: PCloudSelectiveEntry[];
+};
+
+export type PCloudSelectivePlan = CursorAdvance & {
+  changes: PCloudDiffChange[];
   manifest: IndexManifest;
   total: number;
 };
+
+export type PCloudDiffFence = {
+  store: string;
+  snapshot: string;
+  epoch: number;
+  job: string;
+};
+
+type ProbePlan =
+  | { kind: "wait" }
+  | { kind: "outside" }
+  | { kind: "selective"; plan: PCloudSelectivePlan };
 
 function budget(deadline: number) {
   const remaining = deadline - Date.now();
   return remaining > 0 ? AbortSignal.timeout(remaining) : null;
 }
 
+async function batchReady(env: Env, baseline: PCloudDiffBaseline) {
+  const pending = await env.DB.prepare(
+    "SELECT cursor,scope,captured_at,started_at FROM pcloud_diff_pending WHERE id=1",
+  ).first<{
+    cursor: string;
+    scope: string;
+    captured_at: number;
+    started_at: number;
+  }>();
+  const now = Date.now();
+  if (
+    pending?.cursor === baseline.cursor &&
+    pending.scope === baseline.scope &&
+    pending.captured_at === baseline.captured_at &&
+    pending.started_at <= now
+  )
+    return pcloudDiffBatchReady(pending.started_at, now);
+  await env.DB.prepare(
+    `INSERT INTO pcloud_diff_pending(id,scope,cursor,captured_at,started_at)
+       SELECT 1,?,?,?,? WHERE EXISTS (
+         SELECT 1 FROM pcloud_diff_baseline WHERE id=1 AND scope=? AND cursor=? AND captured_at=?
+       )
+       ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,cursor=excluded.cursor,captured_at=excluded.captured_at,started_at=excluded.started_at
+       WHERE pcloud_diff_pending.scope<>excluded.scope OR pcloud_diff_pending.cursor<>excluded.cursor
+         OR pcloud_diff_pending.captured_at<>excluded.captured_at OR pcloud_diff_pending.started_at>excluded.started_at`,
+  )
+    .bind(
+      baseline.scope,
+      baseline.cursor,
+      baseline.captured_at,
+      now,
+      baseline.scope,
+      baseline.cursor,
+      baseline.captured_at,
+    )
+    .run();
+  return false;
+}
+
+async function publishedEvidence(
+  env: Env,
+  store: string,
+  ids: readonly string[],
+  parentIds: readonly string[],
+) {
+  const published = new Map<string, { path: string; version: string }>();
+  const parents = new Map<string, string>();
+  const observations = await env.DB.batch<{ path: string; version: string }>([
+    ...ids.map((fileId) =>
+      env.DB.prepare(
+        `SELECT o.path,o.object_version AS version FROM source_observations o
+         JOIN sources s ON s.revision=o.revision AND s.path=o.path
+         WHERE o.revision=? AND CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[0]') END=?
+           AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version LIMIT 2`,
+      ).bind(store, fileId),
+    ),
+    ...parentIds.map((parentId) =>
+      env.DB.prepare(
+        `SELECT o.path,o.object_version AS version FROM source_observations o
+         JOIN sources s ON s.revision=o.revision AND s.path=o.path
+         WHERE o.revision=? AND CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[4]') END=?
+           AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version LIMIT 1`,
+      ).bind(store, parentId),
+    ),
+  ]);
+  for (let i = 0; i < ids.length; i++) {
+    const matches = observations[i]!.results;
+    if (matches.length > 1) return null;
+    if (matches[0]) published.set(ids[i]!, matches[0]);
+  }
+  for (let i = 0; i < parentIds.length; i++) {
+    const match = observations[ids.length + i]!.results[0];
+    if (match) parents.set(parentIds[i]!, pcloudEventParent(match.path));
+  }
+  return { published, parents };
+}
+
 export async function planSelectivePCloudDiff(
   env: Env,
-  {
-    store,
-    policy,
-    nextHead,
-  }: { store: string; policy: string; nextHead: string },
+  fence: PCloudDiffFence,
+  policy: string,
+  nextHead: string,
   deadline: number,
-): Promise<PCloudSelectivePlan | null> {
+): Promise<ProbePlan | null> {
   if (!pcloudDiffEnabled(env) || !isPCloudDiffCursor(nextHead)) return null;
   const baseline = await getPCloudDiffBaseline(env);
+  const mutation = await mutationEpoch(env);
   if (
     !baseline ||
     !freshPCloudDiffBaseline(baseline) ||
@@ -57,55 +145,94 @@ export async function planSelectivePCloudDiff(
   )
     return null;
   const settings = config(env);
-  const parent = await pcloudDeltaParent(env, store, settings.semantic);
+  const parent = await pcloudDeltaParent(env, fence.store, settings.semantic);
+  if (parent && !(await batchReady(env, baseline))) return { kind: "wait" };
   const signal = budget(deadline);
-  if (!parent || !signal) return null;
-
-  let modifications;
+  if (!signal) return null;
+  const source = pcloudSource(env);
   try {
-    modifications = await pcloudSource(env).readDiffModifications(
+    const events = await source.readDiffEvents(
       baseline.cursor,
       nextHead,
       signal,
     );
+    const ids = [...new Set(events.map((item) => item.fileId))];
+    const parentIds = [...new Set(events.map((item) => item.parentId))].filter(
+      (id) => id !== env.PCLOUD_FOLDER_ID && id !== "0",
+    );
+    const evidence = await publishedEvidence(env, fence.store, ids, parentIds);
+    if (!evidence) return null;
+    const unknownParents = new Set(
+      parentIds.filter((id) => !evidence.parents.has(id)),
+    );
+    for (const [id, path] of await source.readDiffParentPaths(
+      unknownParents,
+      signal,
+    ))
+      evidence.parents.set(id, path);
+    const changes = planPCloudDiffEvents(
+      events,
+      evidence.published,
+      evidence.parents,
+      env.PCLOUD_FOLDER_ID!,
+      settings.allowed,
+    );
+    if (!changes || changes.length > MAX_FILES) return null;
+    const advance = {
+      previousCursor: baseline.cursor,
+      baseline: { ...baseline, cursor: nextHead },
+    };
+    if (!changes.length) {
+      if (
+        (await source.readDiffHead(signal)) !== nextHead ||
+        Date.now() >= deadline ||
+        !freshPCloudDiffBaseline(baseline) ||
+        baseline.scope !== (await pcloudDiffScope(env, policy))
+      )
+        return null;
+      return (await advanceOutsideCursor(env, fence, advance, mutation))
+        ? { kind: "outside" }
+        : { kind: "wait" };
+    }
+    if (!parent) return null;
+    const plan = { ...advance, changes, ...parent };
+    return (await validateSelectivePCloudDiff(env, plan, policy, deadline))
+      ? { kind: "selective", plan }
+      : null;
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
     return null;
   }
-  const ids = [...new Set(modifications.map((item) => item.fileId))];
-  if (!ids.length || ids.length > MAX_FILES || ids.length > parent.total)
-    return null;
+}
 
-  const published = new Map<string, { path: string; version: string }>();
-  const observations = await env.DB.batch<{ path: string; version: string }>(
-    ids.map((fileId) =>
-      env.DB.prepare(
-        `SELECT o.path,o.object_version AS version FROM source_observations o
-       JOIN sources s ON s.revision=o.revision AND s.path=o.path
-       WHERE o.revision=? AND CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[0]') END=?
-         AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version LIMIT 2`,
-      ).bind(store, fileId),
-    ),
-  );
-  for (let i = 0; i < ids.length; i++) {
-    const matches = observations[i]?.results;
-    const match = matches?.[0];
-    if (!match || matches.length !== 1 || !settings.allowed(match.path))
-      return null;
-    published.set(ids[i]!, match);
-  }
-
-  const entries = matchPCloudDiffModifications(modifications, published);
-  if (!entries) return null;
-  const plan = {
-    previousCursor: baseline.cursor,
-    baseline: { ...baseline, cursor: nextHead },
-    entries,
-    ...parent,
-  };
-  return (await validateSelectivePCloudDiff(env, plan, policy, deadline))
-    ? plan
-    : null;
+async function advanceOutsideCursor(
+  env: Env,
+  fence: PCloudDiffFence,
+  { previousCursor, baseline }: CursorAdvance,
+  mutation: number | null,
+) {
+  const result = await env.DB.prepare(
+    `UPDATE pcloud_diff_baseline SET cursor=?
+     WHERE id=1 AND cursor=? AND scope=? AND captured_at=?
+     AND EXISTS (SELECT 1 FROM ingestion_state s JOIN ingestion_jobs j ON j.id=s.job
+       JOIN deployment d ON d.id=1 JOIN publications p ON p.store=d.revision
+       WHERE s.id=1 AND j.id=? AND j.state='complete' AND s.error IS NULL
+         AND p.store=? AND p.snapshot=? AND p.epoch=?)
+     AND (SELECT epoch FROM r2_mutation_meta WHERE id=1) IS ?`,
+  )
+    .bind(
+      baseline.cursor,
+      previousCursor,
+      baseline.scope,
+      baseline.captured_at,
+      fence.job,
+      fence.store,
+      fence.snapshot,
+      fence.epoch,
+      mutation,
+    )
+    .run();
+  return result.meta.changes === 1;
 }
 
 export async function validateSelectivePCloudDiff(
@@ -129,10 +256,18 @@ export async function validateSelectivePCloudDiff(
   const signal = budget(deadline);
   if (!signal) return false;
   const source = pcloudSource(env);
-  const confirmed = await Promise.allSettled(
-    plan.entries.map(({ path }) => source.observeOwnedNote(path, signal)),
-  );
-  const propagate = (error: unknown) => {
+  try {
+    const confirmed = await Promise.all(
+      plan.changes.map((change) => source.confirmDiffChange(change, signal)),
+    );
+    return (
+      confirmed.every(Boolean) &&
+      (await source.readDiffHead(signal)) === plan.baseline.cursor &&
+      Date.now() < deadline &&
+      freshPCloudDiffBaseline(baseline) &&
+      baseline.scope === (await pcloudDiffScope(env, policy))
+    );
+  } catch (error) {
     if (
       !(error instanceof SourceError) ||
       (retryTransientErrors &&
@@ -141,27 +276,6 @@ export async function validateSelectivePCloudDiff(
           error.code === "SOURCE_AUTH_FAILED"))
     )
       throw error;
-  };
-  for (const result of confirmed)
-    if (result.status === "rejected") propagate(result.reason);
-  if (
-    !confirmed.every(
-      (result, i) =>
-        result.status === "fulfilled" &&
-        result.value?.version === plan.entries[i]!.version,
-    )
-  )
-    return false;
-  try {
-    if ((await source.readDiffHead(signal)) !== plan.baseline.cursor)
-      return false;
-  } catch (error) {
-    propagate(error);
     return false;
   }
-  return (
-    Date.now() < deadline &&
-    freshPCloudDiffBaseline(baseline) &&
-    baseline.scope === (await pcloudDiffScope(env, policy))
-  );
 }
