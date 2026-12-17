@@ -258,10 +258,12 @@ npx wrangler tail <worker-name> --config <private-config.jsonc> --format json
 ```
 
 Look for `event: "reconciliation"`, `result: "start"` followed by `unchanged`,
-`changed`, `resumed`, `deferred`, or `failed`. Outcomes include only counts,
-elapsed milliseconds and sanitized error codes. `deferred` means the read-only
-page/time budget was exhausted and a durable scan was admitted/resumed; it is
-not an unchanged result. Empty cache deletion is skipped, but eligible retention
+`changed`, `resumed`, `deferred`, or `failed`. Inspect `sync.reason` and `sync.result` to distinguish
+a change awaiting confirmation, a provider retry, and a resumed job. The
+`writes` breakdown reports D1 rows by phase. The `verification` and
+`cleanupBudget` fields include the provenance of timing and usage values.
+[Reading the synchronization logs](phases/cloudflare-deployment/specifications/idle-reconciliation.md)
+explains the fields and their limitations. Empty cache deletion is skipped, but eligible retention
 and optional semantic catch-up can still write during an unchanged tick.
 
 Set `vars.INDEX_CLEANUP_DAILY_WRITE_BUDGET` in the private Wrangler configuration
@@ -407,11 +409,22 @@ It defaults to the JSON array `["Notes"]` encoded as a string. Set it to the
 desired paths relative to the pCloud folder. The include list limits indexing
 scope. The OAuth token may have broader permissions.
 
+Before upgrading, apply all outstanding D1 migrations through `0024` in
+filename order. Migration `0023` builds an index on existing work records.
+Allow time for this step on large deployments. The cleanup reservation covers
+the extra index write when deleting pending pCloud entries. For an existing
+ID-only publication without a root identity, keep the ID-only configuration
+or start a fresh deployment before enabling path selection.
+
 The Worker checks the account's change cursor by default and periodically runs
 a complete folder scan. Set `vars.PCLOUD_DIFF_ENABLED` to the string `"false"`
-to always reconcile the full folder. After a cursor advance, the Worker can reconcile a
-small set of verified existing-note edits in an extended index. Unavailable
-cursors and other changes trigger a complete folder scan.
+to always reconcile the full folder. A compatible extended index groups changes
+for 120 seconds. Verified edits, additions, replacements and deletions can
+then be applied together. The Worker skips changes proven outside the vault
+and checks the entire vault if membership or link resolution is uncertain.
+After a full scan with a permission error from the diff feed, scheduled polling
+waits six hours. Transient failures use increasing retry intervals. Manual
+sync remains available.
 [pCloud change detection](phases/cloudflare-deployment/specifications/pcloud-diff.md)
 
 Set the pCloud credential and two independent vault access tokens as

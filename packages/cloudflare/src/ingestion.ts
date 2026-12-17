@@ -3192,7 +3192,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
           ] as const)
         : []),
       ["prepared_deltas", 2],
-      ["ingestion_entries", 3],
+      ["ingestion_entries", 4], // Row, primary key, pending and provider ID indexes.
     ] as const) {
       if (
         await deleteCleanupPage(
