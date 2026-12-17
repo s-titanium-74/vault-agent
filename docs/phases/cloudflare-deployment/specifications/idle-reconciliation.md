@@ -105,3 +105,49 @@ checks, including actual Cron and cleanup. A short repeated trial is not a
 24-hour run or a Free/Paid capacity guarantee. Paid 1,000 ms validation remains
 a follow-up conditional on an already available contract; no plan change or
 billing activation is authorized by this issue.
+
+## Scheduled pCloud reconciliation telemetry
+
+The terminal `reconciliation` log includes `sync.reason` and `sync.result`
+from the portable Core contract. Reasons describe why a tick chose an action,
+including unavailable diff access, unchanged head, out-of-scope changes,
+diff application, full verification, deferred work, and a durable resume.
+The result records whether the tick completed, remains in progress, deferred,
+failed, or found no relevant change. The existing top-level `result` remains
+available to log consumers.
+
+`writes` reports D1 rows by phase for emission of the same log, including
+mutation maintenance, old-index cleanup, detection, ingestion, and semantic
+catch-up. `measured` uses D1's statement metadata and includes index writes.
+A failed binding call or missing metadata makes the affected phase
+`unavailable`, since a lost response can hide committed writes.
+The cleanup budget's durable `chargedRows` is `estimated` and includes
+conservative reservations retained after a lost result. Its UTC limit is the
+Worker's maintenance allowance.
+
+The last successful full pCloud verification is persisted in the existing
+ingestion state write for a completed full observation. Selective changes do
+not reset it. The next verification time is an estimate based on the
+24-hour baseline or the diff retry deadline. Before a usable baseline or
+when diff checks are disabled, the estimate can be unavailable. Log-only
+measurements do not add per-tick D1 writes. Output contains aggregate counts,
+fixed codes and times, with no source identifiers, paths, text or payloads.
+
+### Synthetic checks
+
+Run the Cloudflare pCloud and idle-reconciliation tests and inspect the terminal
+tick entries. The pCloud test simulates diff permission denial and recovery,
+and the idle test saturates the cleanup ledger while proving that publication
+continues. A deferred diff probe can report the following fields.
+
+```json
+{
+  "result": "deferred",
+  "sync": { "reason": "diff_unavailable", "result": "deferred" },
+  "writes": { "detection": { "source": "measured", "rows": 0 } },
+  "cleanupBudget": {
+    "dailyLimit": 10000,
+    "chargedRows": { "source": "estimated", "rows": 10000 }
+  }
+}
+```

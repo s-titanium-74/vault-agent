@@ -1,3 +1,4 @@
+import { cronWriteMeter, type CronWrites } from "./cron-write-meter.js";
 import {
   isPCloud,
   pcloudSource,
@@ -174,6 +175,7 @@ type SourceProbe = {
   files: number;
   selective?: SelectiveAdmission;
   diffFailure?: core.PCloudDiffFailure;
+  syncReason?: core.SyncReason;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -398,8 +400,14 @@ async function detectionFence(env: Env) {
 
 async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
   if (isPCloud(env)) {
-    const changed = { result: "changed" as const, pages: 0, files: 0 };
-    if (!pcloudDiffEnabled(env)) return changed;
+    const changed = {
+      result: "changed" as const,
+      pages: 0,
+      files: 0,
+      syncReason: "full_verification" as const,
+    };
+    if (!pcloudDiffEnabled(env))
+      return { ...changed, syncReason: "diff_unavailable" };
     const before = await detectionFence(env);
     if (
       !before?.store ||
@@ -420,6 +428,15 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
       result: result.result,
       pages: result.pages,
       files: result.files,
+      syncReason:
+        result.reason === "permission_denied" ||
+        result.reason === "temporary_failure"
+          ? ("diff_unavailable" as const)
+          : result.result === "unchanged"
+            ? ("no_changes" as const)
+            : result.result === "deferred"
+              ? ("deferred" as const)
+              : ("full_verification" as const),
     };
     if (!result.nextHead && !result.failure && result.result === "changed")
       return summary;
@@ -444,6 +461,7 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
       if (plan)
         return {
           ...summary,
+          syncReason: "apply_diff",
           selective: {
             plan,
             job: before.job,
@@ -829,6 +847,23 @@ export async function commitUpload(env: Env, id: string) {
     ]);
   }
   return jobStatus(env, id);
+}
+
+function recordObservation(env: Env, job: Job, data: Data, publish: boolean) {
+  const verified =
+    isPCloud(env) && job.kind === "scan" && !data.pcloudSelective;
+  const time = Date.now();
+  return env.DB.prepare(
+    `UPDATE ingestion_state SET observed=?,error=NULL
+    ${publish ? ",signature=?" : ""}
+    ${verified ? ",full_verified_at=?" : ""}
+    WHERE id=1 AND job=?`,
+  ).bind(
+    time,
+    ...(publish ? [data.signature] : []),
+    ...(verified ? [time] : []),
+    job.id,
+  );
 }
 
 // Every D1 step mutation and checkpoint shares a transaction with a lease guard.
@@ -1811,11 +1846,7 @@ async function step(
         d.revision = d.parentSnapshot ?? d.parent!;
         d.manifest = parentManifest;
         d.notesSkipped = d.manifest.noteCount;
-        await save("complete", [
-          env.DB.prepare(
-            "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
-          ).bind(Date.now(), job.id),
-        ]);
+        await save("complete", [recordObservation(env, job, d, false)]);
         return;
       }
       if (!d.force && !d.requireEmbeddings && d.parent) {
@@ -1911,11 +1942,7 @@ async function step(
         if (parentManifest) d.manifest = parentManifest;
         d.notesSkipped = d.manifest.noteCount;
       }
-      await save("complete", [
-        env.DB.prepare(
-          "UPDATE ingestion_state SET observed=?,error=NULL WHERE id=1 AND job=?",
-        ).bind(Date.now(), job.id),
-      ]);
+      await save("complete", [recordObservation(env, job, d, false)]);
       return;
     }
     const fallback = await env.DB.prepare(
@@ -2532,9 +2559,7 @@ async function step(
         env.DB.prepare(
           "INSERT INTO publications VALUES(?,?,?) ON CONFLICT(store) DO UPDATE SET snapshot=excluded.snapshot,epoch=excluded.epoch",
         ).bind(d.parent, d.revision, d.parentEpoch! + 1),
-        env.DB.prepare(
-          "UPDATE ingestion_state SET signature=?,observed=?,error=NULL WHERE id=1 AND job=?",
-        ).bind(d.signature, Date.now(), job.id),
+        recordObservation(env, job, d, true),
       ]);
       return;
     }
@@ -2552,14 +2577,81 @@ async function step(
         d.revision,
         d.parentEpoch! + 1,
       ),
-      env.DB.prepare(
-        "UPDATE ingestion_state SET signature=?,observed=?,error=NULL WHERE id=1 AND job=?",
-      ).bind(d.signature, Date.now(), job.id),
+      recordObservation(env, job, d, true),
     ]);
     return;
   }
   throw new CloudError("INVALID_JOB_STATE", 409);
 }
+type CronPhase =
+  | "mutationMaintenance"
+  | "indexCleanup"
+  | "detection"
+  | "ingestion"
+  | "semanticCatchup";
+type VerificationSummary = {
+  lastVerifiedAt:
+    { source: "measured"; time: number } | { source: "unavailable" };
+  nextDueAt: { source: "estimated"; time: number } | { source: "unavailable" };
+};
+type CleanupBudgetSummary = {
+  dailyLimit: number;
+  utcDay?: string;
+  chargedRows:
+    { source: "estimated"; rows: number } | { source: "unavailable" };
+};
+
+async function verificationSummary(env: Env): Promise<VerificationSummary> {
+  const unavailable = { source: "unavailable" } as const;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT full_verified_at,
+       (SELECT captured_at FROM pcloud_diff_baseline WHERE id=1) AS captured_at,
+       (SELECT retry_at FROM pcloud_diff_retry WHERE id=1) AS retry_at
+       FROM ingestion_state WHERE id=1`,
+    ).first<{
+      full_verified_at: number | null;
+      captured_at: number | null;
+      retry_at: number | null;
+    }>();
+    const full = row?.full_verified_at;
+    const next = !pcloudDiffEnabled(env)
+      ? null
+      : (row?.retry_at ??
+        (row?.captured_at
+          ? core.pcloudFullVerificationDue(row.captured_at)
+          : null));
+    return {
+      lastVerifiedAt: full ? { source: "measured", time: full } : unavailable,
+      nextDueAt: next ? { source: "estimated", time: next } : unavailable,
+    };
+  } catch {
+    return { lastVerifiedAt: unavailable, nextDueAt: unavailable };
+  }
+}
+
+async function cleanupBudgetSummary(
+  db: D1Database,
+  limit: number,
+): Promise<CleanupBudgetSummary> {
+  try {
+    const row = await db
+      .prepare(
+        "SELECT date('now') AS utc_day,IIF(day=date('now'),spent,0) AS spent FROM index_cleanup_budget WHERE id=1",
+      )
+      .first<{ utc_day: string; spent: number }>();
+    return {
+      dailyLimit: limit,
+      ...(row ? { utcDay: row.utc_day } : {}),
+      chargedRows: row
+        ? { source: "estimated", rows: row.spent }
+        : { source: "unavailable" },
+    };
+  } catch {
+    return { dailyLimit: limit, chargedRows: { source: "unavailable" } };
+  }
+}
+
 export type ReconciliationLog = {
   event: "reconciliation";
   result: "start" | "unchanged" | "changed" | "resumed" | "deferred" | "failed";
@@ -2569,6 +2661,10 @@ export type ReconciliationLog = {
   errorCode?: string;
   mutationMaintenance?: MutationMaintenanceSummary;
   indexCleanupFailed?: true;
+  sync?: core.SyncObservation;
+  writes?: Partial<Record<CronPhase, CronWrites>>;
+  verification?: VerificationSummary;
+  cleanupBudget?: CleanupBudgetSummary;
 };
 const logCodes = new Set([
   "INDEX_INCOMPATIBLE",
@@ -2599,6 +2695,14 @@ export async function tick(
   log: (entry: ReconciliationLog) => void = (entry) => console.log(entry),
 ) {
   const start = Date.now();
+  const meter = cronWriteMeter(env.DB);
+  env = { ...env, DB: meter.db };
+  const writes: Partial<Record<CronPhase, CronWrites>> = {};
+  let phase: CronPhase = "mutationMaintenance";
+  const enter = (next: CronPhase) => {
+    writes[phase] = meter.collect();
+    phase = next;
+  };
   if (!ingestionEnabled(env)) {
     const maintenance = await maintainMutations(env, start + 2000);
     if (
@@ -2612,15 +2716,18 @@ export async function tick(
         result: maintenance.failed ? "failed" : "resumed",
         elapsedMs: Date.now() - start,
         mutationMaintenance: maintenance,
+        writes: { mutationMaintenance: meter.collect() },
       });
     return;
   }
   log({ event: "reconciliation", result: "start" });
+  let reason: core.SyncReason = "deferred";
   try {
     const { cleanupBudget } = config(env);
     await assertPublishedPCloudIndexRoot(env);
     const deadline = start + 20000;
     const maintenance = await maintainMutations(env, start + 2000);
+    enter("indexCleanup");
     let indexCleanupFailed: true | undefined;
     try {
       const budget = await indexCleanupBudget(env.DB, cleanupBudget);
@@ -2629,6 +2736,7 @@ export async function tick(
     } catch {
       indexCleanupFailed = true;
     }
+    enter("detection");
     // Resume durable work before a read-only probe; uploads must remain autonomous.
     const state = await detectionFence(env);
     const resumed =
@@ -2639,12 +2747,27 @@ export async function tick(
         ? state.job
         : null);
     const probe = resumed
-      ? { result: "resumed" as const, files: 0, pages: 0 }
+      ? {
+          result: "resumed" as const,
+          files: 0,
+          pages: 0,
+          syncReason: "resume" as const,
+        }
       : state?.state === "failed" && state.stop_pcloud_cron && isPCloud(env)
-        ? { result: "deferred" as const, files: 0, pages: 0 }
+        ? {
+            result: "deferred" as const,
+            files: 0,
+            pages: 0,
+            syncReason: "deferred" as const,
+          }
         : await probeSources(env, deadline);
+    reason =
+      probe.syncReason ??
+      (probe.result === "unchanged" ? "no_changes" : "full_verification");
     let failure: string | undefined;
     let waiting: string | undefined;
+    let completed = false;
+    enter("ingestion");
     if (
       probe.result !== "unchanged" &&
       !(isPCloud(env) && probe.result === "deferred")
@@ -2664,14 +2787,17 @@ export async function tick(
           failure = logCode(result.error?.code ?? "");
         else if (result.retryAt !== null)
           waiting = logCode(result.error?.code ?? "");
-        if (
-          ["complete", "failed"].includes(result.state) ||
-          result.error !== null
-        )
-          break;
+        completed = result.state === "complete";
+        if (completed || failure || result.error !== null) break;
       }
     }
+    enter("semanticCatchup");
     if (Date.now() < deadline) await advanceSemantic(env);
+    writes[phase] = meter.collect();
+    const verification = isPCloud(env)
+      ? await verificationSummary(env)
+      : undefined;
+    const cleanupUsage = await cleanupBudgetSummary(env.DB, cleanupBudget);
     log({
       event: "reconciliation",
       ...(indexCleanupFailed ? { indexCleanupFailed } : {}),
@@ -2679,6 +2805,23 @@ export async function tick(
       pages: probe.pages,
       result: failure ? "failed" : waiting ? "deferred" : probe.result,
       elapsedMs: Date.now() - start,
+      sync: {
+        reason,
+        result: failure
+          ? "failed"
+          : waiting
+            ? "deferred"
+            : completed
+              ? "completed"
+              : probe.result === "deferred"
+                ? "deferred"
+                : probe.result === "unchanged"
+                  ? "unchanged"
+                  : "in_progress",
+      },
+      writes,
+      ...(verification ? { verification } : {}),
+      cleanupBudget: cleanupUsage,
       ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||
@@ -2689,16 +2832,20 @@ export async function tick(
     });
   } catch (error) {
     const code = logCode(error instanceof CloudError ? error.code : "");
+    writes[phase] = meter.collect();
     log({
       event: "reconciliation",
       result: "failed",
       elapsedMs: Date.now() - start,
       errorCode: code,
+      sync: { reason, result: "failed" },
+      writes,
     });
     // The platform may log uncaught exceptions: never rethrow raw binding errors.
     throw new CloudError(code, 503);
   }
 }
+
 export async function detectionStatus(env: Env) {
   if (!ingestionEnabled(env)) return null;
   const row = await env.DB.prepare(

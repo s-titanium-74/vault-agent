@@ -46,9 +46,17 @@ export interface PCloudDiffProbe {
   failure?: PCloudDiffFailure;
 }
 
+export function pcloudFullVerificationDue(capturedAt: number) {
+  return capturedAt + day;
+}
+
 export function freshPCloudDiffBaseline(baseline: PCloudDiffBaseline) {
-  const age = Date.now() - baseline.captured_at;
-  return Number.isSafeInteger(baseline.captured_at) && age >= 0 && age < day;
+  const now = Date.now();
+  return (
+    Number.isSafeInteger(baseline.captured_at) &&
+    now >= baseline.captured_at &&
+    now < pcloudFullVerificationDue(baseline.captured_at)
+  );
 }
 
 type ReadHead = (signal?: AbortSignal) => Promise<string>;
