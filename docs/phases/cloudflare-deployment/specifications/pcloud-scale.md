@@ -116,6 +116,15 @@ retirement of the same completed unchanged job. Each repair listed 30 folders
 and fetched one original body from the point of the injected move and deletion
 through publication.
 
+The comparison isolates scanner changes. In a separate run with the daily
+cleanup budget, parent lookup index and synchronization telemetry enabled,
+unchanged discovery used 139 reads and 152 writes in 145 ms. Planning added
+61 reads and five writes in 24 ms. Retirement of that job took three ticks,
+554 reads and 40 writes in 88 ms, including budget accounting. The repair
+still used 30 folder listings and one body download. Run the
+`pcloud-scan-compact.test.ts` Worker test with `VAULT_AGENT_SCAN_METRICS=1`
+to repeat the integrated measurement.
+
 Each folder remains one fenced checkpoint. The confirmation count combines
 its note proofs into one committed field. Batching several provider folder
 listings into one fenced checkpoint would increase the amount of work retried
@@ -125,8 +134,7 @@ already has its own 4 MiB response budget.
 ### Change detection
 
 Scheduled pCloud scans check the account cursor by default. A complete folder
-observation establishes the baseline. A
-bounded page of verified note changes can use selective reconciliation on an
+observation establishes the baseline. A bounded page of verified note changes can use selective reconciliation on an
 extended store. The Worker falls back to complete observation if it cannot
 verify membership, source versions, link evidence or event coverage.
 [pCloud change detection](pcloud-diff.md)
@@ -254,13 +262,15 @@ rebuild. Initial builds expose no partial index.
 
 ### Remaining work
 
-Updates that change membership or link resolution evidence still use staged
-rebuilds. Targeted reconciliation for additions, deletions and subtree changes
-requires more evidence from the provider feed.
+The [selective event path](pcloud-selective-events.md) can verify small
+additions, replacements and deletions. Subtree changes and ambiguous moves
+still need full observations. Membership changes discovered by a full scan
+and changes affecting link resolution still require staged rebuilds.
 
 Use small synthetic fixtures to verify build, search, updates, moves, deletion,
 rebuild and restart behavior, including transient errors, execution budgets
-and storage exhaustion. The large synthetic and hosted benchmarks are deferred.
+and storage exhaustion. The [local 10,000-chunk trial](pcloud-scale-validation.md)
+passed. The hosted 50,000-chunk benchmark remains pending.
 
 ### Synthetic ingestion measurements (#104–#106)
 

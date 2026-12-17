@@ -36,8 +36,9 @@ it("resumes compact folder scans and preserves the previous publication through 
             const meter = measured(env);
             let response;
             if (new URL(request.url).pathname === "/__tick") {
-              await tick(meter.env, () => {});
-              response = Response.json({});
+              const entries = [];
+              await tick(meter.env, (entry) => entries.push(entry));
+              response = Response.json({ data: entries });
             } else {
               response = await worker.fetch(request, meter.env);
             }
@@ -246,13 +247,24 @@ it("resumes compact folder scans and preserves the previous publication through 
         )
         .bind(repair.jobId),
     ]);
-    await request("/__tick", undefined, "unchanged.cleanup");
-    expect(
-      await db
-        .prepare("SELECT id FROM ingestion_jobs WHERE id=?")
-        .bind(unchanged.jobId)
-        .first(),
-    ).toBeNull();
+    const retiredJob = db
+      .prepare("SELECT id FROM ingestion_jobs WHERE id=?")
+      .bind(unchanged.jobId);
+    let cleanupTicks = 0;
+    expect(await retiredJob.first()).not.toBeNull();
+    while (cleanupTicks < 12 && (await retiredJob.first())) {
+      const entries = await request<
+        { result: string; indexCleanupFailed?: true }[]
+      >("/__tick", undefined, "unchanged.cleanup");
+      expect(entries.some((entry) => entry.result === "deferred")).toBe(true);
+      expect(
+        entries.some(
+          (entry) => entry.result === "failed" || entry.indexCleanupFailed,
+        ),
+      ).toBe(false);
+      cleanupTicks++;
+    }
+    expect(await retiredJob.first()).toBeNull();
 
     const orphaned = api.files.values().next().value!;
     api.files.set("Notes/C/Duplicate.md", orphaned);
@@ -266,6 +278,7 @@ it("resumes compact folder scans and preserves the previous publication through 
       console.log(
         JSON.stringify({
           telemetry,
+          cleanupTicks,
           recoveryLists: recoveryRequests.filter(
             ({ method }) => method === "/listfolder",
           ).length,

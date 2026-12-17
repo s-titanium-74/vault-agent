@@ -3095,7 +3095,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
       ["notes", 6], // Four index/table writes plus a large-note row and its index.
       ["sources", 2],
       ["source_objects", 3],
-      ["source_observations", 3],
+      ["source_observations", 4], // Row, primary key, file and parent ID indexes.
       ["publications", 2],
       ["ingestion_vectors", 3],
       ["embedding_generations", 2],
