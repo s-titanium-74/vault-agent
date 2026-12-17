@@ -12,6 +12,7 @@ export class SyntheticPCloud {
   requests: { host: string; method: string; params: URLSearchParams }[] = [];
   failure: number | null = null;
   partial = false;
+  diffError: number | null = null;
   downloadHost = "c1.pcloud.com";
   onDownload?: () => void;
   private serial = 10;
@@ -52,6 +53,8 @@ export class SyntheticPCloud {
         error: "synthetic private provider text",
       });
     if (url.pathname === "/diff") {
+      if (this.diffError !== null)
+        return Response.json({ result: this.diffError });
       if (
         params.get("last") !== "0" ||
         params.has("block") ||

@@ -26,6 +26,7 @@ const make = (writesEnabled = false) => {
   return { api, source };
 };
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
@@ -81,6 +82,62 @@ it("checks the pCloud cursor on scheduled polls by default and preserves it on a
     } finally {
       store.close();
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+it("persists pCloud permission backoff across scheduled SQLite opens and bypasses it manually", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { api } = make();
+  vi.stubGlobal("fetch", api.fetch);
+  const config = structuredClone(DEFAULT_CONFIG);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-diff-retry-"));
+  config.index.dir = dir;
+  config.vault.pcloud = {
+    region: "eu",
+    folder_id: "1",
+    access_token: "synthetic-secret",
+    includes: ["Notes"],
+    poll_seconds: 300,
+  };
+  const poll = { pcloudPoll: true };
+  const sixHours = 6 * 60 * 60 * 1000;
+  try {
+    api.diffError = 2096;
+    expect(await indexVault(config, poll)).toMatchObject({ notesIndexed: 1 });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      api.requests.length = 0;
+      vi.setSystemTime(Date.now() + sixHours - 1);
+      expect(await indexVault(config, poll)).toMatchObject({ notesSkipped: 1 });
+      expect(api.requests).toHaveLength(0);
+      vi.setSystemTime(Date.now() + 1);
+      await indexVault(config, poll);
+      expect(api.requests.map(({ method }) => method)).toContain("/listfolder");
+      const store = await IndexStore.open(getIndexPath(config));
+      try {
+        expect(
+          store
+            .getDb()
+            .prepare("SELECT reason,retry_at FROM pcloud_diff_retry")
+            .get(),
+        ).toEqual({
+          reason: "permission_denied",
+          retry_at: Date.now() + sixHours,
+        });
+      } finally {
+        store.close();
+      }
+    }
+    api.diffError = null;
+    api.set("Notes/Apple.md", "# Synthetic recovered note");
+    api.requests.length = 0;
+    await indexVault(config, poll);
+    expect(api.requests).toHaveLength(0);
+    expect(await indexVault(config)).toMatchObject({ notesIndexed: 1 });
+    expect(api.requests.map(({ method }) => method)).toContain("/listfolder");
+    api.requests.length = 0;
+    await indexVault(config, poll);
+    expect(api.requests.map(({ method }) => method)).toEqual(["/diff"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

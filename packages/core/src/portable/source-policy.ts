@@ -13,6 +13,7 @@ export class SourceError extends Error {
       | "SOURCE_UNAVAILABLE"
       | "SOURCE_TEMPORARY_UNAVAILABLE"
       | "SOURCE_AUTH_FAILED"
+      | "SOURCE_DIFF_PERMISSION_DENIED"
       | "SOURCE_RATE_LIMITED"
       | "SOURCE_NOT_UTF8"
       | "INVALID_CURSOR",

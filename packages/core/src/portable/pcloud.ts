@@ -270,6 +270,8 @@ export class PCloudSource implements VaultSource {
     );
     if ([1000, 2000, 2094].includes(Number(data.result)))
       throw new SourceError("SOURCE_AUTH_FAILED");
+    if (method === "diff" && Number(data.result) === 2096)
+      throw new SourceError("SOURCE_DIFF_PERMISSION_DENIED");
     if (Number(data.result) === 2003) throw new SourceError("SOURCE_EXCLUDED");
     if (reportTemporaryErrors && Number(data.result) === 4000)
       throw new SourceError("SOURCE_RATE_LIMITED");

@@ -1,68 +1,164 @@
 import { isPCloudDiffCursor } from "./pcloud.js";
 import { SourceError } from "./source-policy.js";
 
+const minute = 60_000;
+const day = 24 * 60 * minute;
+
 export interface PCloudDiffBaseline {
   cursor: string;
   scope: string;
   captured_at: number;
 }
 
+export interface PCloudDiffFailure {
+  scope: string;
+  reason: "permission_denied" | "temporary_failure";
+  attempts: number;
+  delayMs: number;
+}
+
+export interface PCloudDiffRetry extends Omit<PCloudDiffFailure, "delayMs"> {
+  retry_at: number;
+}
+
+export function schedulePCloudDiffRetry({
+  delayMs,
+  ...state
+}: PCloudDiffFailure): PCloudDiffRetry {
+  return { ...state, retry_at: Date.now() + delayMs };
+}
+
+export interface PCloudDiffProbe {
+  result: "unchanged" | "changed" | "deferred";
+  reason:
+    | PCloudDiffRetry["reason"]
+    | "disabled"
+    | "uninitialized"
+    | "full_verification"
+    | "scope_changed"
+    | "deadline"
+    | "head_changed"
+    | "head_unchanged";
+  pages: number;
+  files: number;
+  retryAt?: number;
+  nextHead?: string;
+  failure?: PCloudDiffFailure;
+}
+
 export function freshPCloudDiffBaseline(baseline: PCloudDiffBaseline) {
   const age = Date.now() - baseline.captured_at;
-  return (
-    Number.isSafeInteger(baseline.captured_at) && age >= 0 && age < 86400000
-  );
+  return Number.isSafeInteger(baseline.captured_at) && age >= 0 && age < day;
 }
 
 type ReadHead = (signal?: AbortSignal) => Promise<string>;
 
-async function readHead(read: ReadHead, signal?: AbortSignal) {
-  try {
-    return await read(signal);
-  } catch (error) {
-    if (!(error instanceof SourceError)) throw error;
-    return null;
-  }
-}
-
-export async function capturePCloudCursor(
+async function readHead(
   read: ReadHead,
   scope: string,
-): Promise<PCloudDiffBaseline | null> {
+  previous: PCloudDiffRetry | null,
+  signal?: AbortSignal,
+): Promise<
+  | { baseline: PCloudDiffBaseline; failure: null }
+  | { baseline: null; failure: PCloudDiffFailure }
+> {
   const captured_at = Date.now();
-  const cursor = await readHead(read);
-  return isPCloudDiffCursor(cursor) ? { cursor, scope, captured_at } : null;
+  let reason: PCloudDiffRetry["reason"] = "temporary_failure";
+  let providerDelay = 0;
+  try {
+    const cursor = await read(signal);
+    if (isPCloudDiffCursor(cursor))
+      return { baseline: { cursor, scope, captured_at }, failure: null };
+  } catch (error) {
+    if (!(error instanceof SourceError)) throw error;
+    if (
+      error.code === "SOURCE_DIFF_PERMISSION_DENIED" ||
+      error.code === "SOURCE_AUTH_FAILED"
+    )
+      reason = "permission_denied";
+    providerDelay = error.retryAfterMs ?? 0;
+  }
+  const attempts =
+    previous?.scope === scope && previous.reason === reason
+      ? Math.min(previous.attempts + 1, 5)
+      : 1;
+  const delayMs =
+    reason === "permission_denied"
+      ? 6 * 60 * minute
+      : Math.max(
+          Math.min(5 * 2 ** (attempts - 1), 60) * minute,
+          Math.min(providerDelay, day),
+        );
+  return {
+    baseline: null,
+    failure: { scope, reason, attempts, delayMs },
+  };
+}
+
+export function capturePCloudCursor(
+  read: ReadHead,
+  scope: string,
+  previous: PCloudDiffRetry | null = null,
+) {
+  return readHead(read, scope, previous);
 }
 
 export async function probePCloudCursor(
   baseline: PCloudDiffBaseline | null,
   scope: () => Promise<string>,
-  read: ReadHead,
+  read: ReadHead | null,
   deadline: number,
-): Promise<{
-  result: "unchanged" | "changed" | "deferred";
-  pages: number;
-  files: number;
-  nextHead?: string;
-}> {
+  retry: PCloudDiffRetry | null = null,
+): Promise<PCloudDiffProbe> {
   const changed = { result: "changed" as const, pages: 0, files: 0 };
-  if (
-    !baseline ||
-    !isPCloudDiffCursor(baseline.cursor) ||
-    !freshPCloudDiffBaseline(baseline) ||
-    baseline.scope !== (await scope())
-  )
-    return changed;
+  if (!read) return { ...changed, reason: "disabled" };
+  if (Date.now() >= deadline)
+    return { ...changed, result: "deferred", reason: "deadline" };
+  if (!baseline && !retry) return { ...changed, reason: "uninitialized" };
+  const currentScope = await scope();
+  if (retry?.scope === currentScope)
+    return {
+      ...changed,
+      result: Date.now() < retry.retry_at ? "deferred" : "changed",
+      reason: retry.reason,
+      retryAt: retry.retry_at,
+    };
+  if (retry || baseline?.scope !== currentScope)
+    return { ...changed, reason: "scope_changed" };
+  if (!isPCloudDiffCursor(baseline.cursor))
+    return { ...changed, reason: "uninitialized" };
+  if (!freshPCloudDiffBaseline(baseline))
+    return { ...changed, reason: "full_verification" };
   const remaining = deadline - Date.now();
-  if (remaining < 1) return { ...changed, result: "deferred" };
-  const cursor = await readHead(read, AbortSignal.timeout(remaining));
-  const sameScope =
-    isPCloudDiffCursor(cursor) && baseline.scope === (await scope());
+  if (remaining < 1)
+    return { ...changed, result: "deferred", reason: "deadline" };
+  const { baseline: sample, failure } = await readHead(
+    read,
+    currentScope,
+    null,
+    AbortSignal.timeout(remaining),
+  );
   const observed = { ...changed, pages: 1 };
-  if (Date.now() >= deadline) return { ...observed, result: "deferred" };
-  if (!sameScope || !freshPCloudDiffBaseline(baseline)) return observed;
-  if (cursor === baseline.cursor) return { ...observed, result: "unchanged" };
-  return BigInt(cursor) > BigInt(baseline.cursor)
-    ? { ...observed, nextHead: cursor }
-    : observed;
+  const sameScope = currentScope === (await scope());
+  if (Date.now() >= deadline)
+    return { ...observed, result: "deferred", reason: "deadline" };
+  if (!sameScope) return { ...observed, reason: "scope_changed" };
+  if (failure)
+    return {
+      ...observed,
+      reason: failure.reason,
+      failure,
+      retryAt: schedulePCloudDiffRetry(failure).retry_at,
+    };
+  if (!freshPCloudDiffBaseline(baseline))
+    return { ...observed, reason: "full_verification" };
+  if (sample.cursor === baseline.cursor)
+    return { ...observed, result: "unchanged", reason: "head_unchanged" };
+  return {
+    ...observed,
+    reason: "head_changed",
+    ...(BigInt(sample.cursor) > BigInt(baseline.cursor)
+      ? { nextHead: sample.cursor }
+      : {}),
+  };
 }

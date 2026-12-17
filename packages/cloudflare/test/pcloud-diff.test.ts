@@ -1,4 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
+import {
+  schedulePCloudDiffRetry,
+  type PCloudDiffRetry,
+} from "@vault-agent/core/portable";
 import type { Env } from "../src/config.js";
 import { pcloudSource } from "../src/source.js";
 import {
@@ -15,9 +19,14 @@ const day = 24 * 60 * 60 * 1000;
 const deadline = () => Date.now() + 1000;
 
 function fixture() {
-  const state = { baseline: null as PCloudDiffBaseline | null, epoch: 1 };
+  const state = {
+    baseline: null as PCloudDiffBaseline | null,
+    retry: null as PCloudDiffRetry | null,
+    epoch: 1,
+  };
   const prepare = vi.fn((sql: string) => ({
     async first() {
+      if (sql.includes("FROM pcloud_diff_retry")) return state.retry;
       if (sql.includes("FROM pcloud_diff_baseline")) return state.baseline;
       if (sql.includes("FROM sqlite_master"))
         return { table: "r2_mutation_meta" };
@@ -56,7 +65,7 @@ it("captures only the full-width account head and checks equality without alteri
     result: "changed",
     pages: 0,
   });
-  state.baseline = await capturePCloudDiffBaseline(env, policy);
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
   expect(state.baseline).toEqual({
     cursor: "18446744073709551615",
     scope: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -64,6 +73,7 @@ it("captures only the full-width account head and checks equality without alteri
   });
   expect(await probePCloudDiff(env, policy, deadline())).toEqual({
     result: "unchanged",
+    reason: "head_unchanged",
     pages: 1,
     files: 0,
   });
@@ -87,13 +97,14 @@ it("reconciles on head advance, rewind, unusable responses and provider errors",
   fetch.mockResolvedValueOnce(
     Response.json({ result: 0, diffid: 25, entries: [] }),
   );
-  state.baseline = await capturePCloudDiffBaseline(env, policy);
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
   fetch.mockResolvedValueOnce(Response.json({ result: 0, diffid: 26 }));
   expect(await probePCloudDiff(env, policy, deadline())).toEqual({
     result: "changed",
     pages: 1,
     files: 0,
     nextHead: "26",
+    reason: "head_changed",
   });
   const responses = [
     Response.json({ result: 0, diffid: 0 }),
@@ -112,7 +123,7 @@ it("reconciles on head advance, rewind, unusable responses and provider errors",
   ];
   for (const response of responses) {
     fetch.mockResolvedValueOnce(response);
-    expect(await probePCloudDiff(env, policy, deadline())).toEqual({
+    expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
       result: "changed",
       pages: 1,
       files: 0,
@@ -120,7 +131,10 @@ it("reconciles on head advance, rewind, unusable responses and provider errors",
   }
   expect(state.baseline?.cursor).toBe("25");
   fetch.mockResolvedValueOnce(new Response(null, { status: 501 }));
-  expect(await capturePCloudDiffBaseline(env, policy)).toBeNull();
+  expect(await capturePCloudDiffBaseline(env, policy)).toMatchObject({
+    baseline: null,
+    failure: { reason: "temporary_failure" },
+  });
 });
 
 it("accepts a complete modification page and rejects membership or ambiguous evidence", async () => {
@@ -182,7 +196,7 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
 it("reconciles at the full baseline TTL and rejects a capture from the future", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { env, state, fetch } = fixture();
-  state.baseline = await capturePCloudDiffBaseline(env, policy);
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
   const captured = state.baseline!.captured_at;
   vi.setSystemTime(captured + day - 1);
   expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
@@ -203,7 +217,7 @@ it("reconciles at the full baseline TTL and rejects a capture from the future", 
 
 it("requires the same policy, credential and mutation epoch throughout the probe", async () => {
   const { env, state, fetch } = fixture();
-  state.baseline = await capturePCloudDiffBaseline(env, policy);
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
   expect(
     await probePCloudDiff(env, "changed-policy", deadline()),
   ).toMatchObject({ result: "changed", pages: 0 });
@@ -232,7 +246,7 @@ it("requires the same policy, credential and mutation epoch throughout the probe
 it("defers when the remaining Cron budget is depleted", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { env, state, fetch } = fixture();
-  state.baseline = await capturePCloudDiffBaseline(env, policy);
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
   expect(await probePCloudDiff(env, policy, Date.now())).toMatchObject({
     result: "deferred",
     pages: 0,
@@ -247,19 +261,88 @@ it("defers when the remaining Cron budget is depleted", async () => {
   });
 });
 
-it("keeps diff disabled without consent and clears an invalid baseline after a successful opted-in scan", async () => {
+it("uses full polling when diff is explicitly disabled", async () => {
   const { env, fetch, prepare } = fixture();
   const disabled = { ...env, PCLOUD_DIFF_ENABLED: "false" } as Env;
-  expect(await capturePCloudDiffBaseline(disabled, policy)).toBeNull();
+  expect(await capturePCloudDiffBaseline(disabled, policy)).toEqual({
+    baseline: null,
+    failure: null,
+  });
   expect(await probePCloudDiff(disabled, policy, deadline())).toMatchObject({
     result: "changed",
+    reason: "disabled",
     pages: 0,
   });
-  expect(pcloudDiffBaselineStatements(disabled)).toEqual([]);
   expect(fetch).not.toHaveBeenCalled();
   expect(prepare).not.toHaveBeenCalled();
-  expect(pcloudDiffBaselineStatements(env, null)).toHaveLength(1);
+  expect(pcloudDiffBaselineStatements(disabled, null, null)).toHaveLength(2);
+  expect(prepare).toHaveBeenCalledWith(
+    "DELETE FROM pcloud_diff_retry WHERE id=1",
+  );
   expect(prepare).toHaveBeenCalledWith(
     "DELETE FROM pcloud_diff_baseline WHERE id=1",
   );
+});
+
+it("uses persisted permission and temporary failure deadlines with the shared backoff", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { env, state, fetch } = fixture();
+  expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
+    result: "changed",
+    reason: "uninitialized",
+  });
+  fetch.mockImplementation(async () => Response.json({ result: 2096 }));
+  const sixHours = 6 * 60 * 60 * 1000;
+  const capture = await capturePCloudDiffBaseline(env, policy);
+  expect(capture).toMatchObject({
+    baseline: null,
+    failure: { reason: "permission_denied", delayMs: sixHours },
+  });
+  state.retry = schedulePCloudDiffRetry(capture.failure!);
+  const retryAt = state.retry!.retry_at;
+  vi.setSystemTime(retryAt - 1);
+  expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
+    result: "deferred",
+    reason: "permission_denied",
+    retryAt,
+    pages: 0,
+  });
+  expect(
+    await probePCloudDiff(
+      { ...env, PCLOUD_ACCESS_TOKEN: "synthetic-rotated" },
+      policy,
+      deadline(),
+    ),
+  ).toMatchObject({
+    result: "changed",
+    reason: "scope_changed",
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  vi.setSystemTime(retryAt);
+  expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
+    result: "changed",
+    reason: "permission_denied",
+  });
+  fetch.mockImplementation(async () => new Response(null, { status: 503 }));
+  for (const minutes of [5, 10, 20, 40, 60, 60]) {
+    const capture = await capturePCloudDiffBaseline(env, policy);
+    state.retry = schedulePCloudDiffRetry(capture.failure!);
+    const retryAt = Date.now() + minutes * 60_000;
+    expect(capture).toMatchObject({
+      baseline: null,
+      failure: { reason: "temporary_failure", delayMs: minutes * 60_000 },
+    });
+    vi.setSystemTime(retryAt);
+  }
+  fetch.mockResolvedValueOnce(
+    new Response(null, { status: 429, headers: { "Retry-After": "7200" } }),
+  );
+  expect(await capturePCloudDiffBaseline(env, policy)).toMatchObject({
+    failure: { delayMs: 120 * 60_000 },
+  });
+  fetch.mockResolvedValueOnce(Response.json({ result: 0, diffid: 42 }));
+  expect(await capturePCloudDiffBaseline(env, policy)).toMatchObject({
+    baseline: { cursor: "42" },
+    failure: null,
+  });
 });

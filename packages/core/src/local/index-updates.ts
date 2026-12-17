@@ -2,7 +2,10 @@ import { pcloudSource } from "./source.js";
 import {
   capturePCloudCursor,
   probePCloudCursor,
+  schedulePCloudDiffRetry,
   type PCloudDiffBaseline,
+  type PCloudDiffFailure,
+  type PCloudDiffRetry,
 } from "../portable/pcloud-diff.js";
 import { contentRevision } from "../portable/identifiers.js";
 import {
@@ -63,6 +66,7 @@ export async function updateLocalIndex(
   const priorSignature = JSON.stringify(priorManifest);
   const remote = config.vault.pcloud ? pcloudSource(config) : null;
   let diffBaseline: PCloudDiffBaseline | null = null;
+  let diffFailure: PCloudDiffFailure | null = null;
   if (remote && config.vault.pcloud?.diff_enabled !== false) {
     const db = store.getDb();
     const scope = (sequence: number) =>
@@ -79,6 +83,12 @@ export async function updateLocalIndex(
         ]),
       );
     const readHead = (signal?: AbortSignal) => remote.readDiffHead(signal);
+    const captureScope = await scope(sourceSequence);
+    const retry = db
+      .prepare(
+        "SELECT scope,reason,attempts,retry_at FROM pcloud_diff_retry WHERE id=1",
+      )
+      .get() as PCloudDiffRetry | undefined;
     if (
       options.pcloudPoll &&
       !options.full &&
@@ -95,8 +105,9 @@ export async function updateLocalIndex(
         () => scope(mutationSequence(store.getDbPath())),
         readHead,
         Date.now() + 15000,
+        retry,
       );
-      if (probe.result === "unchanged")
+      if (probe.result !== "changed")
         return {
           mode: "incremental",
           notesIndexed: 0,
@@ -104,11 +115,13 @@ export async function updateLocalIndex(
           notesSkipped: priorManifest.noteCount,
           warnings: [],
         };
+      if (probe.failure?.scope === captureScope) diffFailure = probe.failure;
     }
-    diffBaseline = await capturePCloudCursor(
-      readHead,
-      await scope(sourceSequence),
-    );
+    if (!diffFailure) {
+      const capture = await capturePCloudCursor(readHead, captureScope, retry);
+      diffBaseline = capture.baseline;
+      diffFailure = capture.failure;
+    }
   }
   const previousRows = store.getAllNotesForUpdate();
   const previous = new Map(previousRows.map((row) => [String(row.path), row]));
@@ -530,6 +543,7 @@ export async function updateLocalIndex(
       }
       if (remoteObserved) {
         const db = store.getDb();
+        const diffRetry = diffFailure && schedulePCloudDiffRetry(diffFailure);
         if (diffBaseline)
           db.prepare(
             `INSERT INTO pcloud_diff_baseline(id,cursor,scope,captured_at) VALUES(1,?,?,?)
@@ -539,7 +553,19 @@ export async function updateLocalIndex(
             diffBaseline.scope,
             diffBaseline.captured_at,
           );
-        else db.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1").run();
+        else if (!diffRetry)
+          db.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1").run();
+        if (diffRetry)
+          db.prepare(
+            `INSERT INTO pcloud_diff_retry(id,scope,reason,attempts,retry_at) VALUES(1,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,reason=excluded.reason,attempts=excluded.attempts,retry_at=excluded.retry_at`,
+          ).run(
+            diffRetry.scope,
+            diffRetry.reason,
+            diffRetry.attempts,
+            diffRetry.retry_at,
+          );
+        else db.prepare("DELETE FROM pcloud_diff_retry WHERE id=1").run();
         const verified = new Map<string, { noteId: string; digest: string }>();
         const forget = db.prepare(
           "DELETE FROM pcloud_observations WHERE path=?",

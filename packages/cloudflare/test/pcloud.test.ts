@@ -886,6 +886,61 @@ it.each(["review", "direct"] as const)(
           .first<{ data: string }>())!.data,
       ).toContain("Synthetic bloom.");
       await compare();
+      if (mode === "review") {
+        const retry = () =>
+          db
+            .prepare("SELECT reason,retry_at FROM pcloud_diff_retry WHERE id=1")
+            .first<{ reason: string; retry_at: number }>();
+        const activeJob = () =>
+          db.prepare("SELECT job FROM ingestion_state").first<string>("job");
+        const baseline = () =>
+          db
+            .prepare("SELECT cursor,captured_at FROM pcloud_diff_baseline")
+            .first();
+        const finishScheduled = async () => {
+          const current = (await request(`/jobs/${await activeJob()}`)).data;
+          expect(await run(current)).toMatchObject({ state: "complete" });
+        };
+        const previous = await baseline();
+        api.diffError = 2096;
+        api.requests.length = 0;
+        expect((await request("/__tick")).status).toBe(200);
+        await finishScheduled();
+        expect(api.requests.filter((r) => r.method === "/diff")).toHaveLength(
+          1,
+        );
+        expect(api.requests.map((r) => r.method)).toContain("/listfolder");
+        expect(await baseline()).toEqual(previous);
+        const waitingJob = await activeJob();
+        const waiting = await retry();
+        expect(waiting?.reason).toBe("permission_denied");
+        expect(waiting!.retry_at - Date.now()).toBeGreaterThan(
+          6 * 60 * 60 * 1000 - 30_000,
+        );
+        api.requests.length = 0;
+        for (let n = 0; n < 3; n++)
+          expect((await request("/__tick")).status).toBe(200);
+        expect(api.requests).toHaveLength(0);
+        expect(await retry()).toEqual(waiting);
+        expect(await activeJob()).toBe(waitingJob);
+
+        // Expire the stored deadline while keeping the live workerd clock.
+        await db.prepare("UPDATE pcloud_diff_retry SET retry_at=0").run();
+        expect((await request("/__tick")).status).toBe(200);
+        await finishScheduled();
+        expect(await activeJob()).not.toBe(waitingJob);
+        expect(await retry()).toMatchObject({ reason: "permission_denied" });
+        expect(await baseline()).toEqual(previous);
+        api.diffError = null;
+        api.requests.length = 0;
+        expect(await run()).toMatchObject({ state: "complete" });
+        expect(api.requests.map((r) => r.method)).toContain("/listfolder");
+        expect(await retry()).toBeNull();
+        expect(await baseline()).not.toEqual(previous);
+        api.requests.length = 0;
+        expect((await request("/__tick")).status).toBe(200);
+        expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
+      }
       const tool = async (
         name: string,
         args: unknown,

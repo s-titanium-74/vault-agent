@@ -14,6 +14,7 @@ import {
   capturePCloudDiffBaseline,
   pcloudDiffBaselineStatements,
   pcloudDiffEnabled,
+  pcloudDiffScope,
   probePCloudDiff,
   type PCloudDiffBaseline,
 } from "./pcloud-diff.js";
@@ -93,6 +94,7 @@ type Data = {
   planCursor?: string;
   planHash?: string;
   pcloudDiffBaseline?: PCloudDiffBaseline | null;
+  pcloudDiffFailure?: core.PCloudDiffFailure | null;
   pcloudSelective?: PCloudSelectivePlan;
   pcloudDeltaPaths?: string[];
   pcloudFtsLookup?: boolean;
@@ -164,6 +166,7 @@ type SourceProbe = {
   pages: number;
   files: number;
   selective?: SelectiveAdmission;
+  diffFailure?: core.PCloudDiffFailure;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -395,20 +398,26 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
       !before.signature ||
       before.error ||
       before.state !== "complete" ||
-      before.diff_captured_at === null ||
       before.upload
     )
       return changed;
     const policy = await policyDigest(env);
-    const result = await probePCloudDiff(env, policy, deadline);
+    const result = await probePCloudDiff(
+      env,
+      policy,
+      deadline,
+      before.diff_captured_at !== null,
+    );
     const summary = {
       result: result.result,
       pages: result.pages,
       files: result.files,
     };
-    if (!result.nextHead && result.result !== "unchanged") return summary;
+    if (!result.nextHead && !result.failure && result.result === "changed")
+      return summary;
     const after = await detectionFence(env);
     if (JSON.stringify(before) !== JSON.stringify(after)) return changed;
+    if (result.failure) return { ...summary, diffFailure: result.failure };
     if (
       result.nextHead &&
       before.job &&
@@ -825,7 +834,11 @@ async function fenced(
     ).bind(job.id, token, job.checkpoint, Date.now()),
     ...statements,
     ...(state === "complete" && job.kind === "scan" && isPCloud(env)
-      ? pcloudDiffBaselineStatements(env, data.pcloudDiffBaseline ?? undefined)
+      ? pcloudDiffBaselineStatements(
+          env,
+          data.pcloudDiffBaseline,
+          data.pcloudDiffFailure,
+        )
       : []),
     env.DB.prepare(
       "UPDATE ingestion_jobs SET state=?,data=?,checkpoint=checkpoint+1,lease=NULL,lease_until=0,error=NULL,attempts=0 WHERE id=? AND lease=?",
@@ -837,7 +850,7 @@ async function startScan(
   force = false,
   requireEmbeddings = false,
   newScan = false,
-  selective?: SelectiveAdmission,
+  probe?: SourceProbe,
 ) {
   if (requireEmbeddings && !config(env).semantic)
     throw new CloudError("EMBEDDING_UNAVAILABLE", 503);
@@ -860,6 +873,15 @@ async function startScan(
   const data = await newData(env, await active(env));
   data.force = force;
   data.requireEmbeddings = requireEmbeddings;
+  const selective = probe?.selective;
+  if (
+    probe?.diffFailure &&
+    pcloudDiffEnabled(env) &&
+    probe.diffFailure.scope === (await pcloudDiffScope(env, data.policy!))
+  ) {
+    data.pcloudDiffFailure = probe.diffFailure;
+    data.pcloudDiffBaseline = null;
+  }
   if (
     selective &&
     existing?.job === selective.job &&
@@ -1394,8 +1416,16 @@ async function step(
           !!d.semantic,
           d.pcloudDeltaPaths,
         );
+  const captureDiff = async () => {
+    const capture = await capturePCloudDiffBaseline(
+      env,
+      d.policy ?? (await policyDigest(env)),
+    );
+    d.pcloudDiffBaseline = capture.baseline;
+    d.pcloudDiffFailure = capture.failure;
+  };
   if (job.state === "pcloud_scan_baseline") {
-    d.pcloudDiffBaseline = await capturePCloudDiffBaseline(env, d.policy!);
+    await captureDiff();
     await save("scanning");
     return;
   }
@@ -1640,10 +1670,7 @@ async function step(
       pcloudDiffEnabled(env) &&
       d.pcloudDiffBaseline === undefined
     ) {
-      d.pcloudDiffBaseline = await capturePCloudDiffBaseline(
-        env,
-        d.policy ?? (await policyDigest(env)),
-      );
+      await captureDiff();
       await save("scanning");
       return;
     }
@@ -2604,7 +2631,7 @@ export async function tick(
           false,
           false,
           false,
-          "selective" in probe ? probe.selective : undefined,
+          probe.result === "changed" ? probe : undefined,
         ));
       for (let n = 0; n < 8 && Date.now() < deadline; n++) {
         const result = await advance(env, id);
