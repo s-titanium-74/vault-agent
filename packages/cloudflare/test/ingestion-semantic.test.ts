@@ -183,15 +183,9 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
   try {
     const db = await mf.getD1Database("DB"),
       bucket = await mf.getR2Bucket("SOURCE");
-    for (const file of [
-      "0001_retrieval.sql",
-      "0002_semantic.sql",
-      "0003_ingestion.sql",
-      "0004_incremental.sql",
-      "0005_source_observations.sql",
-      "0006_upload_baselines.sql",
-      "0016_pcloud_large_notes.sql",
-    ])
+    for (const file of (await readdir("migrations"))
+      .filter((name) => name.endsWith(".sql"))
+      .sort())
       for (const sql of (await readFile("migrations/" + file, "utf8"))
         .replace(/--[^\n]*/g, "")
         .split(";")

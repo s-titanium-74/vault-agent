@@ -78,6 +78,7 @@ it("runs the same synthetic change/rename/delete corpus through local watch and 
       "0005_source_observations.sql",
       "0006_upload_baselines.sql",
       "0016_pcloud_large_notes.sql",
+      "0020_index_cleanup_budget.sql",
     ])
       for (const sql of (await readFile("migrations/" + file, "utf8"))
         .replace(/--[^\n]*/g, "")
