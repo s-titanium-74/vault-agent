@@ -129,10 +129,45 @@ export async function planPCloudDelta(
 type StagedNote = { note: core.IndexRow; chunks: core.IndexRow[] };
 type ChangedNote = ScanEntry & {
   processed: number;
-  prior_digest: string;
-  previous: string;
+  prior_digest: string | null;
+  previous: string | null;
   staged: string | null;
 };
+
+async function membershipAffectsLinks(
+  env: Env,
+  store: string,
+  membership: ReadonlyMap<string, core.IndexRow>,
+) {
+  if (!membership.size) return false;
+  const paths = JSON.stringify([...membership.keys()]);
+  const names = JSON.stringify([
+    ...new Set([...membership.values()].flatMap(core.indexLinkNames)),
+  ]);
+  const candidates = await env.DB.prepare(
+    `SELECT n.path,l.value AS link FROM indexed_notes n
+     LEFT JOIN json_each(json_extract(n.data,'$.wikilinks_json')) l
+     WHERE n.revision=? AND n.path NOT IN (SELECT value FROM json_each(?))
+       AND (json_type(n.data,'$.wikilinks_json') IS NOT 'text'
+        OR json_extract(l.value,'$.target') IN (SELECT value FROM json_each(?))
+        OR json_type(l.value,'$.targetPath')='text')
+     LIMIT 257`,
+  )
+    .bind(store, paths, names)
+    .all<{ path: string; link: string | null }>();
+  const namesSet = new Set<string>(JSON.parse(names));
+  return (
+    candidates.results.length > 256 ||
+    candidates.results.some(({ path, link }) => {
+      if (!link) return true;
+      const raw = JSON.parse(link) as core.WikilinkInfo;
+      const explicit = core.indexedWikilinkPath(raw, path);
+      return (
+        namesSet.has(raw.target) || (!!explicit && membership.has(explicit))
+      );
+    })
+  );
+}
 
 export function pcloudFtsDelete(
   env: Env,
@@ -173,6 +208,7 @@ export async function preparePCloudDeltaCommit(
   manifest: core.IndexManifest,
   semantic: boolean,
   paths: readonly string[],
+  selective?: readonly core.PCloudDiffChange[],
 ) {
   if (!paths.length || paths.length > MAX_FILES) return rebuildDelta;
   const [current, changes] = await Promise.all([
@@ -183,39 +219,61 @@ export async function preparePCloudDeltaCommit(
       .bind(store)
       .first<ExtendedSize>(),
     env.DB.prepare(
-      `SELECT e.*,s.digest AS prior_digest,n.data AS previous,d.data AS staged
-       FROM json_each(?) selected JOIN ingestion_entries e ON e.job=? AND e.path=selected.value
-       JOIN sources s ON s.revision=? AND s.path=e.path AND s.kind='note'
-       JOIN indexed_notes n ON n.revision=s.revision AND n.path=s.path
+      `SELECT e.*,selected.value AS selected_path,s.kind AS prior_kind,s.digest AS prior_digest,n.data AS previous,d.data AS staged
+       FROM json_each(?) selected LEFT JOIN ingestion_entries e ON e.job=? AND e.path=selected.value
+       LEFT JOIN sources s ON s.revision=? AND s.path=selected.value
+       LEFT JOIN indexed_notes n ON n.revision=s.revision AND n.path=s.path
        LEFT JOIN prepared_deltas d ON d.job=e.job AND d.path=e.path
-       ORDER BY e.path LIMIT ?`,
+       ORDER BY selected.value LIMIT ?`,
     )
       .bind(JSON.stringify(paths), job, store, MAX_FILES)
-      .all<ChangedNote>(),
+      .all<
+        ChangedNote & { selected_path: string; prior_kind: string | null }
+      >(),
   ]);
   const allowed = config(env).allowed;
-  if (
-    !current ||
-    changes.results.length !== paths.length ||
-    changes.results.some(
-      (row) =>
-        !row.processed ||
-        row.kind !== "note" ||
-        !row.digest ||
-        !row.etag ||
-        !row.object_version ||
-        !allowed(row.path),
-    )
-  )
-    return rebuildDelta;
+  if (!current || changes.results.length !== paths.length) return rebuildDelta;
 
-  const noteWrites: { old: string; row: core.IndexRow }[] = [];
+  const intended = new Map(selective?.map((change) => [change.path, change]));
+  const membership = new Map<string, core.IndexRow>();
+  const noteWrites: { old: string | null; row: core.IndexRow }[] = [];
+  const removals: { row: core.IndexRow; bytes: number }[] = [];
   const replacementChunks: core.IndexRow[] = [];
   const replacementNotes: string[] = [];
   for (const change of changes.results) {
-    if (utf8Bytes(change.previous) > INLINE_NOTE_BYTES) return rebuildDelta;
-    const previous = JSON.parse(change.previous) as core.IndexRow;
-    if (previous.content_hash !== change.prior_digest) return rebuildDelta;
+    const path = change.selected_path;
+    if (!allowed(path)) return rebuildDelta;
+    const event = intended.get(path);
+    const addition = event?.current && event.addition;
+    if (addition && (change.previous !== null || change.prior_kind !== null))
+      return rebuildDelta;
+    if (
+      !addition &&
+      (change.prior_kind !== "note" ||
+        !change.previous ||
+        utf8Bytes(change.previous) > INLINE_NOTE_BYTES)
+    )
+      return rebuildDelta;
+    const previous = change.previous
+      ? (JSON.parse(change.previous) as core.IndexRow)
+      : null;
+    if (previous && previous.content_hash !== change.prior_digest)
+      return rebuildDelta;
+    if (event && !event.current) {
+      if (!previous || change.processed !== null) return rebuildDelta;
+      membership.set(path, previous);
+      removals.push({ row: previous, bytes: utf8Bytes(change.previous!) });
+      replacementNotes.push(String(previous.note_id));
+      continue;
+    }
+    if (
+      !change.processed ||
+      change.kind !== "note" ||
+      !change.digest ||
+      !change.etag ||
+      !change.object_version
+    )
+      return rebuildDelta;
     if (change.staged) {
       const staged = JSON.parse(change.staged) as StagedNote;
       if (
@@ -225,13 +283,19 @@ export async function preparePCloudDeltaCommit(
         replacementChunks.length + staged.chunks.length > MAX_CHUNKS
       )
         return rebuildDelta;
-      const row = core.reuseResolvedIndexLinks(previous, staged.note);
+      if (!previous && core.indexLinkInputs(staged.note).length !== 0)
+        return rebuildDelta;
+      const row = previous
+        ? core.reuseResolvedIndexLinks(previous, staged.note)
+        : staged.note;
       if (!row || jsonBytes(row) > INLINE_NOTE_BYTES) return rebuildDelta;
-      replacementNotes.push(String(previous.note_id));
+      if (previous) replacementNotes.push(String(previous.note_id));
+      else membership.set(path, row);
       replacementChunks.push(...staged.chunks);
       noteWrites.push({ old: change.previous, row });
     } else {
-      if (change.prior_digest !== change.digest) return rebuildDelta;
+      if (!previous || change.prior_digest !== change.digest)
+        return rebuildDelta;
       const row = {
         ...previous,
         file_size: change.size,
@@ -241,6 +305,7 @@ export async function preparePCloudDeltaCommit(
         noteWrites.push({ old: change.previous, row });
     }
   }
+  if (await membershipAffectsLinks(env, store, membership)) return rebuildDelta;
 
   const { results: oldChunks } = await env.DB.prepare(
     `SELECT c.chunk_id,c.data,f.chunk_id AS indexed_chunk FROM json_each(?) selected
@@ -264,16 +329,16 @@ export async function preparePCloudDeltaCommit(
     replacementChunks,
     "chunk_id",
   );
-  const observations = changes.results.map(
-    ({ path, size, digest, etag, updated, object_version }) => ({
+  const observations = changes.results
+    .filter((change) => change.path != null)
+    .map(({ path, size, digest, etag, updated, object_version }) => ({
       path,
       size,
       digest,
       etag,
       updated,
       object_version,
-    }),
-  );
+    }));
   const preparedBytes =
     noteWrites.reduce((sum, n) => sum + jsonBytes(n.row), 0) +
     chunkDelta.upserts.reduce((sum, c) => sum + jsonBytes(c), 0) +
@@ -282,6 +347,10 @@ export async function preparePCloudDeltaCommit(
 
   const chunksAfter =
     current.chunk_count + replacementChunks.length - previousChunks.length;
+  const noteDelta =
+    noteWrites.filter((write) => write.old === null).length - removals.length;
+  const notesAfter = current.note_count + noteDelta;
+  const entriesAfter = current.entry_count + noteDelta;
   const encoder = new TextEncoder();
   const replacedIds = new Set(
     [...chunkDelta.upserts, ...chunkDelta.removals].map((row) => row.chunk_id),
@@ -289,16 +358,24 @@ export async function preparePCloudDeltaCommit(
   const bytesAfter =
     current.indexed_bytes +
     noteWrites.reduce(
-      (sum, n) => sum + jsonBytes(n.row) - encoder.encode(n.old).length,
+      (sum, n) =>
+        sum +
+        jsonBytes(n.row) -
+        (n.old === null ? 0 : encoder.encode(n.old).length),
       0,
     ) +
     chunkDelta.upserts.reduce((sum, c) => sum + jsonBytes(c), 0) -
+    removals.reduce((sum, n) => sum + n.bytes, 0) -
     oldChunks.reduce(
       (sum, c) =>
         sum + (replacedIds.has(c.chunk_id) ? encoder.encode(c.data).length : 0),
       0,
     );
   if (
+    !Number.isSafeInteger(notesAfter) ||
+    notesAfter < 0 ||
+    !Number.isSafeInteger(entriesAfter) ||
+    entriesAfter < 0 ||
     !Number.isSafeInteger(chunksAfter) ||
     chunksAfter < 0 ||
     !Number.isSafeInteger(bytesAfter) ||
@@ -317,11 +394,26 @@ export async function preparePCloudDeltaCommit(
       chunkDelta,
       pcloudFtsWrites(env, store),
     );
+  for (const { row } of removals)
+    statements.push(
+      env.DB.prepare("DELETE FROM notes WHERE revision=? AND note_id=?").bind(
+        store,
+        row.note_id,
+      ),
+      env.DB.prepare(
+        "DELETE FROM source_observations WHERE revision=? AND path=?",
+      ).bind(store, row.path),
+      env.DB.prepare("DELETE FROM sources WHERE revision=? AND path=?").bind(
+        store,
+        row.path,
+      ),
+    );
   for (const { row } of noteWrites)
     statements.push(
       env.DB.prepare(
-        "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
-      ).bind(JSON.stringify(row), store, row.note_id),
+        `INSERT INTO notes(revision,note_id,path,data) VALUES(?,?,?,?)
+         ON CONFLICT(revision,note_id) DO UPDATE SET data=excluded.data`,
+      ).bind(store, row.note_id, row.path, JSON.stringify(row)),
     );
   for (const row of chunkDelta.upserts)
     statements.push(
@@ -340,13 +432,14 @@ export async function preparePCloudDeltaCommit(
   for (const observation of observations) {
     statements.push(
       env.DB.prepare(
-        "UPDATE sources SET size=?,digest=?,updated=? WHERE revision=? AND path=?",
+        `INSERT INTO sources(revision,path,kind,size,digest,updated) VALUES(?,?,'note',?,?,?)
+         ON CONFLICT(revision,path) DO UPDATE SET size=excluded.size,digest=excluded.digest,updated=excluded.updated`,
       ).bind(
+        store,
+        observation.path,
         observation.size,
         observation.digest,
         observation.updated,
-        store,
-        observation.path,
       ),
       env.DB.prepare(
         `INSERT INTO source_observations VALUES(?,?,?,?,?) ON CONFLICT(revision,path)
@@ -367,27 +460,29 @@ export async function preparePCloudDeltaCommit(
     return rebuildDelta;
   const nextManifest = {
     ...manifest,
-    noteCount: current.note_count,
+    noteCount: notesAfter,
     chunkCount: chunksAfter,
   };
   statements.push(
     env.DB.prepare(
-      "UPDATE snapshots SET manifest=?,chunk_count=?,indexed_bytes=? WHERE revision=?",
+      "UPDATE snapshots SET manifest=?,note_count=?,entry_count=?,chunk_count=?,indexed_bytes=? WHERE revision=?",
     ).bind(
       JSON.stringify(nextManifest),
+      Math.min(notesAfter, 500),
+      Math.min(entriesAfter, 500),
       Math.min(chunksAfter, 2000),
       Math.min(bytesAfter, 16777216),
       store,
     ),
     env.DB.prepare(
-      "UPDATE pcloud_snapshot_sizes SET chunk_count=?,indexed_bytes=? WHERE revision=?",
-    ).bind(chunksAfter, bytesAfter, store),
+      "UPDATE pcloud_snapshot_sizes SET note_count=?,entry_count=?,chunk_count=?,indexed_bytes=? WHERE revision=?",
+    ).bind(notesAfter, entriesAfter, chunksAfter, bytesAfter, store),
   );
   Object.assign(manifest, nextManifest);
   return {
     fits: true,
     statements,
-    changedNotes: noteWrites.length,
+    changedNotes: noteWrites.length + removals.length,
     changedChunks: chunkDelta.upserts.length,
   };
 }

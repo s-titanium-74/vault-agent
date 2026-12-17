@@ -61,51 +61,98 @@ export interface PCloudDiffModification {
   version: string;
 }
 
-/** Match ordered events to published observations without allowing membership changes. */
-export function matchPCloudDiffModifications(
-  modifications: readonly PCloudDiffModification[],
-  published: ReadonlyMap<string, { path: string; version: string }>,
-): Omit<PCloudObservation, "kind">[] | null {
-  const owners = new Map<string, { path: string; parentId: string }>();
-  const paths = new Set<string>();
-  for (const [fileId, { path, version }] of published) {
-    let marker: unknown;
-    try {
-      marker = JSON.parse(version);
-    } catch {
-      return null;
-    }
-    if (
-      !Array.isArray(marker) ||
-      marker.length !== 5 ||
-      marker[0] !== fileId ||
-      typeof marker[4] !== "string" ||
-      paths.has(path)
-    )
-      return null;
-    owners.set(fileId, { path, parentId: marker[4] });
-    paths.add(path);
-  }
-  const entries = new Map<string, Omit<PCloudObservation, "kind">>();
-  for (const {
-    fileId,
-    parentId,
-    name,
-    size,
-    updated,
-    version,
-  } of modifications) {
-    const owner = owners.get(fileId);
-    if (
-      !owner ||
-      owner.parentId !== parentId ||
-      owner.path.split("/").at(-1) !== name
-    )
-      return null;
-    entries.set(owner.path, { path: owner.path, size, updated, version });
-  }
-  return [...entries.values()];
+export type PCloudDiffEvent = {
+  fileId: string;
+  parentId: string;
+  name: string;
+} & (
+  | { action: "delete" }
+  | (PCloudDiffModification & { action: "create" | "modify" })
+);
+
+export type PCloudDiffChange =
+  | { path: string; parentId: string; removedId: string; current?: undefined }
+  | {
+      path: string;
+      parentId: string;
+      removedId?: string;
+      current: PCloudDiffModification;
+      addition?: true;
+    };
+
+export function pcloudEventParent(path: string) {
+  return path.slice(0, Math.max(0, path.lastIndexOf("/")));
 }
+
+/** Validate every event before reducing a complete page to its final changes. */
+export function planPCloudDiffEvents(
+  events: readonly PCloudDiffEvent[],
+  published: ReadonlyMap<string, { path: string; version: string }>,
+  parents: ReadonlyMap<string, string>,
+  rootId: string,
+  allowed: (path: string) => boolean,
+): PCloudDiffChange[] | null {
+  const locations = new Map<string, { parentId: string; name: string }>();
+  const changes = new Map<string, PCloudDiffChange>();
+  for (const event of events) {
+    const { fileId, parentId, name, action } = event;
+    const earlier = locations.get(fileId);
+    if (earlier && (earlier.parentId !== parentId || earlier.name !== name))
+      return null;
+    locations.set(fileId, event);
+    const old = published.get(fileId);
+    if (!old && rootId !== "0" && parentId === "0") continue;
+    const parent = parentId === rootId ? "" : parents.get(parentId);
+    if (!old && parent === undefined) return null;
+    const path = old?.path ?? (parent ? parent + "/" + name : name);
+    if (old) {
+      let marker: unknown;
+      try {
+        marker = JSON.parse(old.version);
+      } catch {
+        return null;
+      }
+      if (
+        !Array.isArray(marker) ||
+        marker.length !== 5 ||
+        marker[0] !== fileId ||
+        marker[4] !== parentId ||
+        path.split("/").at(-1) !== name
+      )
+        return null;
+    }
+    if (!allowed(path)) {
+      if (old) return null;
+      continue;
+    }
+    if (uploadKind(path) !== "note") return null;
+    const existing = changes.get(path);
+    if (action === "delete") {
+      if (!old || (existing && existing.current?.fileId !== fileId))
+        return null;
+      changes.set(path, { path, parentId, removedId: fileId });
+    } else if (action === "create") {
+      if (old || existing?.current) return null;
+      changes.set(path, {
+        path,
+        parentId,
+        current: event,
+        removedId: existing?.removedId,
+        ...(!existing ? { addition: true as const } : {}),
+      });
+    } else {
+      if (existing) {
+        if (existing.current?.fileId !== fileId) return null;
+        changes.set(path, { ...existing, current: event });
+      } else {
+        if (!old) return null;
+        changes.set(path, { path, parentId, current: event });
+      }
+    }
+  }
+  return [...changes.values()];
+}
+
 type Metadata = Record<string, unknown>;
 export const PCLOUD_MAX_NOTE_BYTES = 2 * 1024 * 1024;
 export const PCLOUD_READ_BATCH_SIZE = 4;
@@ -478,12 +525,8 @@ export class PCloudSource implements VaultSource {
     });
   }
 
-  /** Accept a single complete page of owned file modifications through a sampled head. */
-  async readDiffModifications(
-    after: string,
-    head: string,
-    signal?: AbortSignal,
-  ) {
+  /** Accept a single complete page of owned file events through a sampled head. */
+  async readDiffEvents(after: string, head: string, signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
       if (
         this.options.folderId === undefined ||
@@ -509,14 +552,16 @@ export class PCloudSource implements VaultSource {
       )
         throw unavailable();
       let previous = BigInt(after);
-      const files: PCloudDiffModification[] = [];
+      const files: PCloudDiffEvent[] = [];
       for (const value of data.entries as unknown[]) {
         const entry = record(value);
         const cursor = id(entry.diffid);
         if (
           !isPCloudDiffCursor(cursor) ||
           BigInt(cursor) <= previous ||
-          entry.event !== "modifyfile" ||
+          !["createfile", "modifyfile", "deletefile"].includes(
+            String(entry.event),
+          ) ||
           !Number.isFinite(Date.parse(String(entry.time)))
         )
           throw unavailable();
@@ -524,6 +569,9 @@ export class PCloudSource implements VaultSource {
         const file = record(entry.metadata);
         if (
           !ownedUnshared(file) ||
+          file.isfolder !== false ||
+          file.encrypted ||
+          file.isencrypted ||
           Object.hasOwn(file, "deletedfileid") ||
           typeof file.name !== "string" ||
           file.name.includes("/")
@@ -532,6 +580,10 @@ export class PCloudSource implements VaultSource {
         const name = canonicalSourcePath(file.name);
         const fileId = id(file.fileid);
         const parentId = id(file.parentfolderid);
+        if (entry.event === "deletefile") {
+          files.push({ action: "delete", fileId, parentId, name });
+          continue;
+        }
         const { size, updated, version } = this.observation(
           file,
           name,
@@ -539,21 +591,87 @@ export class PCloudSource implements VaultSource {
           "note",
         );
         if (size > PCLOUD_MAX_NOTE_BYTES) throw unavailable();
-        files.push({ fileId, parentId, name, size, updated, version });
+        files.push({
+          action: entry.event === "createfile" ? "create" : "modify",
+          fileId,
+          parentId,
+          name,
+          size,
+          updated,
+          version,
+        });
       }
       if (previous !== BigInt(head)) throw unavailable();
       return files;
     });
   }
 
-  /** Confirm a scoped note's version and ownership through the configured root. */
-  async observeOwnedNote(path: string, signal?: AbortSignal) {
-    if (this.check(path) !== "note") throw new SourceError("SOURCE_EXCLUDED");
-    return this.operation(
-      signal,
-      async (signal) =>
-        (await this.locate(path, signal, false, true, true))?.entry ?? null,
-    );
+  /** Identify direct folders through the configured root without entering them. */
+  async readDiffParentPaths(ids: ReadonlySet<string>, signal?: AbortSignal) {
+    const parents = new Map<string, string>();
+    if (!ids.size) return parents;
+    return this.operation(signal, async (signal) => {
+      const root = this.rootId;
+      const data = await this.call(
+        "listfolder",
+        this.folderSelector(root),
+        signal,
+        undefined,
+        true,
+      );
+      const folder = this.folder(data.metadata, root);
+      this.verifyFolderPath(folder);
+      if (
+        data.truncated ||
+        data.has_more ||
+        folder.truncated ||
+        folder.has_more ||
+        !ownedUnshared(folder)
+      )
+        throw unavailable();
+      const names = new Set<string>();
+      for (const value of folder.contents as unknown[]) {
+        const child = record(value);
+        if (
+          typeof child.name !== "string" ||
+          child.name.includes("/") ||
+          names.has(child.name)
+        )
+          throw unavailable();
+        names.add(child.name);
+        if (child.isfolder !== true) continue;
+        const folderId = id(child.folderid);
+        if (!ids.has(folderId)) continue;
+        this.checkChild(child, root, true);
+        if (parents.has(folderId)) throw unavailable();
+        parents.set(folderId, canonicalSourcePath(child.name));
+      }
+      return parents;
+    });
+  }
+
+  /** Recheck a scoped file or its absence in the identified owned parent. */
+  async confirmDiffChange(change: PCloudDiffChange, signal?: AbortSignal) {
+    if (this.check(change.path) !== "note")
+      throw new SourceError("SOURCE_EXCLUDED");
+    return this.operation(signal, async (signal) => {
+      const target = await this.locate(change.path, signal, false, true, true);
+      if (
+        !target ||
+        target.folderId !== change.parentId ||
+        (target.entry?.version ?? null) !== (change.current?.version ?? null)
+      )
+        return false;
+      if (!change.removedId) return true;
+      return (target.folder.contents as unknown[]).every((item) => {
+        const child = record(item);
+        this.checkChild(child, target.folderId);
+        if (child.isfolder === true) return true;
+        return (
+          child.isfolder === false && id(child.fileid) !== change.removedId
+        );
+      });
+    });
   }
   /** Observe one complete direct-child list for a durable indexing scan. */
   async observeFolder(target: PCloudFolder, signal?: AbortSignal) {

@@ -14,6 +14,7 @@ export class SyntheticPCloud {
   partial = false;
   diffError: number | null = null;
   restrictedFolder?: string;
+  diffPage?: (head: number) => unknown[];
   downloadHost = "c1.pcloud.com";
   onDownload?: () => void;
   private serial = 10;
@@ -76,6 +77,12 @@ export class SyntheticPCloud {
     if (url.pathname === "/diff") {
       if (this.diffError !== null)
         return Response.json({ result: this.diffError });
+      if (params.has("diffid") && this.diffPage)
+        return Response.json({
+          result: 0,
+          diffid: this.diffHead,
+          entries: this.diffPage(this.diffHead),
+        });
       if (
         params.get("last") !== "0" ||
         params.has("block") ||

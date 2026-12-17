@@ -160,7 +160,7 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
   fetch.mockResolvedValueOnce(
     Response.json({ result: 0, diffid: 30, entries: [event] }),
   );
-  expect(await source.readDiffModifications("25", "30")).toMatchObject([
+  expect(await source.readDiffEvents("25", "30")).toMatchObject([
     {
       fileId: "12",
       parentId: "5",
@@ -171,8 +171,23 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
   expect(
     new URLSearchParams(String(fetch.mock.calls[0]![1]?.body)).get("diffid"),
   ).toBe("25");
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      result: 0,
+      diffid: 30,
+      entries: [
+        {
+          ...event,
+          event: "deletefile",
+          metadata: { ...event.metadata, isdeleted: true },
+        },
+      ],
+    }),
+  );
+  expect(await source.readDiffEvents("25", "30")).toEqual([
+    { action: "delete", fileId: "12", parentId: "5", name: "Note.md" },
+  ]);
   for (const payload of [
-    { diffid: 30, entries: [{ ...event, event: "deletefile" }] },
     {
       diffid: 30,
       entries: [
@@ -185,11 +200,13 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
     },
     { diffid: 30, entries: [{ ...event, diffid: 29 }] },
     { diffid: 30, entries: [event], has_more: true },
+    { diffid: 30, entries: [{ ...event, diffid: 29 }] },
+    { diffid: 30, entries: [event, event] },
   ]) {
     fetch.mockResolvedValueOnce(Response.json({ result: 0, ...payload }));
-    await expect(
-      source.readDiffModifications("25", "30"),
-    ).rejects.toMatchObject({ code: "SOURCE_UNAVAILABLE" });
+    await expect(source.readDiffEvents("25", "30")).rejects.toMatchObject({
+      code: "SOURCE_UNAVAILABLE",
+    });
   }
 });
 

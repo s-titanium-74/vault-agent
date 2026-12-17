@@ -50,10 +50,9 @@ permissions. The portable core owns outcome classification and timing.
 SQLite and Workers D1 own atomic persistence. Neither runtime exposes the
 retry record or raw provider response in job status or logs.
 
-A cursor advance anywhere in the account can start a folder scan. SQLite
-performs a full observation when the cursor advances. On a
-compatible extended store, a Cron job can instead admit a bounded
-page of owned note edits after independently observing the affected paths.
-Only a validated complete folder observation can remove notes. Shared folders,
-moves, and ambiguous or unsupported events use full reconciliation.
-[Selective reconciliation](pcloud-selective-events.md)
+When a complete page contains only changes proven outside the vault, both
+runtimes can advance the validated cursor without scanning folders or changing
+the full-observation timestamp. SQLite uses full observations for in-scope
+changes. Compatible Workers stores can group proven note changes into a
+bounded selective publication. Ambiguous pages and unsupported operations
+use full reconciliation. [Selective reconciliation](pcloud-selective-events.md)
