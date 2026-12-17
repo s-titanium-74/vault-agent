@@ -86,23 +86,25 @@ export function measured(env: Env) {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const SOURCE = new Proxy(env.SOURCE, {
-    get(target, key) {
-      const value = Reflect.get(target, key);
-      if (typeof value !== "function") return value;
-      return (...args: unknown[]) => {
-        const names: Record<string, keyof typeof counts> = {
-          get: "r2Get",
-          head: "r2Head",
-          list: "r2List",
-          put: "r2Put",
-          delete: "r2Delete",
+  const SOURCE =
+    env.SOURCE &&
+    new Proxy(env.SOURCE, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          const names: Record<string, keyof typeof counts> = {
+            get: "r2Get",
+            head: "r2Head",
+            list: "r2List",
+            put: "r2Put",
+            delete: "r2Delete",
+          };
+          if (typeof key === "string" && names[key]) counts[names[key]]++;
+          return Reflect.apply(value, target, args);
         };
-        if (typeof key === "string" && names[key]) counts[names[key]]++;
-        return Reflect.apply(value, target, args);
-      };
-    },
-  });
+      },
+    });
   const AI = env.AI
     ? new Proxy(env.AI, {
         get(target, key) {
