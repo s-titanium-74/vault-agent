@@ -135,9 +135,15 @@ export function measured(env: Env) {
           const value = Reflect.get(target, key);
           if (typeof value !== "function") return value;
           return (...args: unknown[]) => {
-            if (key === "query" && Array.isArray(args[0])) {
+            if (key === "query") {
               counts.vectorQueries++;
-              counts.vectorQueryDimensions += args[0].length;
+              const vector = args[0];
+              if (
+                Array.isArray(vector) ||
+                vector instanceof Float32Array ||
+                vector instanceof Float64Array
+              )
+                counts.vectorQueryDimensions += vector.length;
             }
             if (key === "upsert" && Array.isArray(args[0]))
               counts.vectorUpserts += args[0].length;
