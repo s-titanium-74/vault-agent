@@ -904,7 +904,16 @@ it.each(["review", "direct"] as const)(
         const previous = await baseline();
         api.diffError = 2096;
         api.requests.length = 0;
-        expect((await request("/__tick")).status).toBe(200);
+        const denied = await request("/__tick");
+        expect(denied.status).toBe(200);
+        expect(denied.logs.at(-1)).toMatchObject({
+          sync: { reason: "diff_unavailable" },
+          writes: {
+            detection: { source: "measured", rows: 0 },
+            ingestion: { source: "measured", rows: expect.any(Number) },
+          },
+        });
+        expect(denied.logs.at(-1).writes.ingestion.rows).toBeGreaterThan(0);
         await finishScheduled();
         expect(api.requests.filter((r) => r.method === "/diff")).toHaveLength(
           1,
@@ -918,8 +927,21 @@ it.each(["review", "direct"] as const)(
           6 * 60 * 60 * 1000 - 30_000,
         );
         api.requests.length = 0;
-        for (let n = 0; n < 3; n++)
-          expect((await request("/__tick")).status).toBe(200);
+        for (let n = 0; n < 3; n++) {
+          const deferred = await request("/__tick");
+          expect(deferred.status).toBe(200);
+          expect(deferred.logs.at(-1)).toMatchObject({
+            sync: { reason: "diff_unavailable", result: "deferred" },
+            verification: {
+              lastVerifiedAt: { source: "measured", time: expect.any(Number) },
+              nextDueAt: { source: "estimated", time: waiting!.retry_at },
+            },
+            writes: {
+              detection: { source: "measured", rows: 0 },
+              ingestion: { source: "measured", rows: 0 },
+            },
+          });
+        }
         expect(api.requests).toHaveLength(0);
         expect(await retry()).toEqual(waiting);
         expect(await activeJob()).toBe(waitingJob);
@@ -938,7 +960,18 @@ it.each(["review", "direct"] as const)(
         expect(await retry()).toBeNull();
         expect(await baseline()).not.toEqual(previous);
         api.requests.length = 0;
-        expect((await request("/__tick")).status).toBe(200);
+        const recovered = await request("/__tick");
+        expect(recovered.status).toBe(200);
+        expect(recovered.logs.at(-1)).toMatchObject({
+          sync: { reason: "no_changes", result: "unchanged" },
+          verification: {
+            lastVerifiedAt: { source: "measured", time: expect.any(Number) },
+            nextDueAt: { source: "estimated", time: expect.any(Number) },
+          },
+        });
+        expect(JSON.stringify(recovered.logs)).not.toMatch(
+          /synthetic-token|Notes\//,
+        );
         expect(api.requests.map((r) => r.method)).toEqual(["/diff"]);
       }
       const tool = async (

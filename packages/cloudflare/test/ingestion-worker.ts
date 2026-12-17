@@ -1,6 +1,6 @@
 // Test-only entry point: scheduled handler is exercised without a real timer.
 import worker from "../src/index.js";
-import { tick } from "../src/ingestion.js";
+import { tick, type ReconciliationLog } from "../src/ingestion.js";
 import type { Env } from "../src/config.js";
 export default {
   async fetch(request: Request, env: Env) {
@@ -203,8 +203,9 @@ export default {
       };
     }
     if (new URL(request.url).pathname === "/__tick") {
-      await tick(env);
-      return Response.json({ ok: true });
+      const logs: ReconciliationLog[] = [];
+      await tick(env, (entry) => logs.push(entry));
+      return Response.json({ ok: true, logs });
     }
     const response = await worker.fetch(request, env);
     if (request.headers.has("X-Synthetic-Measure-Source"))

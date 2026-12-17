@@ -110,3 +110,4 @@ export {
   type MutationNoteDiff,
 } from "./mutation-preview.js";
 export { planCleanupBatch } from "./cleanup-budget.js";
+export type { SyncObservation, SyncReason } from "./sync-observation.js";

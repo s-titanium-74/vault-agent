@@ -169,9 +169,33 @@ it("publishes ordinary changes while the cleanup budget is exhausted", async () 
   await db
     .prepare("UPDATE index_cleanup_budget SET day=date('now'),spent=10000")
     .run();
-  unchanged(await idle());
+  const idleResult = await idle();
+  unchanged(idleResult);
+  expect(idleResult.logs[1]).toMatchObject({
+    sync: { reason: "no_changes", result: "unchanged" },
+    cleanupBudget: {
+      dailyLimit: 10000,
+      chargedRows: { source: "estimated", rows: 10000 },
+    },
+    writes: {
+      mutationMaintenance: { source: "measured", rows: 0 },
+      indexCleanup: { source: "measured", rows: 0 },
+      detection: { source: "measured", rows: 0 },
+      ingestion: { source: "measured", rows: 0 },
+      semanticCatchup: { source: "measured", rows: 0 },
+    },
+  });
   await bucket.put(prefix + "Notes/New.md", "# New\nSynthetic new note.");
-  expect((await idle()).logs[1].result).toBe("changed");
+  const changed = await idle();
+  expect(changed.logs[1].result).toBe("changed");
+  expect(changed.logs[1].writes.ingestion.rows).toBeGreaterThan(0);
+  expect(changed.logs[1].writes.ingestion.rows).toBe(
+    changed.counts.rowsWritten,
+  );
+  expect(changed.logs[1].writes.indexCleanup).toEqual({
+    source: "measured",
+    rows: 0,
+  });
   await publish();
   expect(
     (await request(`/notes/${await core.noteIdFromPath("Notes/New.md")}`))
