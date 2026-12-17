@@ -164,6 +164,24 @@ it.each([0, 1, 99, 101])(
   30000,
 );
 
+it("publishes ordinary changes while the cleanup budget is exhausted", async () => {
+  await setup();
+  await db
+    .prepare("UPDATE index_cleanup_budget SET day=date('now'),spent=10000")
+    .run();
+  unchanged(await idle());
+  await bucket.put(prefix + "Notes/New.md", "# New\nSynthetic new note.");
+  expect((await idle()).logs[1].result).toBe("changed");
+  await publish();
+  expect(
+    (await request(`/notes/${await core.noteIdFromPath("Notes/New.md")}`))
+      .status,
+  ).toBe(200);
+  expect(
+    await db.prepare("SELECT spent FROM index_cleanup_budget").first(),
+  ).toEqual({ spent: 10000 });
+});
+
 it("ignores excluded entries and tombstones, but detects attachment writes and metadata-only rewrites", async () => {
   await setup();
   await bucket.put(prefix + "Notes/secret.md", "synthetic-private-path");
