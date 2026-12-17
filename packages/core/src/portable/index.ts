@@ -109,3 +109,4 @@ export {
   previewMutationBatch,
   type MutationNoteDiff,
 } from "./mutation-preview.js";
+export { planCleanupBatch } from "./cleanup-budget.js";

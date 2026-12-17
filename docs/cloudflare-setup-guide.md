@@ -264,6 +264,12 @@ page/time budget was exhausted and a durable scan was admitted/resumed; it is
 not an unchanged result. Empty cache deletion is skipped, but eligible retention
 and optional semantic catch-up can still write during an unchanged tick.
 
+Set `vars.INDEX_CLEANUP_DAILY_WRITE_BUDGET` in the private Wrangler configuration
+to change the index cleanup allowance from its default of 10,000 D1 rows
+written per UTC day. A value of `"0"` pauses index cleanup. When the allowance
+runs low, cleanup waits for the next UTC day and source synchronization
+continues. Check the D1 dashboard for account usage.
+
 Opening a real-time viewer does not require persisted Workers Logs. Keep the
 template's `observability.enabled: false`; do not enable persisted history just
 to check console output. Real-time viewing can be sampled and is not a reliable

@@ -39,6 +39,11 @@ import {
   acknowledgeUpload,
 } from "./upload-baseline.js";
 import * as core from "@vault-agent/core/portable";
+import {
+  deleteCleanupPage,
+  indexCleanupBudget,
+  type IndexCleanupBudget,
+} from "./index-cleanup-budget.js";
 import { config, type Env } from "./config.js";
 import { CloudError, boundedBytes } from "./errors.js";
 import { D1MetadataStore } from "./d1.js";
@@ -2552,6 +2557,7 @@ export type ReconciliationLog = {
   elapsedMs?: number;
   errorCode?: string;
   mutationMaintenance?: MutationMaintenanceSummary;
+  indexCleanupFailed?: true;
 };
 const logCodes = new Set([
   ...indexRowLimitErrors,
@@ -2599,11 +2605,17 @@ export async function tick(
   }
   log({ event: "reconciliation", result: "start" });
   try {
-    config(env);
+    const { cleanupBudget } = config(env);
     const deadline = start + 20000;
     const maintenance = await maintainMutations(env, start + 2000);
-    await cleanupIncremental(env);
-    await cleanupStep(env);
+    let indexCleanupFailed: true | undefined;
+    try {
+      const budget = await indexCleanupBudget(env.DB, cleanupBudget);
+      if (budget && !(await cleanupIncremental(env, budget)))
+        await cleanupStep(env, budget);
+    } catch {
+      indexCleanupFailed = true;
+    }
     // Resume durable work before a read-only probe; uploads must remain autonomous.
     const state = await detectionFence(env);
     const resumed =
@@ -2649,6 +2661,7 @@ export async function tick(
     if (Date.now() < deadline) await advanceSemantic(env);
     log({
       event: "reconciliation",
+      ...(indexCleanupFailed ? { indexCleanupFailed } : {}),
       files: probe.files,
       pages: probe.pages,
       result: failure ? "failed" : waiting ? "deferred" : probe.result,
@@ -2712,28 +2725,54 @@ export async function detectionStatus(env: Env) {
   };
 }
 
+// Use this same predicate at selection and inside the destructive transaction.
+const expiredSnapshot = `vault_id=? AND created<?
+  AND NOT EXISTS(SELECT 1 FROM deployment WHERE revision=snapshots.revision)
+  AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('failed','complete')
+    AND snapshots.revision IN (json_extract(data,'$.revision'),json_extract(data,'$.parent')))`;
+const expiredJob = `created<? AND state IN ('complete','failed','uploading','preparing')
+  AND id IS NOT (SELECT job FROM ingestion_state WHERE id=1)
+  AND lease_until<=unixepoch()*1000`;
+
 /** One bounded cleanup step; retain snapshots and resumable plans for 24h. */
-async function cleanupStep(env: Env) {
+async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
   const cutoff = Date.now() - 86400000;
   const old = await env.DB.prepare(
-    "SELECT revision,manifest FROM snapshots WHERE vault_id=? AND created<? AND revision NOT IN (SELECT revision FROM deployment) AND revision NOT IN (SELECT json_extract(data,'$.revision') FROM ingestion_jobs WHERE state NOT IN ('failed','complete')) ORDER BY created LIMIT 1",
+    `SELECT revision,manifest FROM snapshots WHERE ${expiredSnapshot} ORDER BY created LIMIT 1`,
   )
     .bind(env.VAULT_ID, cutoff)
     .first<{ revision: string; manifest: string }>();
   if (old) {
     if (!revisionPattern.test(old.revision))
       throw new CloudError("INDEX_INCOMPATIBLE", 409);
-    const legacy =
-      (JSON.parse(old.manifest) as core.IndexManifest).schemaVersion <
-      core.NATIVE_TRIGRAM_SCHEMA_VERSION;
+    const guard = `EXISTS(SELECT 1 FROM snapshots WHERE revision=? AND ${expiredSnapshot})`;
+    const guardArgs = [old.revision, env.VAULT_ID, cutoff];
+    const deleteRows = (table: string, max: number, writesPerRow: number) =>
+      deleteCleanupPage(
+        env.DB,
+        budget,
+        table,
+        "revision=?",
+        [old.revision],
+        max,
+        writesPerRow,
+        guard,
+        guardArgs,
+      );
+    // Process grams independently of chunk size or manifest version. A former
+    // writer may have left grams behind next to a native trigram index.
+    if (await deleteRows("grams", 512, 3)) return;
+    const chunkWrites = isPCloud(env) ? 9 : 6;
+    const chunkLimit = budget.units(16, chunkWrites);
     const chunks = (
       await env.DB.prepare(
-        "SELECT chunk_id FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT 16",
+        "SELECT chunk_id FROM chunks WHERE revision=? ORDER BY chunk_id LIMIT ?",
       )
-        .bind(old.revision)
+        .bind(old.revision, Math.max(1, chunkLimit))
         .all<{ chunk_id: string }>()
     ).results;
     if (chunks.length) {
+      if (!chunkLimit) return;
       const work = (
         await env.DB.prepare(
           "SELECT vector_id FROM vector_work WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
@@ -2782,7 +2821,8 @@ async function cleanupStep(env: Env) {
           return;
         }
       }
-      await env.DB.batch(
+      await budget.run(
+        chunks.length * chunkWrites,
         chunks.flatMap((c) => [
           ...(isPCloud(env)
             ? [
@@ -2794,17 +2834,12 @@ async function cleanupStep(env: Env) {
           env.DB.prepare(
             "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
-          ...(legacy
-            ? [
-                env.DB.prepare(
-                  "DELETE FROM grams WHERE revision=? AND chunk_id=?",
-                ).bind(old.revision, c.chunk_id),
-              ]
-            : []),
           env.DB.prepare(
             "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
         ]),
+        guard,
+        guardArgs,
       );
       return;
     }
@@ -2818,72 +2853,75 @@ async function cleanupStep(env: Env) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
     }
-    if (isPCloud(env)) {
-      let moreLexicalRows = false;
-      const tables = [
-        `fts_${old.revision}`,
-        core.nativeTrigramTable(old.revision),
-      ];
-      for (const fts of tables) {
-        const exists = await env.DB.prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        )
-          .bind(fts)
-          .first();
-        if (!exists) continue;
-        const trimmed = await env.DB.prepare(
-          `DELETE FROM ${fts} WHERE rowid IN (SELECT rowid FROM ${fts} ORDER BY rowid LIMIT 256)`,
-        ).run();
-        moreLexicalRows ||= (trimmed.meta.changes ?? 0) >= 256;
-      }
-      if (moreLexicalRows) return;
-      const notes = await env.DB.prepare(
-        "SELECT path FROM notes WHERE revision=? ORDER BY path LIMIT 64",
+    for (const table of [
+      `fts_${old.revision}`,
+      core.nativeTrigramTable(old.revision),
+    ]) {
+      const exists = await env.DB.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
       )
-        .bind(old.revision)
-        .all<{ path: string }>();
-      if (notes.results.length) {
-        const paths = JSON.stringify(notes.results.map((note) => note.path));
-        await env.DB.batch(
-          ["notes", "sources", "source_observations"].map((table) =>
-            env.DB.prepare(
-              `DELETE FROM ${table} WHERE revision=? AND path IN (SELECT value FROM json_each(?))`,
-            ).bind(old.revision, paths),
+        .bind(table)
+        .first();
+      if (!exists) continue;
+      const row = await env.DB.prepare(
+        `SELECT rowid FROM ${table} LIMIT 1`,
+      ).first();
+      const lexicalRows = Math.max(1, budget.units(16, 32));
+      await budget.run(
+        "fts",
+        [
+          env.DB.prepare(
+            row
+              ? `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} ORDER BY rowid LIMIT ${lexicalRows})`
+              : `DROP TABLE IF EXISTS ${table}`,
           ),
-        );
-        return;
-      }
+        ],
+        guard,
+        guardArgs,
+      );
+      return;
     }
-    await env.DB.batch([
-      env.DB.prepare(`DROP TABLE IF EXISTS fts_${old.revision}`),
-      env.DB.prepare(
-        `DROP TABLE IF EXISTS ${core.nativeTrigramTable(old.revision)}`,
-      ),
-      env.DB.prepare("DELETE FROM notes WHERE revision=?").bind(old.revision),
-      env.DB.prepare("DELETE FROM sources WHERE revision=?").bind(old.revision),
-      env.DB.prepare("DELETE FROM source_objects WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM source_observations WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM publications WHERE store=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_vectors WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM embedding_generations WHERE revision=?").bind(
-        old.revision,
-      ),
-      env.DB.prepare("DELETE FROM snapshots WHERE revision=?").bind(
-        old.revision,
-      ),
-    ]);
+    for (const [table, cost] of [
+      ["notes", 6], // Four index/table writes plus a large-note row and its index.
+      ["sources", 2],
+      ["source_objects", 3],
+      ["source_observations", 3],
+      ["publications", 2],
+      ["ingestion_vectors", 3],
+      ["embedding_generations", 2],
+    ] as const) {
+      if (table === "publications") {
+        if (
+          await deleteCleanupPage(
+            env.DB,
+            budget,
+            table,
+            "store=?",
+            [old.revision],
+            1,
+            cost,
+            guard,
+            guardArgs,
+          )
+        )
+          return;
+      } else if (await deleteRows(table, 64, cost)) return;
+    }
+    // The snapshot and its optional pCloud size row each have a primary index.
+    await budget.run(
+      4,
+      [
+        env.DB.prepare("DELETE FROM snapshots WHERE revision=?").bind(
+          old.revision,
+        ),
+      ],
+      guard,
+      guardArgs,
+    );
     return;
   }
   const abandoned = await env.DB.prepare(
-    "SELECT id,kind,data FROM ingestion_jobs WHERE created<? AND state IN ('complete','failed','uploading','preparing') AND id IS NOT (SELECT job FROM ingestion_state WHERE id=1) ORDER BY created LIMIT 1",
+    `SELECT id,kind,data FROM ingestion_jobs WHERE ${expiredJob} ORDER BY created LIMIT 1`,
   )
     .bind(cutoff)
     .first<{ id: string; kind: string; data: string }>();
@@ -2891,34 +2929,40 @@ async function cleanupStep(env: Env) {
     const data = JSON.parse(abandoned.data) as Data & {
       cleanupCursor?: string;
     };
+    const guard = `EXISTS(SELECT 1 FROM ingestion_jobs WHERE id=? AND ${expiredJob})`;
+    const guardArgs = [abandoned.id, cutoff];
     // A crash after R2 PUT but before the fenced checkpoint can leave no receipt.
-    // Discover those objects by the owned job prefix; never delete published refs.
     if (
       !isPCloud(env) &&
       abandoned.kind === "scan" &&
       data.parent &&
-      revisionPattern.test(data.parent)
+      revisionPattern.test(data.parent) &&
+      data.cleanupCursor !== ""
     ) {
+      const limit = budget.units(100, 2) - 1;
+      if (limit < 1) return;
       const page = await env.SOURCE!.list({
         prefix: `${env.VAULT_ID}/${data.parent}/.updates/${abandoned.id}/`,
-        limit: 100,
+        limit,
         cursor: data.cleanupCursor,
       });
-      if (page.objects.length)
-        await env.DB.prepare(
-          "INSERT OR IGNORE INTO retired_objects SELECT value,? FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM source_objects WHERE object_key=value)",
-        )
-          .bind(
-            Date.now(),
-            JSON.stringify(page.objects.map((object) => object.key)),
-          )
-          .run();
-      if (page.truncated) {
-        await env.DB.prepare(
-          "UPDATE ingestion_jobs SET data=json_set(data,'$.cleanupCursor',?) WHERE id=?",
-        )
-          .bind(page.cursor, abandoned.id)
-          .run();
+      if (page.objects.length || page.truncated || data.cleanupCursor) {
+        await budget.run(
+          page.objects.length * 2 + 1,
+          [
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO retired_objects SELECT value,? FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM source_objects WHERE object_key=value)",
+            ).bind(
+              Date.now(),
+              JSON.stringify(page.objects.map((object) => object.key)),
+            ),
+            env.DB.prepare(
+              "UPDATE ingestion_jobs SET data=json_set(data,'$.cleanupCursor',?) WHERE id=?",
+            ).bind(page.truncated ? page.cursor : "", abandoned.id),
+          ],
+          guard,
+          guardArgs,
+        );
         return;
       }
     }
@@ -2930,42 +2974,58 @@ async function cleanupStep(env: Env) {
       await env.SOURCE!.delete(objects.objects.map((o) => o.key));
       return;
     }
-    if (isPCloud(env) && abandoned.kind === "scan") {
-      const pruned = await env.DB.batch(
-        ["pcloud_scan_nodes", "pcloud_link_names", "ingestion_entries"].map(
-          (table) =>
-            env.DB.prepare(
-              `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE job=? LIMIT 500)`,
-            ).bind(abandoned.id),
-        ),
-      );
-      if (pruned.some((result) => (result.meta.changes ?? 0) >= 500)) return;
+    for (const [table, cost] of [
+      ...(isPCloud(env)
+        ? ([
+            ["pcloud_scan_nodes", 4],
+            ["pcloud_link_names", 2],
+          ] as const)
+        : []),
+      ["prepared_deltas", 2],
+      ["ingestion_entries", 3],
+    ] as const) {
+      if (
+        await deleteCleanupPage(
+          env.DB,
+          budget,
+          table,
+          "job=?",
+          [abandoned.id],
+          128,
+          cost,
+          guard,
+          guardArgs,
+        )
+      )
+        return;
     }
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM prepared_deltas WHERE job=?").bind(
-        abandoned.id,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_entries WHERE job=?").bind(
-        abandoned.id,
-      ),
-      env.DB.prepare("DELETE FROM ingestion_jobs WHERE id=?").bind(
-        abandoned.id,
-      ),
-    ]);
+    await budget.run(
+      3,
+      [
+        env.DB.prepare("DELETE FROM ingestion_jobs WHERE id=?").bind(
+          abandoned.id,
+        ),
+      ],
+      guard,
+      guardArgs,
+    );
     return;
   }
   // Keep exact-input cache entries while a target can still reference them.
-  const cache = await env.DB.prepare(
-    "SELECT 1 FROM embedding_cache c WHERE c.created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key) AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing')) LIMIT 1",
-  )
-    .bind(cutoff)
-    .first();
-  if (!cache) return;
-  await env.DB.prepare(
-    "DELETE FROM embedding_cache WHERE key IN (SELECT c.key FROM embedding_cache c WHERE c.created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key) LIMIT 16) AND NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))",
-  )
-    .bind(cutoff)
-    .run();
+  const idle =
+    "NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))";
+  await deleteCleanupPage(
+    env.DB,
+    budget,
+    "embedding_cache",
+    `created<? AND NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=embedding_cache.key)
+    AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=embedding_cache.key) AND ${idle}`,
+    [cutoff],
+    16,
+    2,
+    idle,
+    [],
+  );
 }
 
 async function cleanupPending(env: Env) {

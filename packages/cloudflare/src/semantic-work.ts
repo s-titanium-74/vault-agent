@@ -1,3 +1,4 @@
+import type { IndexCleanupBudget } from "./index-cleanup-budget.js";
 import { isPCloud } from "./source.js";
 import * as core from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
@@ -181,47 +182,77 @@ export async function advanceSemantic(env: Env) {
 }
 
 /** Only unreferenced, aged immutable objects and vector versions can be reclaimed. */
-export async function cleanupIncremental(env: Env) {
+export async function cleanupIncremental(env: Env, budget: IndexCleanupBudget) {
   const cutoff = Date.now() - 86400000;
+  const limit = budget.units(16, 2);
+  if (!limit) return false;
   // Pausing reclamation while a writer prepares avoids reference resurrection races.
-  const writer = await env.DB.prepare(
-    "SELECT 1 AS busy FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing') LIMIT 1",
-  ).first();
-  if (writer) return;
-  const objects = (
+  const idle =
+    "NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))";
+  const writer = await env.DB.prepare(`SELECT NOT (${idle}) AS busy`).first<{
+    busy: number;
+  }>();
+  if (writer?.busy) return false;
+  const objectEligible = `retired<? AND NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=retired_objects.object_key)
+    AND NOT EXISTS(SELECT 1 FROM sources s LEFT JOIN source_objects o ON o.revision=s.revision AND o.path=s.path
+     WHERE o.object_key IS NULL AND ?||'/'||s.revision||'/'||s.path=retired_objects.object_key)`;
+  const objects = isPCloud(env)
+    ? []
+    : (
+        await env.DB.prepare(
+          `SELECT object_key FROM retired_objects WHERE ${objectEligible} AND substr(object_key,1,?)=? LIMIT ?`,
+        )
+          .bind(
+            cutoff,
+            env.VAULT_ID,
+            env.VAULT_ID.length + 1,
+            `${env.VAULT_ID}/`,
+            limit,
+          )
+          .all<{ object_key: string }>()
+      ).results;
+  if (objects.length) {
+    await env.SOURCE!.delete(objects.map(({ object_key }) => object_key));
+    await budget.run(
+      objects.length * 2,
+      [
+        env.DB.prepare(
+          `DELETE FROM retired_objects WHERE ${objectEligible} AND object_key IN (SELECT value FROM json_each(?))`,
+        ).bind(
+          cutoff,
+          env.VAULT_ID,
+          JSON.stringify(objects.map(({ object_key }) => object_key)),
+        ),
+      ],
+      idle,
+    );
+    return true;
+  }
+  if (!config(env).semantic) return false;
+  const vectorEligible =
+    "retired<? AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.vector_id=retired_vectors.vector_id)";
+  const records = (
     await env.DB.prepare(
-      "SELECT object_key FROM retired_objects WHERE retired<? AND NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=retired_objects.object_key) AND NOT EXISTS(SELECT 1 FROM sources s LEFT JOIN source_objects o ON o.revision=s.revision AND o.path=s.path WHERE o.object_key IS NULL AND ?||'/'||s.revision||'/'||s.path=retired_objects.object_key) LIMIT 16",
+      `SELECT vector_id FROM retired_vectors WHERE ${vectorEligible} LIMIT ?`,
     )
-      .bind(cutoff, env.VAULT_ID)
-      .all<{ object_key: string }>()
+      .bind(cutoff, limit)
+      .all<{ vector_id: string }>()
   ).results;
-  for (const object of isPCloud(env) ? [] : objects) {
-    if (!object.object_key.startsWith(`${env.VAULT_ID}/`)) continue;
-    await env.SOURCE!.delete(object.object_key);
-    await env.DB.prepare("DELETE FROM retired_objects WHERE object_key=?")
-      .bind(object.object_key)
-      .run();
+  if (!records.length) return false;
+  const ids = records.map(({ vector_id }) => vector_id);
+  const remaining = await env.VECTORS!.getByIds(ids);
+  if (remaining.length) {
+    await env.VECTORS!.deleteByIds(remaining.map(({ id }) => id));
+    return true;
   }
-  if (config(env).semantic) {
-    const records = (
-      await env.DB.prepare(
-        "SELECT vector_id FROM retired_vectors WHERE retired<? AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.vector_id=retired_vectors.vector_id) LIMIT 16",
-      )
-        .bind(cutoff)
-        .all<{ vector_id: string }>()
-    ).results;
-    if (records.length) {
-      const remaining = await env.VECTORS!.getByIds(
-        records.map((r) => r.vector_id),
-      );
-      if (remaining.length) {
-        await env.VECTORS!.deleteByIds(remaining.map((r) => r.id));
-        return;
-      }
-      for (const r of records)
-        await env.DB.prepare("DELETE FROM retired_vectors WHERE vector_id=?")
-          .bind(r.vector_id)
-          .run();
-    }
-  }
+  await budget.run(
+    ids.length * 2,
+    [
+      env.DB.prepare(
+        `DELETE FROM retired_vectors WHERE ${vectorEligible} AND vector_id IN (SELECT value FROM json_each(?))`,
+      ).bind(cutoff, JSON.stringify(ids)),
+    ],
+    idle,
+  );
+  return true;
 }

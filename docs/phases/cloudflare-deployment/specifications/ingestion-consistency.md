@@ -152,6 +152,33 @@ hours and is cleaned on subsequent admin advances; idle deployments require
 explicit admin cleanup/teardown. Deletion from storage and backups is distinct
 from API revocation. Never delete unrelated bucket prefixes or another vault.
 
+### Daily D1 cleanup budget
+
+Scheduled index cleanup shares one UTC daily budget per Worker database.
+`INDEX_CLEANUP_DAILY_WRITE_BUDGET` defaults to 10,000 D1 rows written and
+accepts a nonnegative integer (zero pauses cleanup). This budget covers index
+maintenance. Synchronization, publication, mutation history maintenance, and
+the Cloudflare account quota have independent consumption. When the remaining
+budget cannot fund the next operation, reconciliation continues and cleanup
+can resume on the next UTC day.
+
+Core sizes each batch from the remaining budget and expected write cost.
+Workers reserve allowance before a batch, fence concurrent maintenance and
+record D1's actual `meta.rows_written`, including secondary indexes and budget
+bookkeeping. A lost result leaves the reservation charged. The transaction
+rechecks retention and eligibility before each batch of deletions.
+
+Legacy grams have a separate bounded deletion step so one large chunk can be
+cleaned up over several days. Ordinary table batches reserve their row and
+index estimates. FTS cleanup reserves all remaining allowance while it deletes
+up to 16 rows or drops one empty table. The page shrinks according to an
+allowance of 32 writes per row, with a one-row fallback for smaller remaining
+allowances. If D1 writes more than estimated, further work
+pauses after that statement. Cloudflare does not publish a numeric write
+ceiling for FTS internals, so the upper bound on unexpected FTS work is one
+such statement. A transaction that starts before midnight can finish on the
+next day. Use the D1 dashboard for account-level consumption.
+
 Persist intent before each external write, record receipts/checkpoints, and
 retry idempotently after crashes. If publication succeeded but its response
 was lost, retry reports the already published revision. Partial staging leaves

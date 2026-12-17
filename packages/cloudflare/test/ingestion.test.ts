@@ -156,6 +156,7 @@ beforeAll(async () => {
     "0005_source_observations.sql",
     "0006_upload_baselines.sql",
     "0016_pcloud_large_notes.sql",
+    "0020_index_cleanup_budget.sql",
   ])
     for (const sql of (await readFile("migrations/" + file, "utf8"))
       .replace(/--[^\n]*/g, "")
@@ -469,8 +470,7 @@ it("reclaims expired snapshots/staging incrementally and preserves active/unrela
     .prepare("UPDATE ingestion_jobs SET created=0 WHERE id=?")
     .bind(completed!.id)
     .run();
-  await tick();
-  await tick();
+  for (let n = 0; n < 6; n++) await tick();
   expect(
     await db
       .prepare("SELECT id FROM ingestion_jobs WHERE id=?")

@@ -29,6 +29,7 @@ export type Env = Omit<
   PCLOUD_FOLDER_ID?: string;
   PCLOUD_ACCESS_TOKEN?: string;
   PCLOUD_DIFF_ENABLED?: string;
+  INDEX_CLEANUP_DAILY_WRITE_BUDGET?: string;
   READ_TOKEN: string;
   ADMIN_TOKEN: string;
   READWRITE_TOKEN?: string;
@@ -135,7 +136,15 @@ export function config(env: Env) {
         !/^[A-Za-z0-9._-]{1,64}$/.test(env.EMBEDDING_MODEL_REVISION))
     )
       throw new Error();
+    const cleanupBudgetInput = env.INDEX_CLEANUP_DAILY_WRITE_BUDGET ?? "10000";
+    const cleanupBudget = Number(cleanupBudgetInput);
+    if (
+      !/^\d+$/.test(cleanupBudgetInput) ||
+      !Number.isSafeInteger(cleanupBudget)
+    )
+      throw new Error();
     return {
+      cleanupBudget,
       semantic,
       write,
       allowed: sourcePolicy(includes, strings(env.EXCLUDE_PATHS)),
