@@ -1,6 +1,8 @@
 import {
   isPCloud,
   pcloudSource,
+  pcloudRootIdentity,
+  assertPublishedPCloudIndexRoot,
   readPCloudEntries,
   readPCloudEntry,
 } from "./source.js";
@@ -79,7 +81,7 @@ type Data = {
   parent: string | null;
   cursor?: string;
   signature?: string;
-  manifest: core.IndexManifest;
+  manifest: core.IndexManifest & { pcloudRoot?: string };
   includes?: string[];
   deletes?: string[];
   requireEmbeddings?: boolean;
@@ -301,6 +303,7 @@ async function policyDigest(env: Env) {
       core.INDEX_SCHEMA_VERSION,
       core.TARGET_CHUNK_SIZE,
       core.MAX_CHUNK_SIZE,
+      ...(env.PCLOUD_FOLDER_PATH === undefined ? [] : [env.PCLOUD_FOLDER_PATH]),
     ]),
   );
 }
@@ -490,6 +493,11 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
 }
 async function newData(env: Env, parent: string | null): Promise<Data> {
   const current = await publication(env);
+  const pcloudRoot = await pcloudRootIdentity(env);
+  const manifest = {
+    ...emptyManifest(env),
+    ...(pcloudRoot ? { pcloudRoot } : {}),
+  };
   return {
     layout: 2,
     observations: 1,
@@ -497,7 +505,7 @@ async function newData(env: Env, parent: string | null): Promise<Data> {
     parentEpoch: current?.epoch ?? 0,
     revision: await core.contentRevision(crypto.randomUUID()),
     parent,
-    manifest: emptyManifest(env),
+    manifest,
     semantic: config(env).semantic,
     policy: await policyDigest(env),
   };
@@ -839,6 +847,7 @@ async function startScan(
   newScan = false,
   selective?: SelectiveAdmission,
 ) {
+  await assertPublishedPCloudIndexRoot(env);
   if (requireEmbeddings && !config(env).semantic)
     throw new CloudError("EMBEDDING_UNAVAILABLE", 503);
   const existing = await env.DB.prepare(
@@ -982,8 +991,10 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
       job.kind === "scan" &&
       config(env).semantic &&
       (await publication(env))?.snapshot === completed.revision
-    )
+    ) {
+      await assertPublishedPCloudIndexRoot(env);
       await advanceSemantic(env);
+    }
     return jobStatus(env, id);
   }
   if (["failed", "uploading", "preparing"].includes(job.state))
@@ -1325,7 +1336,7 @@ async function step(
       parentSnapshot: d.parentSnapshot,
       parentEpoch: d.parentEpoch,
       revision: await core.contentRevision(crypto.randomUUID()),
-      manifest: emptyManifest(env),
+      manifest: { ...emptyManifest(env), pcloudRoot: d.manifest.pcloudRoot },
       policy: d.policy,
       semantic: d.semantic,
       force: d.force,
@@ -2527,6 +2538,7 @@ export type ReconciliationLog = {
   mutationMaintenance?: MutationMaintenanceSummary;
 };
 const logCodes = new Set([
+  "INDEX_INCOMPATIBLE",
   ...indexRowLimitErrors,
   "CONFIG_INVALID",
   "UPLOAD_TOO_LARGE",
@@ -2573,6 +2585,7 @@ export async function tick(
   log({ event: "reconciliation", result: "start" });
   try {
     config(env);
+    await assertPublishedPCloudIndexRoot(env);
     const deadline = start + 20000;
     const maintenance = await maintainMutations(env, start + 2000);
     await cleanupIncremental(env);

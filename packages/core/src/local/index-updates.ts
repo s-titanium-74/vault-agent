@@ -76,6 +76,9 @@ export async function updateLocalIndex(
           config.embedding,
           sequence,
           config.vault.pcloud!.access_token,
+          ...(config.vault.pcloud!.folder_path === undefined
+            ? []
+            : [config.vault.pcloud!.folder_path]),
         ]),
       );
     const readHead = (signal?: AbortSignal) => remote.readDiffHead(signal);

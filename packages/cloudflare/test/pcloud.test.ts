@@ -1539,3 +1539,200 @@ it("batches deep sibling reads and skips unchanged link rows during pCloud build
     await mf.dispose();
   }
 });
+
+it("requires a pinned Worker folder and isolates publications and cursors when configuration changes", async () => {
+  const api = new SyntheticPCloud();
+  const root = "Synthetic Library/Example Vault";
+  api.set(root + "/Notes/Apple.md", "# Apple\n\nSynthetic orchard.\n");
+  api.set(root + "/Private/Secret.md", "# Unselected\n");
+  api.set("Outside.md", "# Outside\n");
+  const bundle = await build({
+    entryPoints: ["test/ingestion-worker.ts"],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    tsconfig: "tsconfig.json",
+  });
+  const admin = "a".repeat(64);
+  const reader = "b".repeat(64);
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: bundle.outputFiles[0]!.text,
+      compatibilityDate: "2026-10-29",
+      d1Databases: { DB: "pcloud-path-synthetic" },
+      outboundService: async (request) =>
+        api.fetch(request.url, {
+          method: request.method,
+          body: request.method === "POST" ? await request.text() : undefined,
+        }),
+      ratelimits: {
+        REQUEST_LIMITER: {
+          namespace_id: "1051",
+          simple: { limit: 100000, period: 60 },
+        },
+      },
+      bindings: {
+        VAULT_ID: "11111111-1111-4111-8111-111111111111",
+        READ_TOKEN: reader,
+        ADMIN_TOKEN: admin,
+        INCLUDE_PATHS: '["Notes"]',
+        EXCLUDE_PATHS: "[]",
+        ALLOWED_ORIGINS: "[]",
+        PROFILE_VALUE_ALLOWLIST: "[]",
+        INGESTION_ENABLED: "true",
+        EXTERNAL_EMBEDDING_CONSENT: "false",
+        SOURCE_PROVIDER: "pcloud",
+        PCLOUD_REGION: "eu",
+        PCLOUD_FOLDER_PATH: "/" + root,
+        PCLOUD_ACCESS_TOKEN: "synthetic-token",
+      },
+    }),
+  );
+  try {
+    const db = await mf.getD1Database("DB");
+    for (const file of (await readdir("migrations"))
+      .filter((f) => f.endsWith(".sql"))
+      .sort())
+      for (const sql of (await readFile("migrations/" + file, "utf8"))
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .filter((s) => s.trim()))
+        await db.prepare(sql).run();
+    let selector: string | undefined;
+    const request = async (route: string, payload?: unknown, token = admin) => {
+      const response = await mf.dispatchFetch(
+        "https://vault.example.invalid" + route,
+        {
+          method: payload === undefined ? "GET" : "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            ...(selector === undefined
+              ? {}
+              : { "X-Synthetic-PCloud-Selector": selector }),
+          },
+          ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+        },
+      );
+      return { status: response.status, ...((await response.json()) as any) };
+    };
+    expect((await request("/pcloud/check", undefined, reader)).status).toBe(
+      403,
+    );
+    expect(await request("/index", {})).toMatchObject({
+      status: 503,
+      error: { code: "CONFIG_INVALID" },
+    });
+    expect(api.requests).toHaveLength(0);
+    const checked = await request("/pcloud/check");
+    expect(checked).toMatchObject({
+      status: 200,
+      data: {
+        folderPath: "/" + root,
+        includes: ["Notes"],
+        excludes: [],
+        region: "eu",
+      },
+    });
+    expect(api.requests).toHaveLength(1);
+    expect(api.requests[0]!.params.get("path")).toBe("/" + root);
+    expect(
+      await db.prepare("SELECT count(*) AS n FROM ingestion_jobs").first("n"),
+    ).toBe(0);
+
+    const id = checked.data.folderId;
+    selector = `/${root}|${id}`;
+    api.restrictedFolder = root;
+    const finish = async (job: {
+      jobId: string;
+      checkpoint: number;
+      state: string;
+    }) => {
+      for (
+        let i = 0;
+        i < 90 && !["complete", "failed"].includes(job.state);
+        ++i
+      )
+        job = (
+          await request(`/jobs/${job.jobId}/advance`, {
+            checkpoint: job.checkpoint,
+          })
+        ).data;
+      expect(job).toMatchObject({ state: "complete" });
+      return job;
+    };
+    await finish((await request("/index", {})).data);
+    const baseline = () =>
+      db
+        .prepare("SELECT scope FROM pcloud_diff_baseline WHERE id=1")
+        .first("scope");
+    const originalScope = await baseline();
+    expect(originalScope).toMatch(/^[\da-f]{64}$/);
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 200,
+    });
+    expect(
+      (await request("/search", { query: "Unselected" })).data.results,
+    ).toEqual([]);
+    const previousPublication = await db
+      .prepare("SELECT revision FROM deployment")
+      .first("revision");
+
+    selector = `/${root}|9999`;
+    expect(await request("/pcloud/check")).toMatchObject({
+      status: 409,
+      error: { code: "SOURCE_REVISION_MISMATCH" },
+    });
+    expect(await request("/index", {})).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    expect(await baseline()).toBe(originalScope);
+    expect(
+      await db.prepare("SELECT revision FROM deployment").first("revision"),
+    ).toBe(previousPublication);
+
+    selector = `/${root}|${id}`;
+    api.set(root + "/Notes/Apple.md", "# Apple\n\nUpdated orchard.\n");
+    await finish((await request("/index", {})).data);
+    expect(await request("/search", { query: "Updated" })).toMatchObject({
+      status: 200,
+    });
+
+    const moved = "Elsewhere/Renamed Vault";
+    api.moveFolder(root, moved);
+    api.restrictedFolder = moved;
+    expect(await request("/pcloud/check")).toMatchObject({
+      status: 404,
+      error: { code: "SOURCE_NOT_FOUND" },
+    });
+    selector = `/${moved}|${id}`;
+    await finish((await request("/reindex", {})).data);
+    expect(await baseline()).not.toBe(originalScope);
+    expect(await request("/search", { query: "Updated" })).toMatchObject({
+      status: 200,
+    });
+
+    await db
+      .prepare(
+        "UPDATE snapshots SET manifest=json_remove(manifest,'$.pcloudRoot') WHERE revision=(SELECT revision FROM deployment)",
+      )
+      .run();
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 409,
+      error: { code: "INDEX_INCOMPATIBLE" },
+    });
+    selector = `|${id}`;
+    expect(await request("/search", { query: "Apple" })).toMatchObject({
+      status: 200,
+    });
+  } finally {
+    await mf.dispose();
+  }
+}, 60000);

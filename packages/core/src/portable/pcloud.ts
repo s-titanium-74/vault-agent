@@ -22,7 +22,8 @@ import {
 export interface PCloudOptions {
   vaultId: string;
   region: "us" | "eu";
-  folderId: string;
+  folderId?: string;
+  folderPath?: string;
   accessToken: string;
   includes: readonly string[];
   excludes?: readonly string[];
@@ -31,6 +32,13 @@ export interface PCloudOptions {
   writesEnabled?: boolean;
   fetch?: typeof fetch;
 }
+export function validatePCloudFolderPath(path: string): string {
+  if (typeof path !== "string" || !path.startsWith("/") || path.length > 512)
+    throw new SourceError("INVALID_PATH");
+  canonicalSourcePath(path.slice(1));
+  return path;
+}
+
 export interface PCloudObservation<K extends SourceEntry["kind"] = "note"> {
   path: string;
   kind: K;
@@ -186,7 +194,8 @@ export class PCloudSource implements VaultSource {
     if (
       !options.includes.length ||
       !["us", "eu"].includes(options.region) ||
-      !/^\d+$/.test(options.folderId) ||
+      (options.folderId === undefined && options.folderPath === undefined) ||
+      (options.folderId !== undefined && !/^\d+$/.test(options.folderId)) ||
       !options.accessToken ||
       (options.maxNotes !== undefined &&
         (!Number.isSafeInteger(options.maxNotes) || options.maxNotes < 1)) ||
@@ -196,6 +205,8 @@ export class PCloudSource implements VaultSource {
           options.timeoutMs > 120000))
     )
       throw unavailable();
+    if (options.folderPath !== undefined)
+      validatePCloudFolderPath(options.folderPath);
     this.vaultId = options.vaultId;
     this.allowed = sourcePolicy(options.includes, options.excludes);
     this.api =
@@ -323,6 +334,82 @@ export class PCloudSource implements VaultSource {
       throw unavailable();
     return m;
   }
+  /** Inspect a folder selector without downloading files or altering source state. */
+  async checkConnection(signal?: AbortSignal) {
+    const folderId = await this.operation(signal, (signal) =>
+      this.resolveFolderSelection(signal),
+    );
+    return {
+      region: this.options.region,
+      folderId,
+      ...(this.options.folderPath === undefined
+        ? {}
+        : { folderPath: this.options.folderPath }),
+      includes: [...this.options.includes],
+      excludes: [...(this.options.excludes ?? [])],
+    };
+  }
+
+  private async resolveFolderSelection(signal: AbortSignal) {
+    const path = this.options.folderPath;
+    const data = await this.call(
+      "listfolder",
+      path === undefined ? { folderid: this.rootId } : { path },
+      signal,
+    );
+    const metadata = record(data.metadata);
+    const folderId = id(metadata.folderid);
+    this.folder(metadata, folderId);
+    this.verifyFolderPath(metadata);
+    if (
+      data.truncated ||
+      data.has_more ||
+      metadata.truncated ||
+      metadata.has_more
+    )
+      throw unavailable();
+    if (
+      (path !== undefined &&
+        (metadata.name !== path.split("/").at(-1) || /^0+$/.test(folderId))) ||
+      (this.options.folderId !== undefined &&
+        folderId !== this.options.folderId)
+    )
+      throw new SourceError("SOURCE_REVISION_MISMATCH");
+    return folderId;
+  }
+
+  private folderSelector(
+    folderid: string,
+    relativePath = "",
+  ): Record<string, string> {
+    const root = this.options.folderPath;
+    return root === undefined
+      ? { folderid }
+      : {
+          path: relativePath
+            ? `${root}/${canonicalSourcePath(relativePath)}`
+            : root,
+        };
+  }
+
+  private verifyFolderPath(metadata: Metadata, relativePath = "") {
+    const root = this.options.folderPath;
+    if (root === undefined) return;
+    const expected = relativePath ? `${root}/${relativePath}` : root;
+    if (metadata.path !== expected)
+      throw new SourceError("SOURCE_REVISION_MISMATCH");
+  }
+
+  private async confirmPinnedConnection(signal: AbortSignal) {
+    if (this.options.folderId === undefined) throw unavailable();
+    await this.resolveFolderSelection(signal);
+  }
+
+  private get rootId(): string {
+    if (this.options.folderId === undefined) throw unavailable();
+    return this.options.folderId;
+  }
+
   private observation<K extends SourceEntry["kind"]>(
     m: Metadata,
     path: string,
@@ -365,6 +452,10 @@ export class PCloudSource implements VaultSource {
   /** Read the account change cursor without requesting event payloads. */
   async readDiffHead(signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
+      if (this.options.folderPath !== undefined) {
+        // A diff cursor alone cannot establish that the pinned path still exists.
+        await this.confirmPinnedConnection(signal);
+      }
       const data = await this.call(
         "diff",
         { last: "0" },
@@ -393,6 +484,7 @@ export class PCloudSource implements VaultSource {
   ) {
     return this.operation(signal, async (signal) => {
       if (
+        this.options.folderId === undefined ||
         !isPCloudDiffCursor(after) ||
         !isPCloudDiffCursor(head) ||
         BigInt(after) >= BigInt(head)
@@ -464,11 +556,14 @@ export class PCloudSource implements VaultSource {
   /** Observe one complete direct-child list for a durable indexing scan. */
   async observeFolder(target: PCloudFolder, signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
+      const rootId = this.rootId;
+      if (!target.path && target.id !== rootId)
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
       let data;
       try {
         data = await this.call(
           "listfolder",
-          { folderid: target.id },
+          this.folderSelector(target.id, target.path),
           signal,
           undefined,
           true,
@@ -480,7 +575,14 @@ export class PCloudSource implements VaultSource {
           throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
         throw error;
       }
-      const folder = this.folder(data.metadata, target.id);
+      const metadata = record(data.metadata);
+      if (
+        this.options.folderPath !== undefined &&
+        id(metadata.folderid) !== target.id
+      )
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
+      const folder = this.folder(metadata, target.id);
+      this.verifyFolderPath(folder, target.path);
       if (
         data.truncated ||
         data.has_more ||
@@ -549,9 +651,11 @@ export class PCloudSource implements VaultSource {
     signal?: AbortSignal,
   ): Promise<PCloudObservation<K>[]> {
     return this.operation(signal, async (signal) => {
+      if (this.options.folderPath !== undefined)
+        await this.confirmPinnedConnection(signal);
       const data = await this.call(
         "listfolder",
-        { folderid: this.options.folderId, recursive: "1" },
+        { folderid: this.rootId, recursive: "1" },
         signal,
       );
       if (data.truncated || data.has_more) throw unavailable();
@@ -596,7 +700,7 @@ export class PCloudSource implements VaultSource {
           }
         }
       };
-      walk(data.metadata, this.options.folderId, "", 0);
+      walk(data.metadata, this.rootId, "", 0);
       return items.sort((a, b) =>
         a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
       );
@@ -629,16 +733,24 @@ export class PCloudSource implements VaultSource {
     const kind = this.check(path);
     const segments = path.split("/");
     if (segments.length > 64) throw new SourceError("SOURCE_EXCLUDED");
-    let folderId = this.options.folderId;
+    let folderId = this.rootId;
     for (let i = 0; i < segments.length; i++) {
+      const parentPath = segments.slice(0, i).join("/");
       const data = await this.call(
         "listfolder",
-        { folderid: folderId },
+        this.folderSelector(folderId, parentPath),
         signal,
         undefined,
         reportTemporaryErrors,
       );
-      const folder = this.folder(data.metadata, folderId);
+      const metadata = record(data.metadata);
+      if (
+        this.options.folderPath !== undefined &&
+        id(metadata.folderid) !== folderId
+      )
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
+      const folder = this.folder(metadata, folderId);
+      this.verifyFolderPath(folder, parentPath);
       if (
         data.truncated ||
         data.has_more ||

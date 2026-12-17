@@ -375,9 +375,7 @@ stay in pCloud.
 
 Use a dedicated pCloud folder and a synthetic Markdown note for the first
 deployment. Obtain a [pCloud OAuth access token](https://docs.pcloud.com/methods/oauth_2.0/authorize.html)
-and the numeric `folderid` using
-[pCloud listfolder](https://docs.pcloud.com/methods/folder/listfolder.html).
-This setup keeps originals in pCloud and stores the derived index in D1.
+in the region where the folder is stored. This setup keeps originals in pCloud and stores the derived index in D1.
 It requires no R2 bucket or R2 binding.
 
 From the repository root, install dependencies, authenticate Wrangler and
@@ -390,11 +388,12 @@ packages/cloudflare/node_modules/.bin/wrangler login
 packages/cloudflare/node_modules/.bin/wrangler d1 create my-pcloud-vault
 ```
 
-Replace `D1_UUID` and `123456` with the database UUID and pCloud folder ID.
-Choose `us` or `eu` to match the pCloud account region:
+Replace `D1_UUID` with the database UUID and `/Example Vault` with the absolute
+pCloud path. An existing numeric folder ID is also accepted. Choose `us` or
+`eu` to match the pCloud account region.
 
 ```sh
-npm run configure --prefix packages/cloudflare -- my-pcloud-vault D1_UUID lexical free pcloud eu 123456
+npm run configure --prefix packages/cloudflare -- my-pcloud-vault D1_UUID lexical free pcloud eu "/Example Vault"
 ```
 
 Review `vars.INCLUDE_PATHS` in the generated `.cloudflare/wrangler.jsonc`.
@@ -420,6 +419,12 @@ packages/cloudflare/node_modules/.bin/wrangler secret put ADMIN_TOKEN --config .
 npm run build --prefix packages/cloudflare -- --config ../../.cloudflare/wrangler.jsonc
 npm run deploy --prefix packages/cloudflare -- --config ../../.cloudflare/wrangler.jsonc
 ```
+
+If you selected a folder by path, send an admin-authenticated
+`GET /pcloud/check` to the deployed HTTPS origin. Review the returned folder ID,
+includes and excludes. Set `vars.PCLOUD_FOLDER_ID` to the returned ID as a
+string in the generated config, keep `vars.PCLOUD_FOLDER_PATH`, and run the
+deploy command again. Source operations remain disabled until the ID is pinned.
 
 Put the sample note in an included pCloud path and wait for scheduled
 reconciliation. Set `VAULT_AGENT_SERVER_ENDPOINT` to the deployed HTTPS origin

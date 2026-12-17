@@ -165,5 +165,9 @@ export type {
 } from "./status.js";
 export { buildStatus } from "./status.js";
 
-export { configuredVaultIdentity, pcloudSource } from "./local/source.js";
+export {
+  checkPCloudConnection,
+  configuredVaultIdentity,
+  pcloudSource,
+} from "./local/source.js";
 export { getConfiguredNote, getPCloudAttachment } from "./local/retrieval.js";

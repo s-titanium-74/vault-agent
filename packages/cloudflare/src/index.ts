@@ -7,6 +7,7 @@ import {
 } from "@vault-agent/core/portable";
 import { authenticate, config, type Env } from "./config.js";
 import { CloudError, boundedBytes, failure } from "./errors.js";
+import { checkPCloudConnection } from "./source.js";
 import { RetrievalService, cloudStatus } from "./service.js";
 import { mcp } from "./mcp.js";
 import { MCP_WRITE_REQUEST_BYTES } from "../../server/src/mcp/mutation-tool-definitions.js";
@@ -63,17 +64,26 @@ async function dispatch(request: Request, env: Env) {
   const url = new URL(request.url);
   if (url.pathname === "/health" && request.method === "GET")
     return Response.json({ status: "ok" });
-  const settings = config(env);
+  const pcloudCheck =
+    url.pathname === "/pcloud/check" && request.method === "GET";
+  const settings = config(env, pcloudCheck);
   if (new TextEncoder().encode(request.url).length > 8192)
     throw new CloudError("QUERY_TOO_LARGE", 413);
   if (url.protocol !== "https:") throw new CloudError("HTTPS_REQUIRED", 403);
-  const admin = requiredHttpRole(url.pathname, request.method) === "admin";
+  const admin =
+    pcloudCheck || requiredHttpRole(url.pathname, request.method) === "admin";
   const role = await authenticate(request, env, admin);
   const origin = request.headers.get("Origin");
   if (origin && !settings.origins.includes(origin))
     throw new CloudError("ORIGIN_FORBIDDEN", 403);
   if (!(await env.REQUEST_LIMITER.limit({ key: env.VAULT_ID })).success)
     throw new CloudError("RATE_LIMITED", 429);
+  if (pcloudCheck) {
+    if (env.SOURCE_PROVIDER !== "pcloud")
+      throw new CloudError("CAPABILITY_UNSUPPORTED", 501);
+    const data = await checkPCloudConnection(env, request.signal);
+    return Response.json({ data, warnings: [] });
+  }
   if (ingestionEnabled(env)) {
     const job = /^\/jobs\/([^/]+)(\/advance)?$/.exec(url.pathname);
     const upload = /^\/uploads\/([^/]+)\/(manifest|commit|files\/(.+))$/.exec(

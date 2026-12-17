@@ -20,6 +20,15 @@ export default {
           },
         }),
       };
+    const selector = request.headers.get("X-Synthetic-PCloud-Selector");
+    if (selector !== null) {
+      const [path, folderId] = selector.split("|");
+      env = {
+        ...env,
+        PCLOUD_FOLDER_PATH: path || undefined,
+        PCLOUD_FOLDER_ID: folderId,
+      };
+    }
     if (request.headers.has("X-Synthetic-Disable-Ingestion"))
       env = { ...env, INGESTION_ENABLED: "false" } as Env;
     if (request.headers.has("X-Synthetic-Disable-Semantic"))

@@ -8,6 +8,7 @@ import { contentRevision } from "../src/portable/identifiers.js";
 import { DEFAULT_CONFIG, ConfigManager } from "../src/config.js";
 import { indexVault } from "../src/indexer.js";
 import { getIndexPath, IndexStore } from "../src/index-store.js";
+import { checkPCloudConnection } from "../src/local/source.js";
 import { getConfiguredNote } from "../src/local/retrieval.js";
 import { noteIdFromPath } from "../src/identifiers.js";
 
@@ -605,5 +606,192 @@ it("validates a sibling batch before downloading and rejects invalid Markdown by
     ).rejects.toMatchObject({
       code: "SOURCE_NOT_UTF8",
     });
+  }
+});
+
+it.each([
+  "/",
+  "Library/Vault",
+  "//Vault",
+  "/Vault/",
+  "/Vault/../Other",
+  "/Va\\ult",
+  "/Vault\u0000",
+])(
+  "rejects invalid pCloud folder selection %j before connecting",
+  (folderPath) => {
+    const api = new SyntheticPCloud();
+    expect(
+      () =>
+        new PCloudSource({
+          vaultId: "synthetic",
+          region: "eu",
+          accessToken: "secret",
+          folderPath,
+          includes: ["."],
+          fetch: api.fetch,
+        }),
+    ).toThrow(expect.objectContaining({ code: "INVALID_PATH" }));
+    expect(api.requests).toHaveLength(0);
+  },
+);
+
+it.each([false, true])(
+  "checks an exact pCloud path, then uses its pinned ID under restricted authorization %s",
+  async (restricted) => {
+    const api = new SyntheticPCloud();
+    const root = "Library/Example Vault";
+    api.set(root + "/Notes/Apple.md", "# Apple\n");
+    api.set(root + "/Notes/Private.md", "# Excluded\n");
+    api.set(root + "/Private/Other.md", "# Other\n");
+    api.set("Outside.md", "# Outside\n");
+    if (restricted) api.restrictedFolder = root;
+    const options = {
+      vaultId: "synthetic",
+      region: "eu" as const,
+      accessToken: "secret",
+      folderPath: "/" + root,
+      includes: ["Notes"],
+      excludes: ["Notes/Private.md"],
+      fetch: api.fetch,
+    };
+    const unpinned = new PCloudSource(options);
+    const checked = await unpinned.checkConnection();
+    expect(checked).toEqual({
+      region: "eu",
+      folderPath: "/" + root,
+      folderId: expect.stringMatching(/^[1-9]\d*$/),
+      includes: ["Notes"],
+      excludes: ["Notes/Private.md"],
+    });
+    expect(
+      api.requests.map(({ method, params }) => [method, params.get("path")]),
+    ).toEqual([["/listfolder", "/" + root]]);
+    await expect(unpinned.observe()).rejects.toMatchObject({
+      code: "SOURCE_UNAVAILABLE",
+    });
+    const pinned = new PCloudSource({
+      ...options,
+      folderId: checked.folderId,
+      writesEnabled: true,
+    });
+    const [apple] = await pinned.observe();
+    expect(apple?.path).toBe("Notes/Apple.md");
+    expect(await pinned.observe()).toHaveLength(1);
+    expect((await pinned.readObserved(apple!)).entry.path).toBe(
+      "Notes/Apple.md",
+    );
+    api.requests.length = 0;
+    await expect(pinned.stat("../Outside.md")).rejects.toMatchObject({
+      code: "INVALID_PATH",
+    });
+    await expect(
+      pinned.writeNote("Private/New.md", null, new Uint8Array()),
+    ).rejects.toMatchObject({ code: "SOURCE_EXCLUDED" });
+    await expect(
+      pinned.writeNote("Notes/Private.md", "a".repeat(64), null),
+    ).rejects.toMatchObject({ code: "SOURCE_EXCLUDED" });
+    expect(api.requests).toHaveLength(0);
+    await pinned.writeNote(
+      "Notes/New.md",
+      null,
+      new TextEncoder().encode("# New\n"),
+    );
+    expect(api.files.has(root + "/Notes/New.md")).toBe(true);
+
+    if (!restricted) {
+      api.moveFolder(root, "Library/Renamed Vault");
+      await expect(pinned.stat("Notes/Apple.md")).rejects.toMatchObject({
+        code: "SOURCE_NOT_FOUND",
+      });
+      api.moveFolder("Library/Renamed Vault", "Elsewhere/Example Vault");
+      const moved = new PCloudSource({
+        ...options,
+        folderPath: "/Elsewhere/Example Vault",
+      });
+      expect((await moved.checkConnection()).folderId).toBe(checked.folderId);
+      api.moveFolder("Elsewhere/Example Vault", root);
+      api.removeFolder(root);
+      api.set(root + "/Notes/Apple.md", "# Replacement\n");
+      await expect(pinned.checkConnection()).rejects.toMatchObject({
+        code: "SOURCE_REVISION_MISMATCH",
+      });
+      await expect(
+        pinned.writeNote(
+          "Notes/Apple.md",
+          null,
+          new TextEncoder().encode("# Wrong\n"),
+        ),
+      ).rejects.toMatchObject({ code: "SOURCE_REVISION_MISMATCH" });
+      expect(api.files.get(root + "/Notes/Apple.md")?.text).toBe(
+        "# Replacement\n",
+      );
+    }
+    api.failure = 2003;
+    await expect(pinned.checkConnection()).rejects.toMatchObject({
+      code: "SOURCE_EXCLUDED",
+    });
+    expect(
+      api.requests.every(({ params }) => params.get("folderid") !== "1"),
+    ).toBe(true);
+  },
+);
+
+it("keeps a new pCloud root isolated from the previous local index and cursor", async () => {
+  const api = new SyntheticPCloud();
+  api.set("Old/Notes/Apple.md", "# Apple\n");
+  api.set("New/Notes/Pear.md", "# Pear\n");
+  vi.stubGlobal("fetch", api.fetch);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-selection-"));
+  try {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.index.dir = dir;
+    config.vault.pcloud = {
+      region: "eu",
+      folder_path: "/Old",
+      access_token: "synthetic-secret",
+      includes: ["Notes"],
+      poll_seconds: 300,
+    };
+    const unpinned = config.vault.pcloud;
+    const old = await checkPCloudConnection(config);
+    await expect(indexVault(config)).rejects.toMatchObject({
+      code: "CONFIG_INVALID",
+    });
+    unpinned.folder_id = old.folderId;
+    await indexVault(config);
+    const oldPath = getIndexPath(config);
+    const oldStore = await IndexStore.open(oldPath);
+    try {
+      const previous = oldStore
+        .getDb()
+        .prepare("SELECT scope FROM pcloud_diff_baseline WHERE id=1")
+        .pluck()
+        .get();
+      unpinned.folder_path = "/New";
+      await expect(
+        indexVault(config, { pcloudPoll: true }),
+      ).rejects.toMatchObject({ code: "SOURCE_REVISION_MISMATCH" });
+      expect(
+        oldStore
+          .getDb()
+          .prepare("SELECT scope FROM pcloud_diff_baseline WHERE id=1")
+          .pluck()
+          .get(),
+      ).toBe(previous);
+      delete unpinned.folder_id;
+      unpinned.folder_id = (await checkPCloudConnection(config)).folderId;
+      expect(getIndexPath(config)).not.toBe(oldPath);
+      expect(oldStore.checkStaleness(config)).toMatchObject({
+        incompatible: true,
+      });
+      expect(await indexVault(config, { pcloudPoll: true })).toMatchObject({
+        notesIndexed: 1,
+      });
+    } finally {
+      oldStore.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

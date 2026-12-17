@@ -1,17 +1,37 @@
 import { z } from "zod";
 import TOML from "smol-toml";
+import { validatePCloudFolderPath } from "./portable/pcloud.js";
 import { mutationSettingsSchema } from "./portable/mutation-schemas.js";
 
 const pcloudConfigSchema = z
   .object({
     region: z.enum(["us", "eu"]),
-    folder_id: z.string().regex(/^\d+$/),
+    folder_id: z.string().regex(/^\d+$/).optional(),
+    folder_path: z
+      .string()
+      .refine((path) => {
+        try {
+          validatePCloudFolderPath(path);
+          return true;
+        } catch {
+          return false;
+        }
+      }, "Invalid pCloud folder path.")
+      .optional(),
     access_token: z.string().default(""),
     includes: z.array(z.string()).min(1),
     poll_seconds: z.number().int().min(60).max(86400).default(300),
     diff_enabled: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (config) =>
+      config.folder_id !== undefined || config.folder_path !== undefined,
+    {
+      path: ["folder_id"],
+      message: "A pCloud folder ID or path is required.",
+    },
+  );
 export const vaultConfigSchema = z.object({
   pcloud: pcloudConfigSchema.optional(),
   root: z.string(),
