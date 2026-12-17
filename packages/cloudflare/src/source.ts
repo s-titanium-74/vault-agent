@@ -1,5 +1,7 @@
 import {
   PCloudSource,
+  contentRevision,
+  type PCloudOptions,
   type PCloudObservation,
   type SourceReadOptions,
   type VaultSource,
@@ -11,22 +13,58 @@ import { CloudError } from "./errors.js";
 
 export const isPCloud = (env: Env) => env.SOURCE_PROVIDER === "pcloud";
 export function pcloudSource(env: Env, writesEnabled = false) {
-  if (
-    !isPCloud(env) ||
-    !env.PCLOUD_REGION ||
-    !env.PCLOUD_FOLDER_ID ||
-    !env.PCLOUD_ACCESS_TOKEN
-  )
+  if (!env.PCLOUD_FOLDER_ID) throw new CloudError("CONFIG_INVALID", 503);
+  return new PCloudSource({ ...pcloudConnection(env), writesEnabled });
+}
+
+export function checkPCloudConnection(env: Env, signal?: AbortSignal) {
+  return new PCloudSource(pcloudConnection(env)).checkConnection(signal);
+}
+
+function pcloudConnection(env: Env): PCloudOptions {
+  if (!isPCloud(env) || !env.PCLOUD_REGION || !env.PCLOUD_ACCESS_TOKEN)
     throw new CloudError("CONFIG_INVALID", 503);
-  return new PCloudSource({
+  return {
     vaultId: env.VAULT_ID,
-    writesEnabled,
     region: env.PCLOUD_REGION,
     folderId: env.PCLOUD_FOLDER_ID,
+    folderPath: env.PCLOUD_FOLDER_PATH,
     accessToken: env.PCLOUD_ACCESS_TOKEN,
     includes: JSON.parse(env.INCLUDE_PATHS),
     excludes: JSON.parse(env.EXCLUDE_PATHS),
-  });
+  };
+}
+
+export function pcloudRootIdentity(env: Env) {
+  return isPCloud(env)
+    ? contentRevision(
+        JSON.stringify([
+          "pcloud-source-v1",
+          env.PCLOUD_REGION,
+          env.PCLOUD_FOLDER_ID,
+        ]),
+      )
+    : null;
+}
+
+export async function assertPCloudIndexRoot(
+  env: Env,
+  manifest: { pcloudRoot?: string },
+) {
+  const expected = await pcloudRootIdentity(env);
+  if (
+    manifest.pcloudRoot === undefined
+      ? isPCloud(env) && env.PCLOUD_FOLDER_PATH !== undefined
+      : manifest.pcloudRoot !== expected
+  )
+    throw new CloudError("INDEX_INCOMPATIBLE", 409);
+}
+
+export async function assertPublishedPCloudIndexRoot(env: Env) {
+  const current = await env.DB.prepare(
+    "SELECT s.manifest FROM snapshots s JOIN deployment d ON d.revision=s.revision WHERE d.id=1",
+  ).first<{ manifest: string }>();
+  if (current) await assertPCloudIndexRoot(env, JSON.parse(current.manifest));
 }
 type PCloudEntry = {
   path: string;

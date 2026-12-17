@@ -45,6 +45,53 @@ only admitted Markdown note bodies are downloaded for indexing; local SQLite ret
 send selected originals transiently to Cloudflare and store derived text in D1.
 Embedding remains a separate opt-in with the existing provider disclosure.
 
+## Folder selection by path (#116)
+
+Use an exact, absolute pCloud API path such as `/Example Vault` to select an
+existing folder. Path selectors require a single leading slash and reject the
+account root, dot segments, empty segments, control characters and backslashes.
+The existing numeric folder ID selector remains available, including an
+explicit ID of zero for deployments that intentionally use the account root.
+
+Connection checks are read-only. They use the regional pCloud `listfolder` API,
+with the configured path or ID, and require complete metadata for the selected
+folder. A path result must identify the exact path and a non-root folder. If
+an ID is configured with the path, the returned ID must match. Failure never
+falls back to the account root, another folder, or a second selector. The
+result exposes the region, folder ID and configured include/exclude rules to
+the operator without returning the directory listing, file bodies, or token.
+Includes and excludes are evaluated relative to the selected vault root using
+the same policy as indexing, retrieval, and mutations. Preflight does not
+assert that all included paths exist or that writes are authorized.
+
+Run `vault-agent pcloud check` against the local configuration, or make an
+admin-authenticated `GET /pcloud/check` request to a Worker. The deployment
+configuration generator accepts an absolute pCloud folder path in place of
+the folder ID for preflight. Add the confirmed ID to the generated user-local
+configuration before enabling source operations. Path-only
+`folder_path` (local) or `PCLOUD_FOLDER_PATH` (Worker) permits this check.
+Confirm its output and pin the reported ID as `folder_id` or
+`PCLOUD_FOLDER_ID` before indexing or using the source. Source operations
+verify that the pinned folder still occupies the configured path. A deleted,
+renamed or moved folder stops these operations until configuration is
+reviewed, even if another folder now occupies the old path. A path-only
+configuration can never start a sync.
+
+Keep a separate local index and a fresh Worker deployment for a different
+root. A Worker publication records the regional folder ID as a digest and
+blocks reuse if the root changes. Include and exclude changes continue to use
+existing retrieval and reconciliation policy. Existing Worker indexes without that
+binding remain available with legacy ID-only configuration. Use a fresh
+deployment when adding path selection to such an index. Changing a configured
+path invalidates diff cursors and in-progress Worker scans even when the
+pinned folder ID stays the same. Search can still read the last publication
+for the same pinned root and scope during a provider outage.
+
+Full Access and folder-restricted credentials use the same application scope.
+Checking by ID remains available for credentials that cannot resolve the
+configured path within their provider namespace. Use user-local configuration
+and environment credentials locally, and a Worker secret for the pCloud token.
+
 ## Consistency and failure semantics
 
 Provider hash is an opaque 64-bit change marker, never SHA-256. Preserve its

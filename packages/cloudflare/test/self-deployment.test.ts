@@ -89,6 +89,22 @@ describe("operator deployment tools", () => {
         PCLOUD_FOLDER_ID: "123456",
       });
       expect(pcloud.vars.PCLOUD_ACCESS_TOKEN).toBeUndefined();
+      await rm(file);
+      expect(
+        run(
+          "test-trial",
+          "11111111-1111-4111-8111-111111111111",
+          "lexical",
+          "paid",
+          "pcloud",
+          "eu",
+          "/Example Vault",
+        ).status,
+      ).toBe(0);
+      const preflight = JSON.parse(await readFile(file, "utf8"));
+      expect(preflight.vars.PCLOUD_FOLDER_PATH).toBe("/Example Vault");
+      expect(preflight.vars.PCLOUD_FOLDER_ID).toBeUndefined();
+      expect(preflight.vars.PCLOUD_ACCESS_TOKEN).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
