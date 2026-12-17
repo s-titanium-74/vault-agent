@@ -239,3 +239,11 @@ repeat the measurement, run the following from the repository root.
 ```sh
 VAULT_AGENT_MEASURE_PCLOUD=1 npm run test --prefix packages/cloudflare -- test/pcloud-large-note.test.ts --reporter=default --silent=false
 ```
+
+### Reproducible scale validation
+
+The optional [scale harness and hosted runbook](pcloud-scale-validation.md)
+cover actual chunk counts, publication, restart, search latency, source edits,
+and rebuild. The local harness simulates service behavior and records
+local timing and operation counts. The hosted run measures Cloudflare CPU,
+storage, and service usage.
