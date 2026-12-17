@@ -1,4 +1,8 @@
-import type { PCloudFolder } from "@vault-agent/core/portable";
+import {
+  matchesPCloudObservation,
+  type PCloudFolder,
+  type PCloudObservation,
+} from "@vault-agent/core/portable";
 import type { Env } from "./config.js";
 import { CloudError } from "./errors.js";
 import { pcloudSource } from "./source.js";
@@ -28,8 +32,10 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
     parentId: null,
   };
   const { folders, notes } = await pcloudSource(env).observeFolder(target);
+  const confirmation = pass === "validating" || pass === "publishing";
+  const verifiedCount = confirmation ? String(notes.length) : null;
   const nodes = [
-    ...(!queued ? [["folder", target.id, "", null, 1]] : []),
+    ...(!queued ? [["folder", target.id, "", null, 1, verifiedCount]] : []),
     ...folders.map((folder) => [
       "folder",
       folder.id,
@@ -37,19 +43,18 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
       folder.parentId,
       0,
     ]),
-    ...notes.map((note) => [
+    ...(pass === "repair" ? notes : []).map((note) => [
       "note",
       note.fileId,
       note.path,
       target.id,
       1,
-      pass === "repair"
-        ? { version: note.version, size: note.size, updated: note.updated }
-        : null,
+      { version: note.version, size: note.size, updated: note.updated },
     ]),
   ];
   const statements: D1PreparedStatement[] = [];
   const checks: D1PreparedStatement[] = [];
+  const confirmations: D1PreparedStatement[] = [];
   if (
     pass === "repair" &&
     new Set(nodes.map(([kind, id]) => `${kind}:${id}`)).size !== nodes.length
@@ -80,29 +85,37 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
   if (queued) {
     statements.push(
       env.DB.prepare(
-        "UPDATE pcloud_scan_nodes SET done=1 WHERE job=? AND pass=? AND kind='folder' AND provider_id=?",
-      ).bind(job, pass, target.id),
+        "UPDATE pcloud_scan_nodes SET done=1,observation=? WHERE job=? AND pass=? AND kind='folder' AND provider_id=?",
+      ).bind(verifiedCount, job, pass, target.id),
     );
   }
   for (let i = 0; pass !== "repair" && i < notes.length; i += BATCH_SIZE) {
-    const observed = JSON.stringify(notes.slice(i, i + BATCH_SIZE));
+    const batch = notes.slice(i, i + BATCH_SIZE);
     if (pass === "scanning") {
+      checks.push(
+        env.DB.prepare(
+          `SELECT 1 FROM json_each(?1) actual
+           CROSS JOIN ingestion_entries e INDEXED BY pcloud_ingestion_file_id
+           WHERE e.job=?2 AND e.kind='note' AND e.etag=e.object_version
+             AND json_valid(e.object_version)
+             AND json_extract(e.object_version,'$[0]')=actual.value LIMIT 1`,
+        ).bind(JSON.stringify(batch.map(({ fileId }) => fileId)), job),
+      );
       statements.push(
         env.DB.prepare(
           `INSERT INTO ingestion_entries(job,path,kind,size,etag,updated,object_version)
          SELECT ?,value->>'path','note',value->>'size',value->>'version',value->>'updated',value->>'version'
          FROM json_each(?)`,
-        ).bind(job, observed),
+        ).bind(job, JSON.stringify(batch)),
       );
     } else {
-      checks.push(
+      confirmations.push(
         env.DB.prepare(
-          `SELECT 1 FROM json_each(?) actual
-         LEFT JOIN ingestion_entries e ON e.job=? AND e.path=actual.value->>'path'
-         WHERE e.kind IS NOT 'note' OR e.size IS NOT actual.value->>'size'
-           OR e.etag IS NOT actual.value->>'version' OR e.object_version IS NOT actual.value->>'version'
-           OR e.updated IS NOT actual.value->>'updated' LIMIT 1`,
-        ).bind(observed, job),
+          `SELECT e.path,e.kind,e.size,e.etag AS version,e.updated,e.object_version AS objectVersion
+           FROM json_each(?1) actual LEFT JOIN ingestion_entries e
+             ON e.job=?2 AND e.path=actual.value
+           ORDER BY actual.key`,
+        ).bind(JSON.stringify(batch.map(({ path }) => path)), job),
       );
     }
   }
@@ -111,19 +124,45 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
     if (results.some((result) => result.results.length > 0))
       throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
   }
+  if (confirmations.length) {
+    const planned = (
+      await env.DB.batch<PCloudObservation & { objectVersion: string }>(
+        confirmations,
+      )
+    ).flatMap((result) => result.results);
+    if (
+      planned.length !== notes.length ||
+      notes.some((note, index) => {
+        const expected = planned[index];
+        return (
+          expected?.objectVersion !== note.version ||
+          !matchesPCloudObservation(note, expected)
+        );
+      })
+    )
+      throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
+  }
   return { statements, noteCount: notes.length };
 }
 
 export async function assertPCloudScanComplete(
   env: Env,
   job: string,
-  pass: ScanPass,
+  pass: Exclude<ScanPass, "repair">,
+  discovered: number,
 ) {
+  // Confirmation folders from older Workers have no count and keep their
+  // individual note rows. A traversal can resume across the format change.
   const result = await env.DB.prepare(
-    `SELECT (SELECT count(*) FROM pcloud_scan_nodes WHERE job=? AND pass=? AND kind='note')
-       = (SELECT count(*) FROM ingestion_entries WHERE job=?) AS matched`,
+    `SELECT (SELECT count(*) FROM ingestion_entries WHERE job=?1)
+       = CASE WHEN ?2='scanning' THEN ?3 ELSE (
+         SELECT coalesce(sum(CASE
+           WHEN kind='note' THEN 1
+           ELSE CAST(observation AS INTEGER)
+         END),0) FROM pcloud_scan_nodes WHERE job=?1 AND pass=?2
+       ) END AS matched`,
   )
-    .bind(job, pass, job)
+    .bind(job, pass, discovered)
     .first<{ matched: number }>();
   if (!result?.matched) throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
 }

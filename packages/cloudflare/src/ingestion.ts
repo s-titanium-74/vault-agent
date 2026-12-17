@@ -1738,7 +1738,13 @@ async function step(
     let folder;
     try {
       folder = await scanPCloudFolder(env, job.id, job.state);
-      if (!folder) await assertPCloudScanComplete(env, job.id, job.state);
+      if (!folder)
+        await assertPCloudScanComplete(
+          env,
+          job.id,
+          job.state,
+          d.filesAccepted ?? 0,
+        );
     } catch (error) {
       if (
         !pcloudRevisionChanged(error) ||

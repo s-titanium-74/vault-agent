@@ -47,6 +47,22 @@ export interface PCloudObservation<K extends SourceEntry["kind"] = "note"> {
   /** Provider evidence, deliberately distinct from the verified body digest. */
   version: string;
 }
+/** Compare durable provider evidence before reusing a planned note or body. */
+export function matchesPCloudObservation(
+  expected: PCloudObservation<SourceEntry["kind"]>,
+  actual: PCloudObservation<SourceEntry["kind"]> | null | undefined,
+): boolean {
+  return (
+    actual !== null &&
+    actual !== undefined &&
+    actual.path === expected.path &&
+    actual.kind === expected.kind &&
+    actual.version === expected.version &&
+    actual.size === expected.size &&
+    actual.updated === expected.updated
+  );
+}
+
 export interface PCloudFolder {
   id: string;
   path: string;
@@ -719,6 +735,7 @@ export class PCloudSource implements VaultSource {
       const folders: PCloudFolder[] = [];
       const notes: (PCloudObservation & { fileId: string })[] = [];
       const seen = new Set<string>();
+      const fileIds = new Set<string>();
       for (const value of folder.contents as unknown[]) {
         const child = record(value);
         if (
@@ -755,7 +772,11 @@ export class PCloudSource implements VaultSource {
           const note = this.observation(child, path, target.id, "note");
           if (note.size > PCLOUD_MAX_NOTE_BYTES)
             throw new SourceError("SOURCE_TOO_LARGE");
-          notes.push({ ...note, fileId: id(child.fileid) });
+          const fileId = id(child.fileid);
+          if (fileIds.has(fileId))
+            throw new SourceError("SOURCE_REVISION_MISMATCH");
+          fileIds.add(fileId);
+          notes.push({ ...note, fileId });
         }
       }
       return { folders, notes };
@@ -1006,11 +1027,7 @@ export class PCloudSource implements VaultSource {
         signal,
         reportTemporaryErrors,
       );
-      if (
-        !before ||
-        before.kind !== entry.kind ||
-        before.version !== entry.version
-      )
+      if (!matchesPCloudObservation(entry, before))
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       const bytes = await this.downloadObserved(
         entry,
@@ -1022,7 +1039,10 @@ export class PCloudSource implements VaultSource {
         signal,
         reportTemporaryErrors,
       );
-      if (bytes.length !== entry.size || after?.version !== entry.version)
+      if (
+        bytes.length !== entry.size ||
+        !matchesPCloudObservation(entry, after)
+      )
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       return this.verifiedBody(entry, bytes);
     });
@@ -1056,10 +1076,7 @@ export class PCloudSource implements VaultSource {
           false,
           true,
         );
-        if (
-          located?.entry?.version !== first.version ||
-          located.entry.size !== first.size
-        )
+        if (!located || !matchesPCloudObservation(first, located.entry))
           throw new SourceError("SOURCE_REVISION_MISMATCH");
         for (const entry of entries.slice(1)) {
           const child = this.pathChild(
@@ -1075,10 +1092,7 @@ export class PCloudSource implements VaultSource {
             located.folderId,
             "note",
           );
-          if (
-            observed.version !== entry.version ||
-            observed.size !== entry.size
-          )
+          if (!matchesPCloudObservation(entry, observed))
             throw new SourceError("SOURCE_REVISION_MISMATCH");
         }
       };
