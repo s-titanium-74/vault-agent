@@ -63,6 +63,8 @@ export function matchesPCloudObservation(
   );
 }
 
+const MAX_SCAN_ROWS = 1280;
+
 export interface PCloudFolder {
   id: string;
   path: string;
@@ -691,6 +693,33 @@ export class PCloudSource implements VaultSource {
   }
   /** Observe one complete direct-child list for a durable indexing scan. */
   async observeFolder(target: PCloudFolder, signal?: AbortSignal) {
+    const { folders, notes } = await this.observeScanFolder(
+      target,
+      false,
+      signal,
+    );
+    return { folders, notes };
+  }
+
+  async observeScanFolder(
+    target: PCloudFolder,
+    allowRecursive: boolean,
+    signal?: AbortSignal,
+  ) {
+    if (allowRecursive && this.options.includes.includes(target.path || ".")) {
+      const tree = await this.listScanFolder(target, true, signal);
+      if (tree) return tree;
+    }
+    const direct = await this.listScanFolder(target, false, signal);
+    if (!direct) throw new SourceError("SOURCE_FOLDER_TOO_LARGE");
+    return direct;
+  }
+
+  private async listScanFolder(
+    target: PCloudFolder,
+    recursive: boolean,
+    signal?: AbortSignal,
+  ) {
     return this.operation(signal, async (signal) => {
       const rootId = this.rootId;
       if (!target.path && target.id !== rootId)
@@ -699,14 +728,19 @@ export class PCloudSource implements VaultSource {
       try {
         data = await this.call(
           "listfolder",
-          this.folderSelector(target.id, target.path),
+          {
+            ...this.folderSelector(target.id, target.path),
+            ...(recursive ? { recursive: "1" } : {}),
+          },
           signal,
           undefined,
           true,
         );
       } catch (error) {
-        if (error instanceof SourceError && error.code === "SOURCE_TOO_LARGE")
+        if (error instanceof SourceError && error.code === "SOURCE_TOO_LARGE") {
+          if (recursive) return null;
           throw new SourceError("SOURCE_FOLDER_TOO_LARGE");
+        }
         if (signal.aborted)
           throw new SourceError("SOURCE_TEMPORARY_UNAVAILABLE");
         throw error;
@@ -718,68 +752,93 @@ export class PCloudSource implements VaultSource {
       )
         throw new SourceError("SOURCE_REVISION_MISMATCH");
       const folder = this.folder(metadata, target.id);
-      this.verifyFolderPath(folder, target.path);
+      // Some recursive responses omit the path needed to verify a pinned selector.
       if (
-        data.truncated ||
-        data.has_more ||
-        folder.truncated ||
-        folder.has_more
+        recursive &&
+        this.options.folderPath !== undefined &&
+        folder.path === undefined
       )
-        throw unavailable();
+        return null;
+      this.verifyFolderPath(folder, target.path);
       if (
         target.parentId !== null &&
         (id(folder.parentfolderid) !== target.parentId ||
           folder.name !== target.path.split("/").at(-1))
       )
         throw new SourceError("SOURCE_REVISION_MISMATCH");
+      if (data.truncated || data.has_more) throw unavailable();
       const folders: PCloudFolder[] = [];
       const notes: (PCloudObservation & { fileId: string })[] = [];
       const seen = new Set<string>();
       const fileIds = new Set<string>();
-      for (const value of folder.contents as unknown[]) {
-        const child = record(value);
-        if (
-          typeof child.name !== "string" ||
-          child.name.includes("/") ||
-          id(child.parentfolderid) !== target.id
-        )
-          throw unavailable();
-        const path = canonicalSourcePath(
-          target.path ? `${target.path}/${child.name}` : child.name,
-        );
-        if (seen.has(path)) throw unavailable();
-        seen.add(path);
-        if (child.encrypted || child.isencrypted || child.isdeleted)
-          throw new SourceError("SOURCE_EXCLUDED");
-        if (child.isfolder === true) {
+      const counts = new Map<string, number>();
+      const folderIds = new Set([target.id]);
+      let entries = 0;
+      const walk = (folder: Metadata, target: PCloudFolder): boolean => {
+        if (folder.truncated || folder.has_more) throw unavailable();
+        let count = 0;
+        for (const value of folder.contents as unknown[]) {
+          if (recursive && ++entries > 10000) return false;
+          const child = record(value);
           if (
-            !this.options.includes.some(
-              (prefix) =>
-                prefix === "." ||
-                prefix === path ||
-                prefix.startsWith(`${path}/`) ||
-                path.startsWith(`${prefix}/`),
-            )
+            typeof child.name !== "string" ||
+            child.name.includes("/") ||
+            id(child.parentfolderid) !== target.id
           )
-            continue;
-          if (path.length > 512 || path.split("/").length >= 64)
-            throw new SourceError("INVALID_PATH");
-          folders.push({ id: id(child.folderid), path, parentId: target.id });
-        } else if (child.isfolder !== false) {
-          throw unavailable();
-        } else if (this.allowed(path) && uploadKind(path) === "note") {
-          if (path.length > 512) throw new SourceError("INVALID_PATH");
-          const note = this.observation(child, path, target.id, "note");
-          if (note.size > PCLOUD_MAX_NOTE_BYTES)
-            throw new SourceError("SOURCE_TOO_LARGE");
-          const fileId = id(child.fileid);
-          if (fileIds.has(fileId))
-            throw new SourceError("SOURCE_REVISION_MISMATCH");
-          fileIds.add(fileId);
-          notes.push({ ...note, fileId });
+            throw unavailable();
+          const path = canonicalSourcePath(
+            target.path ? `${target.path}/${child.name}` : child.name,
+          );
+          if (seen.has(path)) throw unavailable();
+          seen.add(path);
+          if (child.encrypted || child.isencrypted || child.isdeleted)
+            throw new SourceError("SOURCE_EXCLUDED");
+          if (child.isfolder === true) {
+            if (
+              !this.options.includes.some(
+                (prefix) =>
+                  prefix === "." ||
+                  prefix === path ||
+                  prefix.startsWith(`${path}/`) ||
+                  path.startsWith(`${prefix}/`),
+              )
+            )
+              continue;
+            if (path.length > 512 || path.split("/").length >= 64)
+              throw new SourceError("INVALID_PATH");
+            const next = { id: id(child.folderid), path, parentId: target.id };
+            if (folderIds.has(next.id))
+              throw new SourceError("SOURCE_REVISION_MISMATCH");
+            folderIds.add(next.id);
+            folders.push(next);
+            if (
+              recursive &&
+              (folders.length + notes.length > MAX_SCAN_ROWS ||
+                !walk(this.folder(child, next.id), next))
+            )
+              return false;
+          } else if (child.isfolder !== false) {
+            throw unavailable();
+          } else if (this.allowed(path) && uploadKind(path) === "note") {
+            if (path.length > 512) throw new SourceError("INVALID_PATH");
+            const note = this.observation(child, path, target.id, "note");
+            if (note.size > PCLOUD_MAX_NOTE_BYTES)
+              throw new SourceError("SOURCE_TOO_LARGE");
+            const fileId = id(child.fileid);
+            if (fileIds.has(fileId))
+              throw new SourceError("SOURCE_REVISION_MISMATCH");
+            fileIds.add(fileId);
+            notes.push({ ...note, fileId });
+            count++;
+            if (recursive && folders.length + notes.length > MAX_SCAN_ROWS)
+              return false;
+          }
         }
-      }
-      return { folders, notes };
+        counts.set(target.id, count);
+        return true;
+      };
+      if (!walk(folder, target)) return null;
+      return { folders, notes, counts };
     });
   }
   /** Complete bounded observation; failures never return partial membership. */

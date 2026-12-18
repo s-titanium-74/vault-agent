@@ -418,7 +418,11 @@ it.each(["review", "direct"] as const)(
       const scanningRequests = api.requests.filter(
         (r) => r.method === "/listfolder",
       );
-      expect(scanningRequests.every((r) => !r.params.has("recursive"))).toBe(
+      const recursive = scanningRequests.filter(
+        (r) => r.params.get("recursive") === "1",
+      );
+      expect(recursive.length).toBeGreaterThan(0);
+      expect(recursive.every((r) => r.params.get("folderid") !== "1")).toBe(
         true,
       );
       if (mode === "review") {
@@ -1658,9 +1662,9 @@ it("batches deep sibling reads and skips unchanged link rows during pCloud build
         getfilelink: 4,
         downloads: 4,
       });
-      expect(stages.scanning?.listfolder).toBe(3);
-      expect(stages.validating?.listfolder).toBe(3);
-      expect(stages.publishing?.listfolder).toBe(3);
+      expect(stages.scanning?.listfolder).toBe(2);
+      expect(stages.validating?.listfolder).toBe(2);
+      expect(stages.publishing?.listfolder).toBe(2);
       const updates = await db
         .prepare("SELECT n FROM note_update_count")
         .first<number>("n");

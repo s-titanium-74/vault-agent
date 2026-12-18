@@ -938,3 +938,98 @@ it("keeps a new pCloud root isolated from the previous local index and cursor", 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("lists a whole included root once and counts direct notes by folder", async () => {
+  const { api } = make();
+  api.set("Notes/Nested/Pear.md", "# Pear");
+  const source = new PCloudSource({
+    vaultId: "synthetic",
+    region: "eu",
+    folderId: "1",
+    accessToken: "synthetic",
+    includes: ["."],
+    fetch: api.fetch,
+  });
+  const result = await source.observeScanFolder(
+    { id: "1", path: "", parentId: null },
+    true,
+  );
+  expect(api.requests.map(({ params }) => params.get("recursive"))).toEqual([
+    "1",
+  ]);
+  expect(result.notes).toHaveLength(2);
+  expect(result.counts.get("1")).toBe(0);
+  expect(result.folders.map(({ id }) => result.counts.get(id))).toEqual([1, 1]);
+});
+
+it("discards oversized recursive checkpoints and queues direct children", async () => {
+  const { api, source } = make();
+  for (let i = 0; i < 1280; i++)
+    api.set("Notes/Nested/" + i + ".md", "# Sample");
+  const root = await source.observeScanFolder(
+    { id: "1", path: "", parentId: null },
+    true,
+  );
+  const result = await source.observeScanFolder(root.folders[0]!, true);
+  expect(api.requests.map(({ params }) => params.get("recursive"))).toEqual([
+    null,
+    "1",
+    null,
+  ]);
+  expect(result.notes.map((n) => n.path)).toEqual(["Notes/Apple.md"]);
+  expect(result.counts.has(result.folders[0]!.id)).toBe(false);
+});
+
+it.each(["truncated", "has_more"])(
+  "rejects a nested %s marker without accepting a partial tree",
+  async (flag) => {
+    const { api } = make();
+    const source = new PCloudSource({
+      vaultId: "synthetic",
+      region: "eu",
+      folderId: "1",
+      accessToken: "synthetic",
+      includes: ["."],
+      fetch: async (input, init) => {
+        const response = await api.fetch(input, init);
+        return new Response(
+          (await response.text()).replace(
+            '"name":"Notes"',
+            '"name":"Notes","' + flag + '":true',
+          ),
+        );
+      },
+    });
+    await expect(
+      source.observeScanFolder({ id: "1", path: "", parentId: null }, true),
+    ).rejects.toMatchObject({ code: "SOURCE_UNAVAILABLE" });
+    expect(api.requests).toHaveLength(1);
+  },
+);
+
+it("retries a recursive response above 4 MiB as a direct listing", async () => {
+  const { api } = make();
+  const source = new PCloudSource({
+    vaultId: "synthetic",
+    region: "eu",
+    folderId: "1",
+    accessToken: "synthetic",
+    includes: ["."],
+    fetch: async (input, init) => {
+      const response = await api.fetch(input, init);
+      return api.requests.at(-1)?.params.has("recursive")
+        ? new Response(new Uint8Array(4 * 1024 * 1024 + 1))
+        : response;
+    },
+  });
+  const result = await source.observeScanFolder(
+    { id: "1", path: "", parentId: null },
+    true,
+  );
+  expect(api.requests.map(({ params }) => params.get("recursive"))).toEqual([
+    "1",
+    null,
+  ]);
+  expect(result.notes).toHaveLength(0);
+  expect(result.folders.map((folder) => folder.path)).toEqual(["Notes"]);
+});

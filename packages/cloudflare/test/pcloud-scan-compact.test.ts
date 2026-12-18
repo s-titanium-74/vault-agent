@@ -173,6 +173,7 @@ it("resumes compact folder scans and preserves the previous publication through 
     const originalPaths = await publishedPaths();
     expect(originalPaths).toHaveLength(24);
 
+    const beforeUnchanged = api.requests.length;
     let unchanged = await start();
     const before = unchanged;
     unchanged = await step(unchanged, "unchanged");
@@ -184,9 +185,16 @@ it("resumes compact folder scans and preserves the previous publication through 
     expect(replayed.checkpoint).toBe(unchanged.checkpoint);
     unchanged = await finish(replayed, "unchanged");
     expect(unchanged.notesSkipped).toBe(24);
+    const requests = api.requests.slice(beforeUnchanged);
+    expect(requests.every(({ method }) => method === "/listfolder")).toBe(true);
+    expect(requests.map(({ params }) => params.get("recursive"))).toEqual([
+      null,
+      "1",
+    ]);
     expect(await publishedPaths()).toEqual(originalPaths);
 
     api.set("Notes/A/Note-0.md", "# Updated\n\nSynthetic blossom.\n");
+    const beforeEdit = api.requests.length;
     let edited = await start();
     let firstValidationFolder: { provider_id: string } | null = null;
     for (let i = 0; i < 120 && !firstValidationFolder; ++i) {
@@ -216,6 +224,13 @@ it("resumes compact folder scans and preserves the previous publication through 
         .bind(edited.jobId),
     ]);
     await finish(edited, "edited");
+    const editedRequests = api.requests.slice(beforeEdit);
+    expect(
+      editedRequests.filter(({ params }) => params.get("recursive") === "1"),
+    ).toHaveLength(3);
+    expect(
+      editedRequests.filter(({ method }) => method === "/getfilelink"),
+    ).toHaveLength(1);
     expect(await publishedPaths()).toEqual(originalPaths);
 
     let repair = await start(true);
