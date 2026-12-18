@@ -137,8 +137,9 @@ Scope budgets fail closed before a truncated vault can publish. The local
 note-count ceiling is 10,000. Workers support extended pCloud snapshots through
 the [staged build path](pcloud-scale.md#indexes-beyond-the-original-admission-budgets).
 A recursive listing remains limited to 10,000 entries and a 4 MiB response.
-Workers indexing applies the response budget to each non-recursive folder
-listing, so the number of direct children can limit an individual folder.
+Workers try bounded recursive listings at include roots during full scans,
+then fall back to direct listings on overflow. The response budget still
+applies to each direct listing.
 The per-note limit is 2 MiB. Large delta fallback follows existing Worker
 rebuild rules.
 Ordinary reconciliation trusts the complete provider observation (file ID,

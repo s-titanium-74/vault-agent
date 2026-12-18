@@ -30,16 +30,23 @@ its existing filter preflight.
 
 ## Source checkpoints
 
-The Worker uses non-recursive `listfolder` by provider folder ID. One fenced
-checkpoint commits the complete direct-child observation, pending child
-folders and the parent's completion together. Discovery, validation and final
-publication confirmation each have their own durable traversal. The two
-confirmation passes must each match the planned versions and count before
+For discovery, validation and publication confirmation, the Worker requests
+`listfolder` with `recursive=1` at an explicit include root (the vault root
+for `.`). Ancestors use direct listings so unrelated subtrees stay private.
+This works with diff disabled. Each pass fetches fresh metadata and commits
+the subtree, including per-folder confirmation counts, in one fenced checkpoint.
+The recursive attempt is bounded to 4 MiB, 10,000 entries and 1,280 child folders
+plus admitted notes combined to limit D1 work. On overflow or a missing path
+for a pinned path selector, the Worker discards the attempt and lists direct
+children, queuing descendants for resumable scans.
+Malformed or incomplete trees cannot authorize publication. Repair keeps
+direct listings. Unchanged scans finish at planning. When publishing, both
+confirmation passes must independently match the planned versions and count before
 publication. The Worker batches each folder's version checks in D1.
 Duplicate IDs and paths fail closed. Discovery skips subtrees
 outside the configured include prefixes. No incomplete response can authorize
 deletion. The provider documents no pagination parameter for `listfolder`.
-One response is limited to 4 MiB. An oversized response blocks the scan with
+Each response is limited to 4 MiB. An oversized direct listing blocks the scan with
 `SOURCE_FOLDER_TOO_LARGE`; reduce the folder's direct children before retrying.
 The preceding publication stays available. Temporary transport failures and
 rate limits preserve the job and trigger capped backoff. The local adapter

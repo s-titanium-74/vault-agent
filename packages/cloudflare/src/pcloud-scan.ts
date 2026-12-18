@@ -31,17 +31,24 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
     path: "",
     parentId: null,
   };
-  const { folders, notes } = await pcloudSource(env).observeFolder(target);
+  const { folders, notes, counts } = await pcloudSource(env).observeScanFolder(
+    target,
+    pass !== "repair",
+  );
   const confirmation = pass === "validating" || pass === "publishing";
-  const verifiedCount = confirmation ? String(notes.length) : null;
+  const verifiedCount = (id: string) =>
+    confirmation && counts.has(id) ? String(counts.get(id)) : null;
   const nodes = [
-    ...(!queued ? [["folder", target.id, "", null, 1, verifiedCount]] : []),
+    ...(!queued
+      ? [["folder", target.id, "", null, 1, verifiedCount(target.id)]]
+      : []),
     ...folders.map((folder) => [
       "folder",
       folder.id,
       folder.path,
       folder.parentId,
-      0,
+      counts.has(folder.id) ? 1 : 0,
+      verifiedCount(folder.id),
     ]),
     ...(pass === "repair" ? notes : []).map((note) => [
       "note",
@@ -86,7 +93,7 @@ export async function scanPCloudFolder(env: Env, job: string, pass: ScanPass) {
     statements.push(
       env.DB.prepare(
         "UPDATE pcloud_scan_nodes SET done=1,observation=? WHERE job=? AND pass=? AND kind='folder' AND provider_id=?",
-      ).bind(verifiedCount, job, pass, target.id),
+      ).bind(verifiedCount(target.id), job, pass, target.id),
     );
   }
   for (let i = 0; pass !== "repair" && i < notes.length; i += BATCH_SIZE) {
