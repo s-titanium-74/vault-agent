@@ -12,12 +12,14 @@ Request one bounded page after the stored cursor. Require strictly increasing
 event IDs, a returned cursor equal to the sampled head, and a final event at
 that head. Event IDs may have gaps. A full page, partial response, unexpected
 event or rewind requires complete reconciliation. The page and affected files
-remain subject to the existing size and count budgets.
+remain subject to the [size and count budgets](pcloud-selective-batch-budget.md),
+including a maximum of eight distinct affected Markdown paths.
 [pCloud diff API](https://docs.pcloud.com/methods/general/diff.html)
 
 For a compatible Workers store, the first detected advance starts a
-120-second window tied to the current baseline. Later edits do not reset the
-window. A restart preserves the opening time. At expiry, classify the page
+fixed window tied to the current baseline. The default is 120 seconds.
+[Scheduled timing](pcloud-cron-timing.md) allows a value from 0 to 120
+seconds. Later edits do not reset the window. A restart preserves the opening time. At expiry, classify the page
 through the newly sampled head and collapse repeated edits by file ID. A
 manual sync, active job, or due 24-hour verification proceeds independently
 of that window. SQLite uses the same event classification for changes it can

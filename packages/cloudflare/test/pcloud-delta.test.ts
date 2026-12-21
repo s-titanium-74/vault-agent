@@ -77,12 +77,16 @@ beforeAll(async () => {
 });
 afterAll(async () => mf?.dispose());
 
-async function seed(label: string) {
+async function seed(
+  label: string,
+  additional: Awaited<ReturnType<typeof source>>[] = [],
+  semantic = true,
+) {
   const store = await core.contentRevision(label);
   const original = await source(notePath, text("olivetree", 2));
   const companion = await source(companionPath, "# Companion\n\n[[Orchard]]\n");
-  const resolve = core.createIndexLinkResolver([original.note, companion.note]);
-  const sources = [original, companion];
+  const sources = [original, companion, ...additional];
+  const resolve = core.createIndexLinkResolver(sources.map(({ note }) => note));
   const notes = sources.map(({ note }) => resolve(note));
   const chunks = sources.flatMap((s) => s.chunks);
   const model = descriptor(env.EMBEDDING_MODEL_REVISION);
@@ -93,8 +97,8 @@ async function seed(label: string) {
     effectiveExcludePatterns: core.DEFAULT_EXCLUDE_PATTERNS,
     targetChunkSize: core.TARGET_CHUNK_SIZE,
     maxChunkSize: core.MAX_CHUNK_SIZE,
-    embeddingModel: model.model,
-    embeddingDimension: model.dimension,
+    embeddingModel: semantic ? model.model : null,
+    embeddingDimension: semantic ? model.dimension : null,
     noteCount: notes.length,
     chunkCount: chunks.length,
     indexedAt: Date.parse(updated),
@@ -414,4 +418,65 @@ it("falls back to rebuild when link evidence or membership changes or the row ma
         .first()
     )?.digest,
   ).toBe(initial.original.entry.revision);
+});
+
+it("bounds the lexical publication of eight small note edits", async () => {
+  const paths = Array.from({ length: 9 }, (_, i) => `Notes/Synthetic${i}.md`);
+  const before = await Promise.all(
+    paths.map((path, i) => source(path, `# Synthetic ${i}\n\nOld sample.`)),
+  );
+  const after = await Promise.all(
+    paths.map((path, i) => source(path, `# Synthetic ${i}\n\nNew sample.`)),
+  );
+  const { store, manifest } = await seed("eight-small-edits", before, false);
+  const job = "eight-small-edits-job";
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created) VALUES(?,?,'scan','planning',?,0)",
+      )
+      .bind(job, job, JSON.stringify({ layout: 2, observations: 1, manifest })),
+    ...after.flatMap(({ entry, note, chunks }) => [
+      db
+        .prepare(
+          "INSERT INTO ingestion_entries(job,path,kind,size,digest,etag,updated,processed,object_version) VALUES(?,?,?,?,?,?,?,1,?)",
+        )
+        .bind(
+          job,
+          entry.path,
+          entry.kind,
+          entry.size,
+          entry.revision,
+          entry.revision,
+          entry.updated,
+          entry.revision,
+        ),
+      db
+        .prepare("INSERT INTO prepared_deltas VALUES(?,?,?)")
+        .bind(job, entry.path, JSON.stringify({ note, chunks })),
+    ]),
+  ]);
+  expect(
+    (await preparePCloudDeltaCommit(env, job, store, manifest, false, paths))
+      .fits,
+  ).toBe(false);
+  const result = await preparePCloudDeltaCommit(
+    env,
+    job,
+    store,
+    manifest,
+    false,
+    paths.slice(0, 8),
+  );
+  expect(result.fits).toBe(true);
+  expect(result.changedChunks).toBe(8);
+  expect(result.changedNotes).toBe(8);
+  const writes = await db.batch(result.statements);
+  const rowsWritten = writes.reduce(
+    (total, item) => total + item.meta.rows_written,
+    0,
+  );
+  expect(result.statements.length).toBeLessThanOrEqual(70);
+  expect(rowsWritten).toBeLessThanOrEqual(100);
+  expect(rowsWritten).toBeGreaterThan(0);
 });

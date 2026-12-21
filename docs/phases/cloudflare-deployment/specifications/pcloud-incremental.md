@@ -8,7 +8,7 @@ observations, FTS, trigrams and vector work in the same fenced D1 transaction
 as the new publication and job status. Readers retain the previous publication
 until the transaction commits.
 
-Consider at most four changed files. The [selective event
+Consider at most eight changed files ([batch budget](pcloud-selective-batch-budget.md)). The [selective event
 path](pcloud-selective-events.md) can also admit verified additions,
 replacements and deletions under the same publication budgets. For deltas
 planned from a complete scan, every changed file must be an existing note. The observed source count must match the active count. A missing original

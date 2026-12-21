@@ -172,6 +172,10 @@ export async function probePCloudCursor(
 }
 
 /** Keep the first observation of a changed head as the start of its batch. */
-export function pcloudDiffBatchReady(startedAt: number, now = Date.now()) {
-  return now - startedAt >= 120_000;
+export function pcloudDiffBatchReady(
+  startedAt: number,
+  now = Date.now(),
+  windowMs = 120_000,
+) {
+  return now - startedAt >= windowMs;
 }

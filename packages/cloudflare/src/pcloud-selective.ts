@@ -2,6 +2,7 @@ import {
   isPCloudDiffCursor,
   pcloudDiffBatchReady,
   pcloudEventParent,
+  PCLOUD_READ_BATCH_SIZE,
   planPCloudDiffEvents,
   SourceError,
   type IndexManifest,
@@ -9,7 +10,7 @@ import {
 } from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
 import { mutationEpoch } from "./mutation-state.js";
-import { pcloudDeltaParent } from "./pcloud-delta.js";
+import { PCLOUD_DELTA_MAX_FILES, pcloudDeltaParent } from "./pcloud-delta.js";
 import {
   freshPCloudDiffBaseline,
   getPCloudDiffBaseline,
@@ -18,8 +19,6 @@ import {
   type PCloudDiffBaseline,
 } from "./pcloud-diff.js";
 import { pcloudSource } from "./source.js";
-
-const MAX_FILES = 4;
 
 type CursorAdvance = {
   previousCursor: string;
@@ -49,7 +48,12 @@ function budget(deadline: number) {
   return remaining > 0 ? AbortSignal.timeout(remaining) : null;
 }
 
-async function batchReady(env: Env, baseline: PCloudDiffBaseline) {
+async function batchReady(
+  env: Env,
+  baseline: PCloudDiffBaseline,
+  windowMs: number,
+) {
+  if (windowMs === 0) return true;
   const pending = await env.DB.prepare(
     "SELECT cursor,scope,captured_at,started_at FROM pcloud_diff_pending WHERE id=1",
   ).first<{
@@ -65,7 +69,7 @@ async function batchReady(env: Env, baseline: PCloudDiffBaseline) {
     pending.captured_at === baseline.captured_at &&
     pending.started_at <= now
   )
-    return pcloudDiffBatchReady(pending.started_at, now);
+    return pcloudDiffBatchReady(pending.started_at, now, windowMs);
   await env.DB.prepare(
     `INSERT INTO pcloud_diff_pending(id,scope,cursor,captured_at,started_at)
        SELECT 1,?,?,?,? WHERE EXISTS (
@@ -146,7 +150,11 @@ export async function planSelectivePCloudDiff(
     return null;
   const settings = config(env);
   const parent = await pcloudDeltaParent(env, fence.store, settings.semantic);
-  if (parent && !(await batchReady(env, baseline))) return { kind: "wait" };
+  if (
+    parent &&
+    !(await batchReady(env, baseline, settings.pcloudDiffBatchSeconds * 1000))
+  )
+    return { kind: "wait" };
   const signal = budget(deadline);
   if (!signal) return null;
   const source = pcloudSource(env);
@@ -177,7 +185,7 @@ export async function planSelectivePCloudDiff(
       env.PCLOUD_FOLDER_ID!,
       settings.allowed,
     );
-    if (!changes || changes.length > MAX_FILES) return null;
+    if (!changes || changes.length > PCLOUD_DELTA_MAX_FILES) return null;
     const advance = {
       previousCursor: baseline.cursor,
       baseline: { ...baseline, cursor: nextHead },
@@ -257,11 +265,19 @@ export async function validateSelectivePCloudDiff(
   if (!signal) return false;
   const source = pcloudSource(env);
   try {
-    const confirmed = await Promise.all(
-      plan.changes.map((change) => source.confirmDiffChange(change, signal)),
-    );
+    for (
+      let offset = 0;
+      offset < plan.changes.length;
+      offset += PCLOUD_READ_BATCH_SIZE
+    ) {
+      const confirmed = await Promise.all(
+        plan.changes
+          .slice(offset, offset + PCLOUD_READ_BATCH_SIZE)
+          .map((change) => source.confirmDiffChange(change, signal)),
+      );
+      if (!confirmed.every(Boolean)) return false;
+    }
     return (
-      confirmed.every(Boolean) &&
       (await source.readDiffHead(signal)) === plan.baseline.cursor &&
       Date.now() < deadline &&
       freshPCloudDiffBaseline(baseline) &&

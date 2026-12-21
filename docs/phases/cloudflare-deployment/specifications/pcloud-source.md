@@ -286,7 +286,8 @@ bucket. Source credentials are not vault bearer tokens. Removing this deployment
 removes neither the pCloud originals nor provider backups; revoke its pCloud
 token and delete D1/Vectorize and Worker resources separately.
 
-Worker cron advances up to eight checkpoints per invocation. Each scan lists
+Worker Cron advances up to 16 pCloud scan checkpoints per invocation by
+default with a configurable bounded cap. See [scheduled timing](pcloud-cron-timing.md). Each scan lists
 metadata and reads changed originals. Local source data and staged derived
 rows remain private.
 

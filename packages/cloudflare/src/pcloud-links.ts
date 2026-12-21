@@ -1,5 +1,6 @@
 import * as core from "@vault-agent/core/portable";
 import type { Env } from "./config.js";
+import { utf8Bytes } from "./index-row-limits.js";
 
 export async function stagePCloudLinkNames(
   env: Env,
@@ -18,14 +19,22 @@ export async function stagePCloudLinkNames(
       title: string | null;
       aliases_json: string | null;
     }>();
-  return {
-    cursor: results.at(-1)?.note_id,
-    statements: results.map((row) =>
+  const statements: D1PreparedStatement[] = [];
+  let bytes = 0;
+  let last: string | undefined;
+  for (const row of results) {
+    const json = JSON.stringify(core.indexLinkNames(row));
+    const size = utf8Bytes(json);
+    if (bytes && bytes + size > 512 * 1024) break;
+    statements.push(
       env.DB.prepare(
         "INSERT OR IGNORE INTO pcloud_link_names SELECT ?,value,? FROM json_each(?)",
-      ).bind(job, row.note_id, JSON.stringify(core.indexLinkNames(row))),
-    ),
-  };
+      ).bind(job, row.note_id, json),
+    );
+    bytes += size;
+    last = row.note_id;
+  }
+  return { cursor: last, statements };
 }
 
 export async function resolvePCloudLinks(
