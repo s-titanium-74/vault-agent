@@ -419,8 +419,27 @@ or start a fresh deployment before enabling path selection.
 The Worker checks the account's change cursor by default and periodically runs
 a complete folder scan. Set `vars.PCLOUD_DIFF_ENABLED` to the string `"false"`
 to always reconcile the full folder. A compatible extended index groups changes
-for 120 seconds. Verified edits, additions, replacements and deletions can
-then be applied together. The Worker skips changes proven outside the vault
+for 120 seconds after the first detection. Set `vars.PCLOUD_DIFF_BATCH_SECONDS`
+to an integer string from `"0"` to `"120"`. With `"0"` the first scheduled
+check that detects a change can start processing it. Repeated saves across
+checks can then cause multiple publications. With a nonzero window, saves to
+the same file can be combined into a single update without extending the
+window. The next eligible check can publish up to eight changed Markdown
+paths together if all [transaction limits](phases/cloudflare-deployment/specifications/pcloud-selective-batch-budget.md)
+are met.
+
+During the wait, search uses the last published index. When writes are
+enabled, `get_note` can read the current body of an existing note and report
+`index_state: pending`. If the content has changed, `get_chunk` returns
+`REVISION_CHANGED` until the index catches up. Repeat the search to get
+the new chunk version after publication.
+
+Scheduled pCloud scans default to 16 checkpoints per invocation. Adjust
+`vars.PCLOUD_CRON_MAX_CHECKPOINTS` with an integer string from `"8"` to
+`"32"`. The Worker stops starting new steps after 20 seconds. An in-progress
+step may still finish. Invalid timing values fail with `CONFIG_INVALID`.
+
+The Worker skips changes proven outside the vault
 and checks the entire vault if membership or link resolution is uncertain.
 After a full scan with a permission error from the diff feed, scheduled polling
 waits six hours. Transient failures use increasing retry intervals. Manual

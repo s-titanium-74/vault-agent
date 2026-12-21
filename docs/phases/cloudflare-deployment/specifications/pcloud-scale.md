@@ -193,7 +193,8 @@ new indexing job. A transient interruption resumes from the last committed
 offset within the existing retry policy.
 [D1 platform limits](https://developers.cloudflare.com/d1/platform/limits/)
 
-Write lexical rows for up to four chunks per checkpoint. Full semantic
+Write lexical rows for up to 16 pCloud chunks per checkpoint, with the existing
+64 KiB text budget. Full semantic
 builds prepare up to four inputs at a time within
 the existing per-input and batch byte limits. Persist newly generated cache
 values and vector receipts in separate checkpoints. Advance the vector cursor
@@ -201,7 +202,9 @@ only after each vector in the batch is visible through search. Preserve
 optional semantic failure and strict publication behavior. Resume an in-flight
 build from its existing chunk and vector cursors and receipts.
 Full pCloud builds stage a D1 lookup of stems, titles and aliases in bounded
-pages. Link resolution reads only each note's exact Markdown target paths and
+pages, and resolve links for up to eight notes per checkpoint. See the
+[bounded construction checkpoints](pcloud-build-batches.md) for the batching
+limits and synthetic comparison. Link resolution reads only each note's exact Markdown target paths and
 the first two distinct candidate IDs per linked name, which is sufficient to
 detect ambiguity. Core retains path normalization and resolution precedence.
 Every note remains a link target candidate. When resolution leaves the

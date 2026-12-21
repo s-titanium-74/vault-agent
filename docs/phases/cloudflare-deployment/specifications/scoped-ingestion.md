@@ -78,16 +78,19 @@ Provision a Workers Cron Trigger once per minute in the opted-in cloud edition.
 No Queue or event notifications are required: notification ordering, duplicates
 and loss cannot affect correctness. Cron starts/resumes bounded reconciliation
 with the CLI disconnected; admin advance requests optionally accelerate it.
-Each checkpoint lists at most 100 objects, parses at most one note, writes one
-chunk, resolves one note's links, processes one embedding input, or validates
-one source object. Each Cron run executes at most 8 checkpoints and stops
-starting work after 20 seconds. Persist state before returning. A failed job
+R2 ingestion retains the eight-checkpoint limit per invocation. An R2
+checkpoint lists up to 100 objects, parses one note, writes one chunk,
+resolves one note’s links, processes one embedding input, or validates one
+source object. Scheduled
+pCloud scans use [bounded batches](pcloud-build-batches.md) and default to
+[16 checkpoints per invocation](pcloud-cron-timing.md). Both stop starting
+new steps after 20 seconds. Persist state before returning. A failed job
 retains the last good snapshot. Cron retries a new scan after failure, except
 for terminal pCloud jobs that require an explicit new index request. See
 [pCloud ingestion recovery](pcloud-scale.md#recovery-during-ingestion). No logs
 contain source paths, bodies, queries or provider errors.
 
-Target detection is one minute plus `ceil(source-list-pages / 8)` minutes;
+The R2 detection target is one minute plus `ceil(source-list-pages / 8)` minutes;
 publication depends on file/chunk counts and vector visibility. For a small
 vault (up to 5 notes / 10 chunks), target publication is within 15 minutes.
 These are operational targets, not platform SLAs. Steady polling costs at least

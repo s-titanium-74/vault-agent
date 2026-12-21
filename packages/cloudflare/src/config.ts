@@ -31,6 +31,8 @@ export type Env = Omit<
   PCLOUD_FOLDER_PATH?: string;
   PCLOUD_ACCESS_TOKEN?: string;
   PCLOUD_DIFF_ENABLED?: string;
+  PCLOUD_DIFF_BATCH_SECONDS?: string;
+  PCLOUD_CRON_MAX_CHECKPOINTS?: string;
   INDEX_CLEANUP_DAILY_WRITE_BUDGET?: string;
   READ_TOKEN: string;
   ADMIN_TOKEN: string;
@@ -50,6 +52,23 @@ function strings(value: string): string[] {
   if (!Array.isArray(parsed) || parsed.some((v) => typeof v !== "string"))
     throw new CloudError("CONFIG_INVALID", 503);
   return parsed;
+}
+function boundedInteger(
+  input: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+) {
+  if (input === undefined) return fallback;
+  const value = Number(input);
+  if (
+    !/^(0|[1-9][0-9]*)$/.test(input) ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  )
+    throw new CloudError("CONFIG_INVALID", 503);
+  return value;
 }
 export function config(env: Env, allowUnpinnedPCloud = false) {
   try {
@@ -153,6 +172,18 @@ export function config(env: Env, allowUnpinnedPCloud = false) {
     )
       throw new Error();
     return {
+      pcloudDiffBatchSeconds: boundedInteger(
+        env.PCLOUD_DIFF_BATCH_SECONDS,
+        120,
+        0,
+        120,
+      ),
+      pcloudCronMaxCheckpoints: boundedInteger(
+        env.PCLOUD_CRON_MAX_CHECKPOINTS,
+        16,
+        8,
+        32,
+      ),
       cleanupBudget,
       semantic,
       write,

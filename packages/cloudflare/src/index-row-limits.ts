@@ -5,7 +5,7 @@ export const INLINE_NOTE_BYTES = 256 * 1024;
 export const PCLOUD_NOTE_BYTES = 1024 * 1024;
 export const CHUNK_ROW_BYTES = 256 * 1024;
 export const PCLOUD_CHUNK_PAGE_ROWS = 128;
-const PCLOUD_CHUNK_PAGE_BYTES = 512 * 1024;
+export const PCLOUD_CHUNK_PAGE_BYTES = 512 * 1024;
 const encoder = new TextEncoder();
 
 export const utf8Bytes = (text: string) => encoder.encode(text).length;

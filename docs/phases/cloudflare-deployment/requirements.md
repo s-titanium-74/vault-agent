@@ -104,3 +104,34 @@ SQLite/D1 data retention, polling and revision failures. pCloud mode uses no
 R2 original, staging or snapshot copy. Filesystem/R2 defaults remain unchanged.
 Opt-in Markdown MCP writes support review (default) and explicit direct mode
 in Node and Workers (#72), retaining the exclusive-writer concurrency boundary.
+
+### pCloud synchronization performance on Workers
+
+Measure the time from an external save to a searchable revision separately
+from the time to construct a complete index. A scheduled check may arrive up
+to one Cron interval after a save, with additional variation from scheduling
+and provider latency. An aggregation window starts when the Worker first
+observes the change. A zero window should allow that same check to start
+work. Publication can require additional invocations.
+Keep the default window at 120 seconds. With writes enabled, an existing
+note can return its latest source text through `get_note` while the indexed
+version is pending. Search uses the published index. Reject a stale chunk
+with `REVISION_CHANGED` until the updated version is indexed.
+
+| Scenario                             | Acceptance evidence                                                                                                                                                                                     |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unchanged head                       | A fresh, compatible baseline avoids a folder scan and adds no ingestion writes. Report cleanup separately.                                                                                              |
+| One edit and repeated saves          | Compare immediate processing with a fixed aggregation window. Count checks, provider requests and D1 rows written through publication. Search must return the final revision.                           |
+| Several small edits                  | Demonstrate selective publication above four paths and safe fallback when identity, link resolution or transaction limits prevent it.                                                                   |
+| Initial index and staged replacement | Compare checkpoints, scheduled invocations and D1 rows written on identical synthetic inputs. Include both short and long notes. Verify restart behavior and continued access to the prior publication. |
+
+Vary the number of items per checkpoint and the number of checkpoints per
+invocation independently. For identical inputs, reduce elapsed work without
+increasing total D1 rows written during initial construction or replacement.
+Record note and chunk counts with measurements.
+A change in either can alter the cost of a rebuild. Keep the existing
+publication checks, source scope and retry behavior throughout.
+
+See [build batches](specifications/pcloud-build-batches.md) (#124),
+[selective publication limits](specifications/pcloud-selective-batch-budget.md)
+(#125) and [Cron timing](specifications/pcloud-cron-timing.md) (#126, #127).

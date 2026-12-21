@@ -62,6 +62,7 @@ import {
   INLINE_NOTE_BYTES,
   PCLOUD_NOTE_BYTES,
   PCLOUD_CHUNK_PAGE_ROWS,
+  PCLOUD_CHUNK_PAGE_BYTES,
   pcloudChunkPage,
   utf8Bytes,
 } from "./index-row-limits.js";
@@ -1224,18 +1225,30 @@ async function copyPCloudChunkPage(
   if (pending && (!pending.copyFromParent || pending.digest !== digest))
     throw new CloudError("REVISION_CONFLICT", 409);
   const offset = pending?.offset ?? 0;
-  const end = offset + PCLOUD_CHUNK_PAGE_ROWS;
-  const more = await env.DB.prepare(
-    "SELECT 1 FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT 1 OFFSET ?",
+  const { results: sizes } = await env.DB.prepare(
+    "SELECT length(CAST(data AS BLOB)) AS bytes FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT ? OFFSET ?",
   )
-    .bind(d.parent, noteId, end)
-    .first();
+    .bind(d.parent, noteId, PCLOUD_CHUNK_PAGE_ROWS + 1, offset)
+    .all<{ bytes: number }>();
+  let count = 0;
+  let bytes = 0;
+  for (const size of sizes) {
+    if (
+      count === PCLOUD_CHUNK_PAGE_ROWS ||
+      (count && bytes + size.bytes > PCLOUD_CHUNK_PAGE_BYTES)
+    )
+      break;
+    count++;
+    bytes += size.bytes;
+  }
+  const end = offset + count;
+  const more = sizes.length > count;
   d.pcloudChunkWrite = more
     ? { path: entry.path, digest, offset: end, copyFromParent: true }
     : undefined;
   return env.DB.prepare(
     "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT ? OFFSET ?",
-  ).bind(d.revision, d.parent, noteId, PCLOUD_CHUNK_PAGE_ROWS, offset);
+  ).bind(d.revision, d.parent, noteId, count, offset);
 }
 
 function insertChunks(env: Env, revision: string, json: string) {
@@ -2084,11 +2097,7 @@ async function step(
     )
       .bind(
         job.id,
-        pcloud &&
-          !d.pcloudSingleFile &&
-          !d.pcloudChunkWrite &&
-          !retryingSource &&
-          (d.force || !d.parent)
+        pcloud && !d.pcloudSingleFile && !d.pcloudChunkWrite && !retryingSource
           ? core.PCLOUD_READ_BATCH_SIZE
           : 1,
       )
@@ -2105,34 +2114,53 @@ async function step(
     const allowed = config(env).allowed;
     if (!allowed(entry.path)) throw new CloudError("SOURCE_EXCLUDED", 403);
     if (pcloud && !d.force && d.parent) {
-      const previous = await env.DB.prepare(
-        `SELECT s.digest,n.note_id FROM ingestion_entries e
+      const sql: D1PreparedStatement[] = [];
+      let chunks = 0;
+      let bytes = 0;
+      let notes = 0;
+      for (const candidate of results) {
+        if (!allowed(candidate.path)) break;
+        const previous = await env.DB.prepare(
+          `SELECT s.digest,n.note_id,length(CAST(n.data AS BLOB)) AS note_bytes FROM ingestion_entries e
          JOIN sources s ON s.revision=? AND s.path=e.path
          JOIN source_observations o ON o.revision=s.revision AND o.path=s.path
          JOIN indexed_notes n ON n.revision=s.revision AND n.path=s.path
          WHERE e.job=? AND e.path=? AND json_type(n.data,'$.wikilinks_json')='text' AND ${reusableObservation}`,
-      )
-        .bind(d.parent, job.id, entry.path)
-        .first<{ digest: string; note_id: string }>();
-      if (previous) {
-        const sql: D1PreparedStatement[] = [];
+        )
+          .bind(d.parent, job.id, candidate.path)
+          .first<{ digest: string; note_id: string; note_bytes: number }>();
+        if (!previous) break;
+        const size = await env.DB.prepare(
+          "SELECT count(*) AS rows,coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM (SELECT data FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT ?)",
+        )
+          .bind(d.parent, previous.note_id, PCLOUD_CHUNK_PAGE_ROWS + 1)
+          .first<{ rows: number; bytes: number }>();
+        const fits =
+          chunks + size!.rows <= PCLOUD_CHUNK_PAGE_ROWS &&
+          bytes + size!.bytes <= PCLOUD_CHUNK_PAGE_BYTES &&
+          notes + previous.note_bytes <= PCLOUD_NOTE_BYTES;
+        if (sql.length && !fits) break;
         if (!pending)
           sql.push(
             env.DB.prepare(
               "INSERT INTO notes SELECT ?,note_id,path,data FROM notes WHERE revision=? AND path=?",
-            ).bind(d.revision, d.parent, entry.path),
+            ).bind(d.revision, d.parent, candidate.path),
             env.DB.prepare(
               "INSERT INTO pcloud_large_note_data SELECT ?,note_id,data FROM pcloud_large_note_data WHERE revision=? AND note_id=?",
             ).bind(d.revision, d.parent, previous.note_id),
           );
         sql.push(
-          await copyPCloudChunkPage(
-            env,
-            d,
-            entry,
-            previous.note_id,
-            previous.digest,
-          ),
+          fits && !pending
+            ? env.DB.prepare(
+                "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=? AND note_id=?",
+              ).bind(d.revision, d.parent, previous.note_id)
+            : await copyPCloudChunkPage(
+                env,
+                d,
+                candidate,
+                previous.note_id,
+                previous.digest,
+              ),
         );
         if (!d.pcloudChunkWrite) {
           d.filesProcessed = (d.filesProcessed ?? 0) + 1;
@@ -2141,21 +2169,27 @@ async function step(
           sql.push(
             env.DB.prepare(
               "INSERT INTO sources SELECT ?,path,kind,size,digest,updated FROM sources WHERE revision=? AND path=?",
-            ).bind(d.revision, d.parent, entry.path),
+            ).bind(d.revision, d.parent, candidate.path),
             env.DB.prepare(
               "INSERT INTO source_observations SELECT ?,path,digest,etag,object_version FROM source_observations WHERE revision=? AND path=?",
-            ).bind(d.revision, d.parent, entry.path),
+            ).bind(d.revision, d.parent, candidate.path),
             env.DB.prepare(
               "UPDATE ingestion_entries SET processed=1,digest=? WHERE job=? AND path=?",
-            ).bind(previous.digest, job.id, entry.path),
+            ).bind(previous.digest, job.id, candidate.path),
           );
         }
+        if (d.pcloudChunkWrite || !fits) break;
+        chunks += size!.rows;
+        bytes += size!.bytes;
+        notes += previous.note_bytes;
+      }
+      if (sql.length) {
         await save("files", sql);
         return;
       }
     }
     const entries = [entry];
-    if (results.length > 1) {
+    if (results.length > 1 && (d.force || !d.parent)) {
       const parent = entry.path.slice(0, entry.path.lastIndexOf("/") + 1);
       let bytes = entry.size;
       for (const candidate of results.slice(1)) {
@@ -2253,9 +2287,9 @@ async function step(
            ? "AND NOT EXISTS (SELECT 1 FROM pcloud_fts_rows f WHERE f.revision=c.revision AND f.chunk_id=c.chunk_id)"
            : ""
        }
-       ORDER BY c.chunk_id LIMIT 4`,
+       ORDER BY c.chunk_id LIMIT ?`,
     )
-      .bind(d.revision, d.chunkCursor ?? "")
+      .bind(d.revision, d.chunkCursor ?? "", isPCloud(env) ? 16 : 4)
       .all<{ chunk_id: string; text: string }>();
     if (!rows.length) {
       await save("links");
@@ -2299,46 +2333,58 @@ async function step(
       await save("links", catalog.statements);
       return;
     }
-    const row = await env.DB.prepare(
-      "SELECT note_id,data FROM indexed_notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT 1",
+    const { results: rows } = await env.DB.prepare(
+      "SELECT note_id,data FROM indexed_notes WHERE revision=? AND note_id>? ORDER BY note_id LIMIT ?",
     )
-      .bind(d.revision, d.linkCursor ?? "")
-      .first<{ note_id: string; data: string }>();
-    if (!row) {
+      .bind(d.revision, d.linkCursor ?? "", isPCloud(env) ? 8 : 1)
+      .all<{ note_id: string; data: string }>();
+    if (!rows.length) {
       await save("counting");
       return;
     }
-    const note: core.IndexRow = JSON.parse(row.data);
-    let n: core.IndexRow;
-    if (isPCloud(env))
-      n = await resolvePCloudLinks(env, job.id, d.revision, note);
-    else {
-      const all = (
-        await env.DB.prepare(
-          "SELECT note_id,path,json_extract(data,'$.title') AS title,json_extract(data,'$.aliases_json') AS aliases_json FROM notes WHERE revision=? LIMIT 501",
-        )
-          .bind(d.revision)
-          .all<core.IndexRow>()
-      ).results;
-      if (all.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
-      n = core.createIndexLinkResolver(all)(note);
-    }
-    d.linkCursor = row.note_id;
     if (isPCloud(env)) {
-      const unchanged =
-        n.wikilinks_json === note.wikilinks_json &&
-        n.links_json === note.links_json;
-      await save(
-        "links",
-        unchanged ? [] : pcloudNoteWrites(env, d.revision, n, row.data),
-      );
-    } else {
-      await save("links", [
-        env.DB.prepare(
-          "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
-        ).bind(JSON.stringify(n), d.revision, row.note_id),
-      ]);
+      let bytes = 0;
+      const statements: D1PreparedStatement[] = [];
+      for (const row of rows) {
+        const size = utf8Bytes(row.data);
+        if (bytes && bytes + size > PCLOUD_NOTE_BYTES) break;
+        const note: core.IndexRow = JSON.parse(row.data);
+        const resolved = await resolvePCloudLinks(
+          env,
+          job.id,
+          d.revision,
+          note,
+        );
+        if (
+          resolved.wikilinks_json !== note.wikilinks_json ||
+          resolved.links_json !== note.links_json
+        )
+          statements.push(
+            ...pcloudNoteWrites(env, d.revision, resolved, row.data),
+          );
+        bytes += size;
+        d.linkCursor = row.note_id;
+      }
+      await save("links", statements);
+      return;
     }
+    const row = rows[0]!;
+    const note: core.IndexRow = JSON.parse(row.data);
+    const all = (
+      await env.DB.prepare(
+        "SELECT note_id,path,json_extract(data,'$.title') AS title,json_extract(data,'$.aliases_json') AS aliases_json FROM notes WHERE revision=? LIMIT 501",
+      )
+        .bind(d.revision)
+        .all<core.IndexRow>()
+    ).results;
+    if (all.length > 500) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
+    const n = core.createIndexLinkResolver(all)(note);
+    d.linkCursor = row.note_id;
+    await save("links", [
+      env.DB.prepare(
+        "UPDATE notes SET data=? WHERE revision=? AND note_id=?",
+      ).bind(JSON.stringify(n), d.revision, row.note_id),
+    ]);
     return;
   }
   if (job.state === "counting") {
@@ -2702,6 +2748,20 @@ async function cleanupBudgetSummary(
   }
 }
 
+type CronScanProgress = {
+  attemptedSteps: number;
+  checkpointAdvances: number;
+  stage: string;
+  stopReason:
+    | "limit"
+    | "deadline"
+    | "complete"
+    | "failed"
+    | "retry_wait"
+    | "error"
+    | "no_progress";
+};
+
 export type ReconciliationLog = {
   event: "reconciliation";
   result: "start" | "unchanged" | "changed" | "resumed" | "deferred" | "failed";
@@ -2715,6 +2775,7 @@ export type ReconciliationLog = {
   writes?: Partial<Record<CronPhase, CronWrites>>;
   verification?: VerificationSummary;
   cleanupBudget?: CleanupBudgetSummary;
+  pcloudScan?: CronScanProgress;
 };
 const logCodes = new Set([
   "INDEX_INCOMPATIBLE",
@@ -2772,8 +2833,9 @@ export async function tick(
   }
   log({ event: "reconciliation", result: "start" });
   let reason: core.SyncReason = "deferred";
+  let pcloudScan: CronScanProgress | undefined;
   try {
-    const { cleanupBudget } = config(env);
+    const { cleanupBudget, pcloudCronMaxCheckpoints } = config(env);
     await assertPublishedPCloudIndexRoot(env);
     const deadline = start + 20000;
     const maintenance = await maintainMutations(env, start + 2000);
@@ -2831,13 +2893,54 @@ export async function tick(
           false,
           probe.result === "changed" ? probe : undefined,
         ));
-      for (let n = 0; n < 8 && Date.now() < deadline; n++) {
-        const result = await advance(env, id);
+      const scan =
+        isPCloud(env) && !state?.upload ? await getJob(env, id) : null;
+      let checkpoint = scan?.checkpoint;
+      if (scan?.kind === "scan")
+        pcloudScan = {
+          attemptedSteps: 0,
+          checkpointAdvances: 0,
+          stage: scan.state,
+          stopReason: "limit",
+        };
+      const limit = pcloudScan ? pcloudCronMaxCheckpoints : 8;
+      for (let n = 0; n < limit; n++) {
+        if (Date.now() >= deadline) {
+          if (pcloudScan) pcloudScan.stopReason = "deadline";
+          break;
+        }
+        if (pcloudScan) pcloudScan.attemptedSteps++;
+        const result = await advance(
+          env,
+          id,
+          pcloudScan ? checkpoint : undefined,
+        );
         if (result.state === "failed")
           failure = logCode(result.error?.code ?? "");
         else if (result.retryAt !== null)
           waiting = logCode(result.error?.code ?? "");
         completed = result.state === "complete";
+        if (pcloudScan) {
+          const progressed = result.checkpoint !== checkpoint;
+          if (progressed) pcloudScan.checkpointAdvances++;
+          checkpoint = result.checkpoint;
+          pcloudScan.stage = result.state;
+          const stopReason = completed
+            ? "complete"
+            : failure
+              ? "failed"
+              : waiting
+                ? "retry_wait"
+                : result.error !== null
+                  ? "error"
+                  : !progressed
+                    ? "no_progress"
+                    : undefined;
+          if (stopReason) {
+            pcloudScan.stopReason = stopReason;
+            break;
+          }
+        }
         if (completed || failure || result.error !== null) break;
       }
     }
@@ -2872,6 +2975,7 @@ export async function tick(
       writes,
       ...(verification ? { verification } : {}),
       cleanupBudget: cleanupUsage,
+      ...(pcloudScan ? { pcloudScan } : {}),
       ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||
@@ -2882,6 +2986,7 @@ export async function tick(
     });
   } catch (error) {
     const code = logCode(error instanceof CloudError ? error.code : "");
+    if (pcloudScan) pcloudScan.stopReason = "error";
     writes[phase] = meter.collect();
     log({
       event: "reconciliation",
@@ -2889,6 +2994,7 @@ export async function tick(
       elapsedMs: Date.now() - start,
       errorCode: code,
       sync: { reason, result: "failed" },
+      ...(pcloudScan ? { pcloudScan } : {}),
       writes,
     });
     // The platform may log uncaught exceptions: never rethrow raw binding errors.

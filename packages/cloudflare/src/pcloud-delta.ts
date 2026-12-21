@@ -12,7 +12,7 @@ import {
 } from "./incremental.js";
 import { INLINE_NOTE_BYTES, jsonBytes, utf8Bytes } from "./index-row-limits.js";
 
-const MAX_FILES = 4;
+export const PCLOUD_DELTA_MAX_FILES = 8;
 const MAX_CHUNKS = 32;
 type ExtendedSize = {
   note_count: number;
@@ -107,7 +107,7 @@ export async function planPCloudDelta(
        OR o.digest IS NOT s.digest OR o.etag IS NOT e.etag OR o.object_version IS NOT e.object_version
      ) ORDER BY e.path LIMIT ?`,
   )
-    .bind(store, job, MAX_FILES + 1)
+    .bind(store, job, PCLOUD_DELTA_MAX_FILES + 1)
     .all<{
       path: string;
       prior: string | null;
@@ -116,7 +116,7 @@ export async function planPCloudDelta(
     }>();
   if (
     !results.length ||
-    results.length > MAX_FILES ||
+    results.length > PCLOUD_DELTA_MAX_FILES ||
     results.some(
       (row) =>
         row.prior === null || row.kind !== "note" || row.prior_kind !== "note",
@@ -210,7 +210,8 @@ export async function preparePCloudDeltaCommit(
   paths: readonly string[],
   selective?: readonly core.PCloudDiffChange[],
 ) {
-  if (!paths.length || paths.length > MAX_FILES) return rebuildDelta;
+  if (!paths.length || paths.length > PCLOUD_DELTA_MAX_FILES)
+    return rebuildDelta;
   const [current, changes] = await Promise.all([
     env.DB.prepare(
       `SELECT note_count,chunk_count,entry_count,indexed_bytes FROM pcloud_snapshot_sizes
@@ -226,7 +227,7 @@ export async function preparePCloudDeltaCommit(
        LEFT JOIN prepared_deltas d ON d.job=e.job AND d.path=e.path
        ORDER BY selected.value LIMIT ?`,
     )
-      .bind(JSON.stringify(paths), job, store, MAX_FILES)
+      .bind(JSON.stringify(paths), job, store, PCLOUD_DELTA_MAX_FILES)
       .all<
         ChangedNote & { selected_path: string; prior_kind: string | null }
       >(),

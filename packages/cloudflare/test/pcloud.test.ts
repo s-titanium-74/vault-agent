@@ -781,6 +781,13 @@ it.each(["review", "direct"] as const)(
           (await request("/search", { query: "gardens", mode: "lexical" })).data
             .results.length,
         ).toBeGreaterThan(0);
+        const gardenNote = (await request(`/notes/${id}`)).data;
+        expect(gardenNote).toMatchObject({ index_state: "fresh" });
+        expect(
+          await request(
+            `/chunks/${id}/0?expected_version=${gardenNote.version}`,
+          ),
+        ).toMatchObject({ status: 200 });
         api.set(
           "Notes/Apple.md",
           "# Apple\n\nSynthetic citrus gardens. [[Pear]]\n",
@@ -800,7 +807,42 @@ it.each(["review", "direct"] as const)(
             "SELECT cursor,captured_at FROM pcloud_diff_baseline WHERE id=1",
           )
           .first<{ cursor: string; captured_at: number }>();
-        await readyTick();
+        expect((await request("/__tick")).logs.at(-1).sync).toEqual({
+          reason: "deferred",
+          result: "deferred",
+        });
+        expect(
+          await request("/search", { query: "gardens", mode: "lexical" }),
+        ).toMatchObject({
+          status: 200,
+          revision: { snapshot: large.targetRevision },
+          data: {
+            results: expect.arrayContaining([
+              expect.objectContaining({ path: "Notes/Apple.md" }),
+            ]),
+          },
+        });
+        expect(
+          (await request("/search", { query: "citrus", mode: "lexical" })).data
+            .results,
+        ).toHaveLength(0);
+        const pendingGarden = await request(`/notes/${id}`);
+        expect(pendingGarden).toMatchObject({
+          status: 200,
+          data: {
+            content: expect.stringContaining("Synthetic citrus gardens"),
+            index_state: "pending",
+          },
+        });
+        for (const version of [gardenNote.version, pendingGarden.data.version])
+          expect(
+            await request(`/chunks/${id}/0?expected_version=${version}`),
+          ).toMatchObject({
+            status: 409,
+            error: { code: "REVISION_CHANGED" },
+          });
+        await expireDiffBatch();
+        expect((await request("/__tick")).status).toBe(200);
         const scan = await db
           .prepare("SELECT job FROM ingestion_state WHERE id=1")
           .first<{ job: string }>();
@@ -837,6 +879,25 @@ it.each(["review", "direct"] as const)(
           (await request("/search", { query: "citrus", mode: "lexical" })).data
             .results.length,
         ).toBeGreaterThan(0);
+        const currentGarden = await request(`/notes/${id}`);
+        expect(currentGarden).toMatchObject({
+          status: 200,
+          data: {
+            content: expect.stringContaining("Synthetic citrus gardens"),
+            index_state: "fresh",
+            version: pendingGarden.data.version,
+          },
+        });
+        expect(
+          await request(
+            `/chunks/${id}/0?expected_version=${currentGarden.data.version}`,
+          ),
+        ).toMatchObject({
+          status: 200,
+          data: {
+            content: expect.stringContaining("Synthetic citrus gardens"),
+          },
+        });
         await compare();
         const selectedNote = "Notes/Marigold.md";
         const parentId = JSON.parse(observed!.object_version)[4];
@@ -1032,6 +1093,136 @@ it.each(["review", "direct"] as const)(
             .first<{ n: number }>())!.n,
         ).toBeGreaterThan(0);
         await compare();
+
+        // Eight distinct paths fit the lexical delta budget. The first path
+        // is edited twice, so the event page contains nine events.
+        const batchPaths = Array.from(
+          { length: 9 },
+          (_, i) => `Notes/Batch${i}.md`,
+        );
+        for (const [i, batchPath] of batchPaths.entries())
+          api.set(batchPath, `# Batch ${i}\n\nSynthetic oldorchard.`);
+        // The selective path requires an extended publication with its FTS map.
+        let batchSeed = (await request("/reindex", {})).data;
+        for (let n = 0; n < 100; n++) {
+          if (batchSeed.state === "counting") {
+            const row = await db
+              .prepare("SELECT data FROM ingestion_jobs WHERE id=?")
+              .bind(batchSeed.jobId)
+              .first<{ data: string }>();
+            const sizes = JSON.parse(row!.data).sizes;
+            if (sizes?.notesCursor === null && sizes.chunksCursor === null)
+              break;
+          }
+          batchSeed = await advance(batchSeed);
+        }
+        expect(batchSeed.state).toBe("counting");
+        await db
+          .prepare(
+            "UPDATE ingestion_jobs SET data=json_set(data,'$.sizes.bytes',?) WHERE id=?",
+          )
+          .bind(indexedBytes, batchSeed.jobId)
+          .run();
+        expect((await run(batchSeed)).state).toBe("complete");
+        const beforeBatch = await cursorState();
+        const batchStore = await currentStore();
+        const batchEvents: unknown[] = [];
+        const editBatch = async (paths: string[], term: string) => {
+          batchEvents.length = 0;
+          for (const [position, batchPath] of paths.entries()) {
+            const i = batchPaths.indexOf(batchPath);
+            const intermediate = paths.indexOf(batchPath, position + 1) >= 0;
+            const body = `# Batch ${i}\n\nSynthetic ${intermediate ? "transition" : term}.`;
+            api.set(batchPath, body);
+            const file = api.files.get(batchPath)!;
+            const { diffid } = (await api
+              .fetch("https://eapi.pcloud.com/diff", {
+                body: "last=0",
+              })
+              .then((response) => response.json())) as { diffid: number };
+            batchEvents.push(
+              ...scopedEvent("modifyfile", {
+                fileid: file.fileid,
+                parentfolderid: parentId,
+                name: batchPath.split("/").at(-1),
+                hash: file.hash,
+                size: Buffer.byteLength(body),
+                modified: eventTime,
+              })(diffid),
+            );
+          }
+          api.diffPage = () => batchEvents;
+        };
+        await editBatch(
+          [batchPaths[0]!, ...batchPaths.slice(0, 8)],
+          "newpetals",
+        );
+        api.requests.length = 0;
+        expect((await request("/__tick")).logs.at(-1).sync).toMatchObject({
+          reason: "deferred",
+        });
+        expect(await cursorState()).toEqual(beforeBatch);
+        await expireDiffBatch();
+        expect((await request("/__tick")).logs.at(-1).sync).toMatchObject({
+          reason: "apply_diff",
+        });
+        const admittedBatch = (await request(`/jobs/${await jobId()}`)).data;
+        if (admittedBatch.state !== "complete")
+          expect(await cursorState()).toEqual(beforeBatch);
+        const publishedBatch = await run(admittedBatch);
+        expect(publishedBatch).toMatchObject({
+          state: "complete",
+          updatePath: "incremental",
+        });
+        expect(await currentStore()).toBe(batchStore);
+        expect(await cursorState()).toEqual({
+          cursor: expect.not.stringMatching(`^${beforeBatch!.cursor}$`),
+          captured_at: beforeBatch!.captured_at,
+        });
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(publishedBatch.jobId)
+            .first("n"),
+        ).toBe(0);
+        expect(
+          (await request("/search", { query: "newpetals", mode: "lexical" }))
+            .data.results,
+        ).toHaveLength(8);
+
+        // A ninth distinct path must select a complete observation, while the
+        // published index and cursor remain available until completion.
+        const beforeOversize = await cursorState();
+        await editBatch(batchPaths, "granitecliff");
+        expect((await request("/__tick")).logs.at(-1).sync).toMatchObject({
+          reason: "deferred",
+        });
+        expect(await cursorState()).toEqual(beforeOversize);
+        await expireDiffBatch();
+        expect((await request("/__tick")).logs.at(-1).sync).toMatchObject({
+          reason: "full_verification",
+        });
+        const oversizeBatch = await fetchActive();
+        expect(oversizeBatch.state).toBe("complete");
+        expect(
+          await db
+            .prepare("SELECT count(*) AS n FROM pcloud_scan_nodes WHERE job=?")
+            .bind(oversizeBatch.jobId)
+            .first("n"),
+        ).toBeGreaterThan(0);
+        expect(await currentStore()).not.toBe(batchStore);
+        expect(
+          (
+            await request("/search", {
+              query: "granitecliff",
+              mode: "lexical",
+            })
+          ).data.results,
+        ).toHaveLength(9);
+
+        api.diffPage = undefined;
+        for (const batchPath of batchPaths) api.files.delete(batchPath);
+        await run();
       }
       expect(
         (await db.prepare("SELECT count(*) AS n FROM source_objects").first())!
@@ -1670,7 +1861,7 @@ it("batches deep sibling reads and skips unchanged link rows during pCloud build
         .first<number>("n");
       expect(updates).toBe(1);
       expect(bodyOperations).toEqual({ decodes: 4, hashes: 4 });
-      expect(pausesAfterUpdate).toBeGreaterThanOrEqual(3);
+      expect(pausesAfterUpdate).toBeGreaterThanOrEqual(2);
       const rows = (table: "notes" | "chunks") =>
         db
           .prepare(
