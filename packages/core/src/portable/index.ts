@@ -85,6 +85,7 @@ export {
   indexRowsEqual,
   prepareIndexDelta,
   reuseResolvedIndexLinks,
+  sameIndexLinkTarget,
   type IndexedSource,
   type SourceObservation,
   type SourceChange,

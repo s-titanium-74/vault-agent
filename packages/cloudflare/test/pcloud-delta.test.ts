@@ -7,7 +7,7 @@ import { ftsName } from "../src/d1.js";
 import { descriptor } from "../src/provider.js";
 import { DELTA_MAX_BYTES } from "../src/incremental.js";
 import { loggedTransitions } from "../src/pcloud-fallbacks.js";
-import { resolveAddedPCloudLinks } from "../src/pcloud-links.js";
+import { resolvePCloudDeltaLinks } from "../src/pcloud-links.js";
 import { VAULT_ID } from "../scripts/fixture.js";
 import {
   PCLOUD_DELTA_COMPARE_BYTES,
@@ -698,7 +698,7 @@ it("bounds link targets and candidate notes for additions", async () => {
       "Notes/Added.md",
       `# Added\n\n${targets.map((target) => `[[${target}]]`).join(" ")}\n`,
     );
-    return resolveAddedPCloudLinks(
+    return resolvePCloudDeltaLinks(
       env,
       store,
       [added.note],

@@ -1,4 +1,4 @@
-# Incremental updates for extended pCloud indexes (#100, #129, #130)
+# Incremental updates for extended pCloud indexes (#100, #129, #130, #133)
 
 After a complete scoped folder scan, a small update to an extended pCloud
 index can publish into the active D1 store. The scan and both confirmation
@@ -14,23 +14,27 @@ replacements and deletions under the same publication budgets. For deltas
 planned from a complete scan, every changed file must be an existing note. The observed source count must match the active count. A missing original
 or an added path triggers a staged rebuild. Preserve the existing resolved
 links when the note's path, title, aliases and original link inputs agree with
-its previous row. Other notes' inbound links then retain the same targets.
-Changes to that evidence trigger a staged rebuild, as do strict semantic
-requests, incompatible index or embedding generations, and explicit rebuilds.
+its previous row. If only the link inputs differ, resolve that note's links
+again as described below. In both cases other notes' inbound links retain the
+same targets. A changed title or alias triggers a staged rebuild, as do strict
+semantic requests, incompatible index or embedding generations, and explicit
+rebuilds.
 
-## Links in added notes
+## Links in added and edited notes
 
-Resolve the Wiki and Markdown links of a verified added note against the final
+Resolve the Wiki and Markdown links of a verified added note, or of an existing
+note whose links changed (#133), against the final
 membership: the active notes, minus removals, plus every note added in the
 same batch. Use the same path-first, unique-name rule as a rebuild. An
 ambiguous or missing target stays unresolved, as it would after a rebuild.
 Publish the resolved links with the note, so backlinks and unresolved-link
 reports use the same publication.
 
-An addition or removal must not change any link in an unchanged note. If one
-could, including an unresolved link that would now resolve or a unique name
+An addition or removal must not change any link in a note whose links are not
+resolved again in the same batch. If one could, including an unresolved link that would now resolve or a unique name
 that would become ambiguous, select a complete observation. Limit the lookup
-to 256 distinct names, 256 distinct paths and 512 matching notes per batch.
+to 256 distinct names, 256 distinct paths and 512 matching notes per batch,
+counting added and edited notes together.
 Select a complete observation beyond those limits.
 
 ## Budgets

@@ -548,3 +548,213 @@ it("logs numeric budget transitions without source content or extra writes", asy
   expect(unchanged.writes?.detection).toEqual({ source: "measured", rows: 0 });
   expect(unchanged.writes?.ingestion).toEqual({ source: "measured", rows: 0 });
 }, 120000);
+
+const linksOf = async (path: string) => {
+  const data = await db
+    .prepare(
+      "SELECT data FROM indexed_notes WHERE revision=(SELECT revision FROM deployment) AND path=?",
+    )
+    .bind(path)
+    .first<string>("data");
+  return (
+    JSON.parse(JSON.parse(data!).links_json) as {
+      target: string;
+      resolved: string | null;
+    }[]
+  ).map((link) => [link.target, link.resolved !== null]);
+};
+/** Leave the selective path so the next delta is planned from a complete scan. */
+const expireBaseline = () =>
+  db.prepare("UPDATE pcloud_diff_baseline SET captured_at=0").run();
+
+it.each(["selective", "complete scan"])(
+  "publishes link edits in existing notes in place (%s)",
+  async (mode) => {
+    const scan = mode !== "selective";
+    // Both observation modes start from the same published notes.
+    for (const [path, text] of [
+      ["Notes/Quince.md", "# Quince\n\nA quince. [[Absent]]\n"],
+      ["Notes/Linker.md", "# Linker\n\n[Pear](Pear.md) and [[Twin]]\n"],
+      ["Notes/Small1.md", "# Small 1\n\nPlain filler.\n"],
+      ["Notes/Small2.md", "# Small 2\n\n[[Pear]] [Long](Long.md)\n"],
+    ] as const)
+      api.set(path, text);
+    await rebuild();
+    await cleanup();
+    const cases: [string, [string, string][], [string, boolean][]][] = [
+      [
+        "add one link",
+        [
+          [
+            "Notes/Linker.md",
+            "# Linker\n\n[Pear](Pear.md) and [[Twin]] and [[Quince]]\n",
+          ],
+        ],
+        [
+          ["Twin", false],
+          ["Quince", true],
+          ["Pear", true],
+        ],
+      ],
+      [
+        "add, change and remove links in three notes",
+        [
+          [
+            "Notes/Linker.md",
+            "# Linker\n\n[[Linker]] [[Twin]] [[Nowhere]] [Self](./Linker.md) [Gone](Gone.md) [Fig](/Notes/Fig.md) [[Small 1]]\n",
+          ],
+          ["Notes/Small1.md", "# Small 1\n\n[[Linker]] [[Small 2]]\n"],
+          ["Notes/Small2.md", "# Small 2\n\nPlain filler.\n"],
+        ],
+        [
+          ["Linker", true],
+          ["Twin", false],
+          ["Nowhere", false],
+          ["Small 1", true],
+          ["Linker", true],
+          ["Gone", false],
+          ["Fig", true],
+        ],
+      ],
+    ];
+    for (const [label, edits, links] of cases) {
+      const before = await store();
+      if (scan) await expireBaseline();
+      await change(edits);
+      const result = await publish(label);
+      console.log("Synthetic link edit", {
+        mode,
+        ...result,
+        cleanup: await cleanup(),
+      });
+      expect(result.path).toBe("incremental");
+      expect(result.transitions.map(({ to, code }) => [to, code])).toEqual(
+        scan ? [["scan", "BASELINE_EXPIRED"]] : [],
+      );
+      expect(await store()).toBe(before);
+      const sorted = (value: unknown[]) =>
+        value.map((v) => JSON.stringify(v)).sort();
+      expect(sorted(await linksOf("Notes/Linker.md"))).toEqual(sorted(links));
+    }
+    expect(await linksOf("Notes/Small2.md")).toEqual([]);
+    await expectRebuildParity();
+  },
+  120000,
+);
+
+it("resolves link edits against targets added or removed in the same batch", async () => {
+  const steps: [[string, string | null][], [string, boolean][]][] = [
+    // The unique name of the added note resolves; the shared name does not.
+    [
+      [
+        ["Notes/Linker.md", "# Linker\n\n[[Damson]] [[Plum]]\n"],
+        ["Notes/Damson.md", "# Damson\n\nA damson.\n"],
+        ["Notes/PlumA.md", "# Plum\n\nFirst plum.\n"],
+        ["Notes/PlumB.md", "# Plum\n\nSecond plum.\n"],
+      ],
+      [
+        ["Damson", true],
+        ["Plum", false],
+      ],
+    ],
+    // Removing one candidate makes the shared name unique.
+    [
+      [
+        ["Notes/Linker.md", "# Linker\n\n[[Damson]] [[Plum]] [[Pear]]\n"],
+        ["Notes/PlumB.md", null],
+      ],
+      [
+        ["Damson", true],
+        ["Plum", true],
+        ["Pear", true],
+      ],
+    ],
+    // One removed target is no longer linked, the other becomes unresolved.
+    [
+      [
+        ["Notes/Linker.md", "# Linker\n\n[[Plum]]\n"],
+        ["Notes/PlumA.md", null],
+        ["Notes/Damson.md", null],
+      ],
+      [["Plum", false]],
+    ],
+  ];
+  for (const [edits, links] of steps) {
+    const before = await store();
+    await change(edits);
+    const result = await publish("membership and links");
+    expect(result).toMatchObject({ path: "incremental", transitions: [] });
+    expect(await store()).toBe(before);
+    expect(await linksOf("Notes/Linker.md")).toEqual(links);
+    await expectRebuildParity();
+  }
+}, 120000);
+
+it("falls back when a link edit exceeds its limit or its batch affects another note", async () => {
+  const many = Array.from({ length: 257 }, (_, i) => `[[Missing ${i}]]`);
+  const cases: [[string, string][], object][] = [
+    [
+      [["Notes/Linker.md", `# Linker\n\n${many.join(" ")}\n`]],
+      { code: "LINK_LOOKUP_LIMIT", observed: 257, limit: 256 },
+    ],
+    // Quince keeps an unresolved link to the added name.
+    [
+      [
+        ["Notes/Linker.md", "# Linker\n\n[[Absent]]\n"],
+        ["Notes/Absent.md", "# Absent\n\nNow present.\n"],
+      ],
+      { code: "LINK_TARGET_AFFECTED" },
+    ],
+    [
+      [["Notes/Linker.md", "# Relinked\n\n[[Pear]]\n"]],
+      { code: "LINK_INPUT_CHANGED" },
+    ],
+  ];
+  for (const [edits, reason] of cases) {
+    const before = { store: await store(), cursor: await cursor() };
+    await change(edits);
+    const { logs } = await tick(8);
+    expect(logs.at(-1)!.pcloudTransitions).toEqual([
+      { from: "selective", to: "scan", stage: "delta_prepare", ...reason },
+    ]);
+    expect({ store: await store(), cursor: await cursor() }).toEqual(before);
+    const result = await publish("link fallback");
+    expect(result.transitions.at(-1)).toMatchObject({ to: "rebuild" });
+    await expectRebuildParity();
+  }
+}, 120000);
+
+it("keeps the previous links when an edited source changes just before publication", async () => {
+  const before = {
+    store: await store(),
+    cursor: await cursor(),
+    links: await linksOf("Notes/Linker.md"),
+  };
+  await change([["Notes/Linker.md", "# Relinked\n\n[[Quince]]\n"]]);
+  let reads = 0;
+  onHead = () => {
+    if (++reads === 4)
+      api.set("Notes/Linker.md", "# Relinked\n\n[[Medlar]] [[Quince]]\n");
+  };
+  const { logs } = await tick(8);
+  onHead = undefined;
+  expect(logs.at(-1)!.pcloudTransitions).toEqual([
+    {
+      from: "selective",
+      to: "scan",
+      stage: "publishing",
+      code: "SOURCE_CHANGED",
+    },
+  ]);
+  expect({
+    store: await store(),
+    cursor: await cursor(),
+    links: await linksOf("Notes/Linker.md"),
+  }).toEqual(before);
+  await publish("late link change");
+  expect(await linksOf("Notes/Linker.md")).toEqual([
+    ["Medlar", true],
+    ["Quince", true],
+  ]);
+  await expectRebuildParity();
+}, 120000);

@@ -300,6 +300,7 @@ limit and chose a rebuild:
 | `stopReason` is `limit` or `deadline`, no new transition | The job is paused and continues in the next Cron run                                 |
 | First code is `BASELINE_EXPIRED`                         | The regular 24-hour verification is running                                          |
 | First code ends in `_LIMIT`                              | Compare `observed` and `limit`; fewer or smaller edits per batch can avoid a rebuild |
+| First code is `LINK_INPUT_CHANGED`                       | An edited note has a new title or alias, which can change links in other notes       |
 | First code is `LINK_TARGET_AFFECTED`                     | An added or removed note can change links in other notes                             |
 | First code is `SOURCE_CHANGED`                           | Files changed during confirmation; the published index stays available               |
 

@@ -78,16 +78,19 @@ export async function resolvePCloudLinks(
 const MAX_LINK_KEYS = 256;
 const MAX_LINK_CANDIDATES = 512;
 
-/** Resolve added notes against active membership with the batch's changes applied. */
-export async function resolveAddedPCloudLinks(
+/**
+ * Resolve added or relinked notes against active membership with the batch's
+ * additions and removals applied. `changedPaths` holds only those two.
+ */
+export async function resolvePCloudDeltaLinks(
   env: Env,
   store: string,
-  added: readonly core.IndexRow[],
+  sources: readonly core.IndexRow[],
   changedPaths: ReadonlySet<string>,
 ): Promise<{ rows: core.IndexRow[] } | { reason: FallbackReason }> {
   const names = new Set<string>();
   const paths = new Set<string>();
-  for (const row of added) {
+  for (const row of sources) {
     const keys = core.indexLinkLookupKeys(row, core.indexLinkInputs(row));
     for (const name of keys.names) names.add(name);
     for (const path of keys.paths) paths.add(path);
@@ -144,11 +147,11 @@ export async function resolveAddedPCloudLinks(
       if (!changedPaths.has(String(row.path)))
         byPath.set(String(row.path), String(row.note_id));
   }
-  for (const row of added) {
+  for (const row of sources) {
     admit(row);
     byPath.set(String(row.path), String(row.note_id));
   }
   return {
-    rows: added.map((row) => core.resolveIndexLinkRow(row, byPath, byName)),
+    rows: sources.map((row) => core.resolveIndexLinkRow(row, byPath, byName)),
   };
 }
