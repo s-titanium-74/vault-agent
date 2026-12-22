@@ -18,6 +18,7 @@ import {
   pcloudDiffEnabled,
   type PCloudDiffBaseline,
 } from "./pcloud-diff.js";
+import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 import { pcloudSource } from "./source.js";
 
 type CursorAdvance = {
@@ -41,6 +42,7 @@ export type PCloudDiffFence = {
 type ProbePlan =
   | { kind: "wait" }
   | { kind: "outside" }
+  | { kind: "fallback"; reason: FallbackReason }
   | { kind: "selective"; plan: PCloudSelectivePlan };
 
 function budget(deadline: number) {
@@ -136,18 +138,24 @@ export async function planSelectivePCloudDiff(
   policy: string,
   nextHead: string,
   deadline: number,
-): Promise<ProbePlan | null> {
-  if (!pcloudDiffEnabled(env) || !isPCloudDiffCursor(nextHead)) return null;
+): Promise<ProbePlan> {
+  const leave = (
+    ...reason: Parameters<typeof fallback>
+  ): Extract<ProbePlan, { kind: "fallback" }> => ({
+    kind: "fallback",
+    reason: fallback(...reason),
+  });
+  if (!pcloudDiffEnabled(env) || !isPCloudDiffCursor(nextHead))
+    return leave("DIFF_UNAVAILABLE");
   const baseline = await getPCloudDiffBaseline(env);
   const mutation = await mutationEpoch(env);
-  if (
-    !baseline ||
-    !freshPCloudDiffBaseline(baseline) ||
-    !isPCloudDiffCursor(baseline.cursor) ||
-    BigInt(nextHead) <= BigInt(baseline.cursor) ||
-    baseline.scope !== (await pcloudDiffScope(env, policy))
-  )
-    return null;
+  if (!baseline || !isPCloudDiffCursor(baseline.cursor))
+    return leave("BASELINE_UNAVAILABLE");
+  if (!freshPCloudDiffBaseline(baseline)) return leave("BASELINE_EXPIRED");
+  if (BigInt(nextHead) <= BigInt(baseline.cursor))
+    return leave("VERSION_MISMATCH");
+  if (baseline.scope !== (await pcloudDiffScope(env, policy)))
+    return leave("SCOPE_CHANGED");
   const settings = config(env);
   const parent = await pcloudDeltaParent(env, fence.store, settings.semantic);
   if (
@@ -156,7 +164,7 @@ export async function planSelectivePCloudDiff(
   )
     return { kind: "wait" };
   const signal = budget(deadline);
-  if (!signal) return null;
+  if (!signal) return leave("DEADLINE");
   const source = pcloudSource(env);
   try {
     const events = await source.readDiffEvents(
@@ -169,7 +177,7 @@ export async function planSelectivePCloudDiff(
       (id) => id !== env.PCLOUD_FOLDER_ID && id !== "0",
     );
     const evidence = await publishedEvidence(env, fence.store, ids, parentIds);
-    if (!evidence) return null;
+    if (!evidence) return leave("VERSION_MISMATCH");
     const unknownParents = new Set(
       parentIds.filter((id) => !evidence.parents.has(id)),
     );
@@ -185,32 +193,57 @@ export async function planSelectivePCloudDiff(
       env.PCLOUD_FOLDER_ID!,
       settings.allowed,
     );
-    if (!changes || changes.length > PCLOUD_DELTA_MAX_FILES) return null;
+    if (!changes) return leave("EVENTS_UNSUPPORTED");
+    if (changes.length > PCLOUD_DELTA_MAX_FILES)
+      return leave("FILE_LIMIT", changes.length, PCLOUD_DELTA_MAX_FILES);
     const advance = {
       previousCursor: baseline.cursor,
       baseline: { ...baseline, cursor: nextHead },
     };
     if (!changes.length) {
-      if (
-        (await source.readDiffHead(signal)) !== nextHead ||
-        Date.now() >= deadline ||
-        !freshPCloudDiffBaseline(baseline) ||
-        baseline.scope !== (await pcloudDiffScope(env, policy))
-      )
-        return null;
+      const reason = await confirmHead(
+        env,
+        baseline,
+        nextHead,
+        policy,
+        deadline,
+        signal,
+      );
+      if (reason) return { kind: "fallback", reason };
       return (await advanceOutsideCursor(env, fence, advance, mutation))
         ? { kind: "outside" }
         : { kind: "wait" };
     }
-    if (!parent) return null;
+    if (!parent) return leave("INDEX_INCOMPATIBLE");
     const plan = { ...advance, changes, ...parent };
-    return (await validateSelectivePCloudDiff(env, plan, policy, deadline))
-      ? { kind: "selective", plan }
-      : null;
+    const reason = await validateSelectivePCloudDiff(
+      env,
+      plan,
+      policy,
+      deadline,
+    );
+    return reason ? { kind: "fallback", reason } : { kind: "selective", plan };
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
-    return null;
+    return leave(Date.now() >= deadline ? "DEADLINE" : "DIFF_UNAVAILABLE");
   }
+}
+
+async function confirmHead(
+  env: Env,
+  baseline: PCloudDiffBaseline,
+  head: string,
+  policy: string,
+  deadline: number,
+  signal: AbortSignal,
+) {
+  if ((await pcloudSource(env).readDiffHead(signal)) !== head)
+    return fallback("SOURCE_CHANGED");
+  if (Date.now() >= deadline) return fallback("DEADLINE");
+  if (!freshPCloudDiffBaseline(baseline)) return fallback("BASELINE_EXPIRED");
+  if (baseline.scope !== (await pcloudDiffScope(env, policy)))
+    return fallback("SCOPE_CHANGED");
+  return null;
 }
 
 async function advanceOutsideCursor(
@@ -243,26 +276,30 @@ async function advanceOutsideCursor(
   return result.meta.changes === 1;
 }
 
+/** Return the reason a selective plan is no longer safe, or null when confirmed. */
 export async function validateSelectivePCloudDiff(
   env: Env,
   plan: PCloudSelectivePlan,
   policy: string,
   deadline: number,
   retryTransientErrors = false,
-) {
-  if (!pcloudDiffEnabled(env)) return false;
+): Promise<FallbackReason | null> {
+  if (!pcloudDiffEnabled(env)) return fallback("DIFF_UNAVAILABLE");
   const baseline = await getPCloudDiffBaseline(env);
+  if (!baseline) return fallback("BASELINE_UNAVAILABLE");
   if (
-    !baseline ||
     baseline.cursor !== plan.previousCursor ||
+    baseline.captured_at !== plan.baseline.captured_at
+  )
+    return fallback("VERSION_MISMATCH");
+  if (!freshPCloudDiffBaseline(baseline)) return fallback("BASELINE_EXPIRED");
+  if (
     baseline.scope !== plan.baseline.scope ||
-    baseline.captured_at !== plan.baseline.captured_at ||
-    !freshPCloudDiffBaseline(baseline) ||
     baseline.scope !== (await pcloudDiffScope(env, policy))
   )
-    return false;
+    return fallback("SCOPE_CHANGED");
   const signal = budget(deadline);
-  if (!signal) return false;
+  if (!signal) return fallback("DEADLINE");
   const source = pcloudSource(env);
   try {
     for (
@@ -275,13 +312,15 @@ export async function validateSelectivePCloudDiff(
           .slice(offset, offset + PCLOUD_READ_BATCH_SIZE)
           .map((change) => source.confirmDiffChange(change, signal)),
       );
-      if (!confirmed.every(Boolean)) return false;
+      if (!confirmed.every(Boolean)) return fallback("SOURCE_CHANGED");
     }
-    return (
-      (await source.readDiffHead(signal)) === plan.baseline.cursor &&
-      Date.now() < deadline &&
-      freshPCloudDiffBaseline(baseline) &&
-      baseline.scope === (await pcloudDiffScope(env, policy))
+    return await confirmHead(
+      env,
+      baseline,
+      plan.baseline.cursor,
+      policy,
+      deadline,
+      signal,
     );
   } catch (error) {
     if (
@@ -292,6 +331,6 @@ export async function validateSelectivePCloudDiff(
           error.code === "SOURCE_AUTH_FAILED"))
     )
       throw error;
-    return false;
+    return fallback(Date.now() >= deadline ? "DEADLINE" : "SOURCE_CHANGED");
   }
 }

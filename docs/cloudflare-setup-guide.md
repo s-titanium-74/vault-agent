@@ -266,6 +266,46 @@ a change awaiting confirmation, a provider retry, and a resumed job. The
 explains the fields and their limitations. Empty cache deletion is skipped, but eligible retention
 and optional semantic catch-up can still write during an unchanged tick.
 
+For pCloud, `pcloudTransitions` explains why a selective update became a
+complete scan or an index rebuild. Read it from first to last. In this example,
+too much text changed for an in-place update; the later scan found the same
+limit and chose a rebuild:
+
+```json
+{
+  "pcloudScan": { "stage": "files", "stopReason": "limit" },
+  "pcloudTransitions": [
+    {
+      "from": "selective",
+      "to": "scan",
+      "stage": "delta_prepare",
+      "code": "STATEMENT_LIMIT",
+      "observed": 317,
+      "limit": 256
+    },
+    {
+      "from": "scan",
+      "to": "rebuild",
+      "stage": "delta_prepare",
+      "code": "STATEMENT_LIMIT",
+      "observed": 317,
+      "limit": 256
+    }
+  ]
+}
+```
+
+| Log                                                      | Interpretation                                                                       |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `stopReason` is `limit` or `deadline`, no new transition | The job is paused and continues in the next Cron run                                 |
+| First code is `BASELINE_EXPIRED`                         | The regular 24-hour verification is running                                          |
+| First code ends in `_LIMIT`                              | Compare `observed` and `limit`; fewer or smaller edits per batch can avoid a rebuild |
+| First code is `LINK_TARGET_AFFECTED`                     | An added or removed note can change links in other notes                             |
+| First code is `SOURCE_CHANGED`                           | Files changed during confirmation; the published index stays available               |
+
+See [all transition codes](phases/cloudflare-deployment/specifications/pcloud-delta-fallbacks.md).
+The entries contain no note names, paths or text.
+
 Set `vars.INDEX_CLEANUP_DAILY_WRITE_BUDGET` in the private Wrangler configuration
 to change the index cleanup allowance from its default of 10,000 D1 rows
 written per UTC day. A value of `"0"` pauses index cleanup. When the allowance

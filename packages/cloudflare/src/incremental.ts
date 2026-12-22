@@ -6,6 +6,7 @@ import { boundedBytes, CloudError } from "./errors.js";
 import { descriptor } from "./provider.js";
 import { D1MetadataStore, ftsName } from "./d1.js";
 import { VectorizeStore } from "./vectorize.js";
+import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 import {
   checkPCloudRows,
   INLINE_NOTE_BYTES,
@@ -25,12 +26,21 @@ export type ScanEntry = {
 type Staged = { key?: string; note?: core.IndexRow; chunks?: core.IndexRow[] };
 export const DELTA_MAX_BYTES = 512 * 1024;
 export const DELTA_MAX_STATEMENTS = 80;
-export const rebuildDelta = {
+export const PCLOUD_DELTA_MAX_STATEMENTS = 256;
+export type PreparedDelta = {
+  statements: D1PreparedStatement[];
+  changedNotes: number;
+  changedChunks: number;
+} & ({ fits: true } | { fits: false; reason: FallbackReason });
+export const rebuildFor = (reason: FallbackReason): PreparedDelta => ({
   fits: false,
-  statements: [] as D1PreparedStatement[],
+  reason,
+  statements: [],
   changedNotes: 0,
   changedChunks: 0,
-};
+});
+export const rebuildDelta = (...reason: Parameters<typeof fallback>) =>
+  rebuildFor(fallback(...reason));
 
 export async function publication(env: Env) {
   return env.DB.prepare(
@@ -106,11 +116,15 @@ export async function stageDeltaFile(
           prepared.note.profile_attachment_count =
             core.profileAttachmentReferenceCount(prepared.note);
           checkPCloudRows(prepared.note, prepared.chunks);
-          if (
-            jsonBytes(prepared.note) > INLINE_NOTE_BYTES ||
-            jsonBytes(prepared.chunks) > 1048576
-          )
-            return { rebuild: true as const };
+          for (const [bytes, limit] of [
+            [jsonBytes(prepared.note), INLINE_NOTE_BYTES],
+            [jsonBytes(prepared.chunks), 1048576],
+          ] as const)
+            if (bytes > limit)
+              return {
+                rebuild: true as const,
+                reason: fallback("ROW_SIZE_LIMIT", bytes, limit),
+              };
         } else if (
           jsonBytes(prepared.note) > 262144 ||
           prepared.chunks.some((c) => jsonBytes(c) > 262144) ||
@@ -285,7 +299,7 @@ export async function prepareDeltaCommit(
   store: string,
   manifest: core.IndexManifest,
   semantic: boolean,
-) {
+): Promise<PreparedDelta> {
   ftsName(store);
   const [notes, chunks, sourceRows, stagedRows, entryRows] = await Promise.all([
     env.DB.prepare(
@@ -355,27 +369,28 @@ export async function prepareDeltaCommit(
   const resolve = core.createIndexLinkResolver(targetNotes);
   const linked = targetNotes.map(resolve);
   const nd = core.prepareIndexDelta(beforeNotes, linked, "note_id");
-  if (
-    isPCloud(env) &&
-    nd.upserts.some(
-      (note) =>
-        jsonBytes(note) > INLINE_NOTE_BYTES ||
-        jsonBytes(before.get(String(note.path)) ?? null) > INLINE_NOTE_BYTES,
-    )
-  )
-    return rebuildDelta;
+  if (isPCloud(env))
+    for (const note of nd.upserts) {
+      const bytes = Math.max(
+        jsonBytes(note),
+        jsonBytes(before.get(String(note.path)) ?? null),
+      );
+      if (bytes > INLINE_NOTE_BYTES)
+        return rebuildDelta("ROW_SIZE_LIMIT", bytes, INLINE_NOTE_BYTES);
+    }
   const cd = core.prepareIndexDelta(beforeChunks, targetChunks, "chunk_id");
   const indexedBytes = [...linked, ...targetChunks].reduce(
     (n, r) => n + jsonBytes(r),
     0,
   );
-  if (
-    linked.length > 500 ||
-    targetChunks.length > 2000 ||
-    entries.size > 500 ||
-    indexedBytes > 16 * 1024 * 1024
-  ) {
-    if (isPCloud(env)) return rebuildDelta;
+  for (const [observed, limit] of [
+    [linked.length, 500],
+    [targetChunks.length, 2000],
+    [entries.size, 500],
+    [indexedBytes, 16 * 1024 * 1024],
+  ] as const) {
+    if (observed <= limit) continue;
+    if (isPCloud(env)) return rebuildDelta("INDEX_SIZE_LIMIT", observed, limit);
     throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
   }
   manifest.noteCount = linked.length;
@@ -512,10 +527,20 @@ export async function prepareDeltaCommit(
       store,
     ),
   );
+  const statementLimit = isPCloud(env)
+    ? PCLOUD_DELTA_MAX_STATEMENTS
+    : DELTA_MAX_STATEMENTS;
+  if (bytes > DELTA_MAX_BYTES)
+    return rebuildDelta("BYTE_LIMIT", bytes, DELTA_MAX_BYTES);
+  if (statements.length + 8 > statementLimit)
+    return rebuildDelta(
+      "STATEMENT_LIMIT",
+      statements.length + 8,
+      statementLimit,
+    );
   return {
+    fits: true,
     statements,
-    fits:
-      bytes <= DELTA_MAX_BYTES && statements.length + 8 <= DELTA_MAX_STATEMENTS,
     changedNotes: nd.upserts.length,
     changedChunks: cd.upserts.length,
   };

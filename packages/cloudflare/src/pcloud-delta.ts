@@ -4,16 +4,24 @@ import { ftsName } from "./d1.js";
 import { descriptor } from "./provider.js";
 import {
   DELTA_MAX_BYTES,
-  DELTA_MAX_STATEMENTS,
+  PCLOUD_DELTA_MAX_STATEMENTS,
   rebuildDelta,
+  rebuildFor,
   prepareDeltaChunkWrites,
   type DeltaFtsWrites,
+  type PreparedDelta,
   type ScanEntry,
 } from "./incremental.js";
 import { INLINE_NOTE_BYTES, jsonBytes, utf8Bytes } from "./index-row-limits.js";
+import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
+import { resolveAddedPCloudLinks } from "./pcloud-links.js";
 
 export const PCLOUD_DELTA_MAX_FILES = 8;
-const MAX_CHUNKS = 32;
+export const PCLOUD_DELTA_COMPARE_CHUNKS = 128;
+export const PCLOUD_DELTA_COMPARE_BYTES = 2 * 1024 * 1024;
+export const PCLOUD_DELTA_CHANGED_CHUNKS = 128;
+/** Fences, job completion, observation and snapshot totals share the transaction. */
+export const PCLOUD_DELTA_RESERVED_STATEMENTS = 10;
 type ExtendedSize = {
   note_count: number;
   chunk_count: number;
@@ -95,9 +103,13 @@ export async function planPCloudDelta(
   store: string,
   filesAccepted: number,
   semantic: boolean,
-) {
+): Promise<
+  { paths: string[]; manifest: core.IndexManifest } | { reason: FallbackReason }
+> {
   const parent = await pcloudDeltaParent(env, store, semantic);
-  if (!parent || filesAccepted !== parent.total) return null;
+  if (!parent) return { reason: fallback("INDEX_INCOMPATIBLE") };
+  if (filesAccepted !== parent.total)
+    return { reason: fallback("MEMBERSHIP_CHANGED") };
   const { results } = await env.DB.prepare(
     `SELECT e.path,s.path AS prior,e.kind,s.kind AS prior_kind
      FROM ingestion_entries e LEFT JOIN sources s ON s.revision=? AND s.path=e.path
@@ -114,15 +126,18 @@ export async function planPCloudDelta(
       kind: string;
       prior_kind: string | null;
     }>();
+  if (!results.length) return { reason: fallback("VERSION_MISMATCH") };
+  if (results.length > PCLOUD_DELTA_MAX_FILES)
+    return {
+      reason: fallback("FILE_LIMIT", results.length, PCLOUD_DELTA_MAX_FILES),
+    };
   if (
-    !results.length ||
-    results.length > PCLOUD_DELTA_MAX_FILES ||
     results.some(
       (row) =>
         row.prior === null || row.kind !== "note" || row.prior_kind !== "note",
     )
   )
-    return null;
+    return { reason: fallback("MEMBERSHIP_CHANGED") };
   return { paths: results.map(({ path }) => path), manifest: parent.manifest };
 }
 
@@ -134,15 +149,21 @@ type ChangedNote = ScanEntry & {
   staged: string | null;
 };
 
+const MAX_LINK_CANDIDATES = 256;
+
 async function membershipAffectsLinks(
   env: Env,
   store: string,
   membership: ReadonlyMap<string, core.IndexRow>,
 ) {
-  if (!membership.size) return false;
+  if (!membership.size) return null;
   const paths = JSON.stringify([...membership.keys()]);
   const names = JSON.stringify([
     ...new Set([...membership.values()].flatMap(core.indexLinkNames)),
+  ]);
+  // An explicit path can match only if it contains the affected file name.
+  const files = JSON.stringify([
+    ...new Set([...membership.keys()].map((path) => path.split("/").at(-1)!)),
   ]);
   const candidates = await env.DB.prepare(
     `SELECT n.path,l.value AS link FROM indexed_notes n
@@ -150,23 +171,27 @@ async function membershipAffectsLinks(
      WHERE n.revision=? AND n.path NOT IN (SELECT value FROM json_each(?))
        AND (json_type(n.data,'$.wikilinks_json') IS NOT 'text'
         OR json_extract(l.value,'$.target') IN (SELECT value FROM json_each(?))
-        OR json_type(l.value,'$.targetPath')='text')
-     LIMIT 257`,
+        OR EXISTS(SELECT 1 FROM json_each(?) file
+          WHERE instr(json_extract(l.value,'$.targetPath'),file.value)>0))
+     LIMIT ?`,
   )
-    .bind(store, paths, names)
+    .bind(store, paths, names, files, MAX_LINK_CANDIDATES + 1)
     .all<{ path: string; link: string | null }>();
   const namesSet = new Set<string>(JSON.parse(names));
-  return (
-    candidates.results.length > 256 ||
-    candidates.results.some(({ path, link }) => {
-      if (!link) return true;
-      const raw = JSON.parse(link) as core.WikilinkInfo;
-      const explicit = core.indexedWikilinkPath(raw, path);
-      return (
-        namesSet.has(raw.target) || (!!explicit && membership.has(explicit))
-      );
-    })
-  );
+  const affected = candidates.results.some(({ path, link }) => {
+    if (!link) return true;
+    const raw = JSON.parse(link) as core.WikilinkInfo;
+    const explicit = core.indexedWikilinkPath(raw, path);
+    return namesSet.has(raw.target) || (!!explicit && membership.has(explicit));
+  });
+  if (affected) return fallback("LINK_TARGET_AFFECTED");
+  return candidates.results.length > MAX_LINK_CANDIDATES
+    ? fallback(
+        "LINK_LOOKUP_LIMIT",
+        candidates.results.length,
+        MAX_LINK_CANDIDATES,
+      )
+    : null;
 }
 
 export function pcloudFtsDelete(
@@ -209,9 +234,10 @@ export async function preparePCloudDeltaCommit(
   semantic: boolean,
   paths: readonly string[],
   selective?: readonly core.PCloudDiffChange[],
-) {
-  if (!paths.length || paths.length > PCLOUD_DELTA_MAX_FILES)
-    return rebuildDelta;
+): Promise<PreparedDelta> {
+  if (!paths.length) return rebuildDelta("VERSION_MISMATCH");
+  if (paths.length > PCLOUD_DELTA_MAX_FILES)
+    return rebuildDelta("FILE_LIMIT", paths.length, PCLOUD_DELTA_MAX_FILES);
   const [current, changes] = await Promise.all([
     env.DB.prepare(
       `SELECT note_count,chunk_count,entry_count,indexed_bytes FROM pcloud_snapshot_sizes
@@ -233,7 +259,9 @@ export async function preparePCloudDeltaCommit(
       >(),
   ]);
   const allowed = config(env).allowed;
-  if (!current || changes.results.length !== paths.length) return rebuildDelta;
+  if (!current) return rebuildDelta("INDEX_INCOMPATIBLE");
+  if (changes.results.length !== paths.length)
+    return rebuildDelta("VERSION_MISMATCH");
 
   const intended = new Map(selective?.map((change) => [change.path, change]));
   const membership = new Map<string, core.IndexRow>();
@@ -241,27 +269,29 @@ export async function preparePCloudDeltaCommit(
   const removals: { row: core.IndexRow; bytes: number }[] = [];
   const replacementChunks: core.IndexRow[] = [];
   const replacementNotes: string[] = [];
+  let comparedBytes = 0;
   for (const change of changes.results) {
     const path = change.selected_path;
-    if (!allowed(path)) return rebuildDelta;
+    if (!allowed(path)) return rebuildDelta("SCOPE_CHANGED");
     const event = intended.get(path);
     const addition = event?.current && event.addition;
     if (addition && (change.previous !== null || change.prior_kind !== null))
-      return rebuildDelta;
-    if (
-      !addition &&
-      (change.prior_kind !== "note" ||
-        !change.previous ||
-        utf8Bytes(change.previous) > INLINE_NOTE_BYTES)
-    )
-      return rebuildDelta;
+      return rebuildDelta("VERSION_MISMATCH");
+    if (!addition) {
+      if (change.prior_kind !== "note" || !change.previous)
+        return rebuildDelta("VERSION_MISMATCH");
+      const bytes = utf8Bytes(change.previous);
+      if (bytes > INLINE_NOTE_BYTES)
+        return rebuildDelta("ROW_SIZE_LIMIT", bytes, INLINE_NOTE_BYTES);
+    }
     const previous = change.previous
       ? (JSON.parse(change.previous) as core.IndexRow)
       : null;
     if (previous && previous.content_hash !== change.prior_digest)
-      return rebuildDelta;
+      return rebuildDelta("VERSION_MISMATCH");
     if (event && !event.current) {
-      if (!previous || change.processed !== null) return rebuildDelta;
+      if (!previous || change.processed !== null)
+        return rebuildDelta("VERSION_MISMATCH");
       membership.set(path, previous);
       removals.push({ row: previous, bytes: utf8Bytes(change.previous!) });
       replacementNotes.push(String(previous.note_id));
@@ -274,29 +304,40 @@ export async function preparePCloudDeltaCommit(
       !change.etag ||
       !change.object_version
     )
-      return rebuildDelta;
+      return rebuildDelta("VERSION_MISMATCH");
     if (change.staged) {
       const staged = JSON.parse(change.staged) as StagedNote;
       if (
         !staged.note ||
         !staged.chunks ||
-        staged.note.content_hash !== change.digest ||
-        replacementChunks.length + staged.chunks.length > MAX_CHUNKS
+        staged.note.content_hash !== change.digest
       )
-        return rebuildDelta;
-      if (!previous && core.indexLinkInputs(staged.note).length !== 0)
-        return rebuildDelta;
+        return rebuildDelta("VERSION_MISMATCH");
+      const compared = replacementChunks.length + staged.chunks.length;
+      if (compared > PCLOUD_DELTA_COMPARE_CHUNKS)
+        return rebuildDelta(
+          "COMPARE_CHUNK_LIMIT",
+          compared,
+          PCLOUD_DELTA_COMPARE_CHUNKS,
+        );
+      for (const chunk of staged.chunks) comparedBytes += jsonBytes(chunk);
+      if (comparedBytes > PCLOUD_DELTA_COMPARE_BYTES)
+        return rebuildDelta(
+          "COMPARE_BYTE_LIMIT",
+          comparedBytes,
+          PCLOUD_DELTA_COMPARE_BYTES,
+        );
       const row = previous
         ? core.reuseResolvedIndexLinks(previous, staged.note)
         : staged.note;
-      if (!row || jsonBytes(row) > INLINE_NOTE_BYTES) return rebuildDelta;
+      if (!row) return rebuildDelta("LINK_INPUT_CHANGED");
       if (previous) replacementNotes.push(String(previous.note_id));
       else membership.set(path, row);
       replacementChunks.push(...staged.chunks);
       noteWrites.push({ old: change.previous, row });
     } else {
       if (!previous || change.prior_digest !== change.digest)
-        return rebuildDelta;
+        return rebuildDelta("VERSION_MISMATCH");
       const row = {
         ...previous,
         file_size: change.size,
@@ -306,22 +347,68 @@ export async function preparePCloudDeltaCommit(
         noteWrites.push({ old: change.previous, row });
     }
   }
-  if (await membershipAffectsLinks(env, store, membership)) return rebuildDelta;
+  const affected = await membershipAffectsLinks(env, store, membership);
+  if (affected) return rebuildFor(affected);
+  const additions = noteWrites.filter((write) => write.old === null);
+  if (additions.length) {
+    const linked = await resolveAddedPCloudLinks(
+      env,
+      store,
+      additions.map(({ row }) => row),
+      new Set(membership.keys()),
+    );
+    if ("reason" in linked) return rebuildFor(linked.reason);
+    for (const [i, write] of additions.entries()) write.row = linked.rows[i]!;
+  }
+  for (const { row } of noteWrites) {
+    const bytes = jsonBytes(row);
+    if (bytes > INLINE_NOTE_BYTES)
+      return rebuildDelta("ROW_SIZE_LIMIT", bytes, INLINE_NOTE_BYTES);
+  }
 
   const { results: oldChunks } = await env.DB.prepare(
-    `SELECT c.chunk_id,c.data,f.chunk_id AS indexed_chunk FROM json_each(?) selected
-     JOIN chunks c ON c.revision=? AND c.note_id=selected.value
-     LEFT JOIN pcloud_fts_rows m ON m.revision=c.revision AND m.chunk_id=c.chunk_id
-     LEFT JOIN ${ftsName(store)} f ON f.rowid=m.fts_rowid
-     LIMIT ?`,
+    `WITH bounded AS MATERIALIZED (
+       SELECT c.chunk_id,c.data FROM json_each(?) selected
+       JOIN chunks c ON c.revision=? AND c.note_id=selected.value LIMIT ?
+     ), sized AS MATERIALIZED (
+       SELECT count(*) AS rows,coalesce(sum(length(CAST(data AS BLOB))),0) AS bytes FROM bounded
+     )
+     SELECT b.chunk_id,s.rows,s.bytes,f.chunk_id AS indexed_chunk,
+       CASE WHEN s.rows<=? AND s.bytes<=? THEN b.data END AS data
+     FROM sized s CROSS JOIN bounded b
+     LEFT JOIN pcloud_fts_rows m ON m.revision=? AND m.chunk_id=b.chunk_id
+     LEFT JOIN ${ftsName(store)} f ON f.rowid=m.fts_rowid`,
   )
-    .bind(JSON.stringify(replacementNotes), store, MAX_CHUNKS + 1)
-    .all<{ chunk_id: string; data: string; indexed_chunk: string | null }>();
-  if (
-    oldChunks.length > MAX_CHUNKS ||
-    oldChunks.some((row) => row.indexed_chunk !== row.chunk_id)
-  )
-    return rebuildDelta;
+    .bind(
+      JSON.stringify(replacementNotes),
+      store,
+      PCLOUD_DELTA_COMPARE_CHUNKS + 1,
+      PCLOUD_DELTA_COMPARE_CHUNKS,
+      PCLOUD_DELTA_COMPARE_BYTES,
+      store,
+    )
+    .all<{
+      chunk_id: string;
+      rows: number;
+      bytes: number;
+      data: string;
+      indexed_chunk: string | null;
+    }>();
+  const compared = oldChunks[0];
+  if (compared && compared.rows > PCLOUD_DELTA_COMPARE_CHUNKS)
+    return rebuildDelta(
+      "COMPARE_CHUNK_LIMIT",
+      compared.rows,
+      PCLOUD_DELTA_COMPARE_CHUNKS,
+    );
+  if (compared && compared.bytes > PCLOUD_DELTA_COMPARE_BYTES)
+    return rebuildDelta(
+      "COMPARE_BYTE_LIMIT",
+      compared.bytes,
+      PCLOUD_DELTA_COMPARE_BYTES,
+    );
+  if (oldChunks.some((row) => row.indexed_chunk !== row.chunk_id))
+    return rebuildDelta("INDEX_INCOMPATIBLE");
   const previousChunks = oldChunks.map(
     (row) => JSON.parse(row.data) as core.IndexRow,
   );
@@ -330,6 +417,13 @@ export async function preparePCloudDeltaCommit(
     replacementChunks,
     "chunk_id",
   );
+  const changedChunks = chunkDelta.upserts.length + chunkDelta.removals.length;
+  if (changedChunks > PCLOUD_DELTA_CHANGED_CHUNKS)
+    return rebuildDelta(
+      "CHANGED_CHUNK_LIMIT",
+      changedChunks,
+      PCLOUD_DELTA_CHANGED_CHUNKS,
+    );
   const observations = changes.results
     .filter((change) => change.path != null)
     .map(({ path, size, digest, etag, updated, object_version }) => ({
@@ -344,7 +438,8 @@ export async function preparePCloudDeltaCommit(
     noteWrites.reduce((sum, n) => sum + jsonBytes(n.row), 0) +
     chunkDelta.upserts.reduce((sum, c) => sum + jsonBytes(c), 0) +
     jsonBytes(observations);
-  if (preparedBytes > DELTA_MAX_BYTES) return rebuildDelta;
+  if (preparedBytes > DELTA_MAX_BYTES)
+    return rebuildDelta("BYTE_LIMIT", preparedBytes, DELTA_MAX_BYTES);
 
   const chunksAfter =
     current.chunk_count + replacementChunks.length - previousChunks.length;
@@ -382,7 +477,7 @@ export async function preparePCloudDeltaCommit(
     !Number.isSafeInteger(bytesAfter) ||
     bytesAfter < 0
   )
-    return rebuildDelta;
+    return rebuildDelta("INDEX_INCOMPATIBLE");
 
   const { statements, lexicalInserts, lexicalBytes } =
     await prepareDeltaChunkWrites(
@@ -454,11 +549,16 @@ export async function preparePCloudDeltaCommit(
       ),
     );
   }
-  if (
-    preparedBytes + lexicalBytes > DELTA_MAX_BYTES ||
-    statements.length + 10 > DELTA_MAX_STATEMENTS
-  )
-    return rebuildDelta;
+  const deltaBytes = preparedBytes + lexicalBytes;
+  if (deltaBytes > DELTA_MAX_BYTES)
+    return rebuildDelta("BYTE_LIMIT", deltaBytes, DELTA_MAX_BYTES);
+  const statementCount = statements.length + PCLOUD_DELTA_RESERVED_STATEMENTS;
+  if (statementCount > PCLOUD_DELTA_MAX_STATEMENTS)
+    return rebuildDelta(
+      "STATEMENT_LIMIT",
+      statementCount,
+      PCLOUD_DELTA_MAX_STATEMENTS,
+    );
   const nextManifest = {
     ...manifest,
     noteCount: notesAfter,
