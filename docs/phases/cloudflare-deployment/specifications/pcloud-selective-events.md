@@ -64,8 +64,9 @@ the active store and publication epoch in the fenced write. Publish source,
 note, chunk, lexical and semantic bookkeeping together with the cursor.
 Membership adjustments use the bounded delta only when unchanged notes'
 link resolutions cannot be affected. If a removed or added path or name
-could affect another note, or if an incoming note's links need resolution,
-the complete observation resolves links against final membership.
+could affect another note, the complete observation resolves links against
+final membership. An incoming note's own links are
+[resolved within lookup limits](pcloud-incremental.md#links-in-added-notes).
 
 Cursor-only updates are conditional on the same baseline, scope and active
 publication. Neither cursor-only updates nor selective publication extend

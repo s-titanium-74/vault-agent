@@ -1,0 +1,550 @@
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { build } from "esbuild";
+import { readFile, readdir } from "node:fs/promises";
+import { SyntheticPCloud } from "../../core/test/helpers/pcloud.js";
+import type { ReconciliationLog } from "../src/ingestion.js";
+
+type Tick = {
+  logs: ReconciliationLog[];
+  usage: { queries: number; rowsRead: number; rowsWritten: number };
+};
+const admin = "a".repeat(64);
+const modified = "Mon, 02 Nov 2026 00:00:00 +0000";
+let bundle: string;
+let mf: Miniflare;
+let db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
+let api: SyntheticPCloud;
+let onHead: (() => void) | undefined;
+
+const sections = (topic: string, count: number, changed = -1) =>
+  Array.from(
+    { length: count },
+    (_, i) =>
+      `## Part ${i}\n\n${`${i === changed ? "zinnia" : topic} synthetic text ${i}. `.repeat(30)}`,
+  ).join("\n\n");
+
+beforeAll(async () => {
+  const output = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: "ts",
+      contents: `
+        import worker from "./test/pcloud-cron-worker.js";
+        import { measured } from "./test/remote-ingestion-worker.js";
+        export default {
+          async fetch(request, env) {
+            const meter = measured(env);
+            const response = await worker.fetch(request, meter.env);
+            const wrapped = new Response(response.body, response);
+            wrapped.headers.set("X-Synthetic-Usage", JSON.stringify(meter.counts));
+            return wrapped;
+          }
+        };`,
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    tsconfig: "tsconfig.json",
+  });
+  bundle = output.outputFiles[0]!.text;
+  api = new SyntheticPCloud();
+  mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: bundle,
+      compatibilityDate: "2026-10-29",
+      d1Databases: { DB: "pcloud-delta-publication" },
+      outboundService: async (request) => {
+        const body = await request.text();
+        if (new URL(request.url).pathname === "/diff" && body.includes("last="))
+          onHead?.();
+        return api.fetch(request.url, { body });
+      },
+      ratelimits: {
+        REQUEST_LIMITER: {
+          namespace_id: "1051",
+          simple: { limit: 100000, period: 60 },
+        },
+      },
+      bindings: {
+        VAULT_ID: "11111111-1111-4111-8111-111111111111",
+        READ_TOKEN: "b".repeat(64),
+        ADMIN_TOKEN: admin,
+        INCLUDE_PATHS: '["Notes"]',
+        EXCLUDE_PATHS: "[]",
+        ALLOWED_ORIGINS: "[]",
+        PROFILE_VALUE_ALLOWLIST: "[]",
+        INGESTION_ENABLED: "true",
+        EXTERNAL_EMBEDDING_CONSENT: "false",
+        SOURCE_PROVIDER: "pcloud",
+        PCLOUD_REGION: "eu",
+        PCLOUD_FOLDER_ID: "1",
+        PCLOUD_ACCESS_TOKEN: "synthetic-token",
+        PCLOUD_DIFF_BATCH_SECONDS: "0",
+      },
+    }),
+  );
+  db = await mf.getD1Database("DB");
+  for (const file of (await readdir("migrations"))
+    .filter((f) => f.endsWith(".sql"))
+    .sort())
+    for (const sql of (await readFile("migrations/" + file, "utf8"))
+      .replace(/--[^\n]*/g, "")
+      .split(";")
+      .filter((s) => s.trim()))
+      await db.prepare(sql).run();
+
+  api.set("Notes/Long.md", `# Long\n\n[[Pear]]\n\n${sections("cedar", 60)}`);
+  for (const name of ["A", "B", "C"])
+    api.set(
+      `Notes/Medium${name}.md`,
+      `# Medium ${name}\n\n${sections("maple" + name, 24)}`,
+    );
+  api.set("Notes/Pear.md", "# Pear\n\nSynthetic pear. [[Unwritten]]\n");
+  api.set("Notes/Fig.md", "---\naliases: [Sweet]\n---\n# Fig\n\nA fig.\n");
+  api.set("Notes/Twin1.md", "# Twin\n\nFirst twin.\n");
+  api.set("Notes/Twin2.md", "# Twin\n\nSecond twin.\n");
+  api.set(
+    "Notes/Linker.md",
+    "# Linker\n\n[Pear](Pear.md) and [[Fig]] and [later](./Planned.md)\n",
+  );
+  for (let i = 0; i < 20; i++)
+    api.set(`Notes/Small${i}.md`, `# Small ${i}\n\nSynthetic filler ${i}.\n`);
+  await rebuild();
+}, 60000);
+afterAll(async () => mf?.dispose());
+
+async function request(route: string, body?: unknown) {
+  const response = await mf.dispatchFetch(
+    "https://vault.example.invalid" + route,
+    {
+      method: body === undefined ? "GET" : "POST",
+      headers: {
+        Authorization: `Bearer ${admin}`,
+        "Content-Type": "application/json",
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+  );
+  const payload = (await response.json()) as { data: any; error?: unknown };
+  expect(payload.error).toBeUndefined();
+  return payload.data;
+}
+async function tick(limit = 16): Promise<Tick> {
+  const response = await mf.dispatchFetch(
+    "https://vault.example.invalid/__tick",
+    { headers: { "X-Synthetic-Cron-Limit": String(limit) } },
+  );
+  expect(response.status).toBe(200);
+  return {
+    logs: ((await response.json()) as Tick).logs,
+    usage: JSON.parse(response.headers.get("X-Synthetic-Usage")!),
+  };
+}
+async function rebuild() {
+  let job = await request("/reindex", {});
+  for (let n = 0; n < 300 && job.state !== "complete"; n++) {
+    job = await request(`/jobs/${job.jobId}/advance`, {
+      checkpoint: job.checkpoint,
+    });
+    expect(job.state).not.toBe("failed");
+  }
+  expect(job.state).toBe("complete");
+  await markExtended();
+}
+/** The persisted counts and row map are genuine; only the size threshold is bypassed. */
+const markExtended = () =>
+  db
+    .prepare(
+      "INSERT OR REPLACE INTO pcloud_snapshot_sizes SELECT revision,note_count,chunk_count,entry_count,indexed_bytes,1 FROM snapshots WHERE revision=(SELECT revision FROM deployment)",
+    )
+    .run();
+const store = () =>
+  db.prepare("SELECT revision FROM deployment").first<string>("revision");
+const cursor = () =>
+  db.prepare("SELECT cursor FROM pcloud_diff_baseline").first<string>("cursor");
+const currentJob = async () =>
+  JSON.parse(
+    (await db
+      .prepare(
+        "SELECT json_set(data,'$.state',state) AS data FROM ingestion_jobs WHERE id=(SELECT job FROM ingestion_state)",
+      )
+      .first<string>("data"))!,
+  );
+
+/** Apply source changes and expose them as one complete event page. */
+async function change(entries: [path: string, text: string | null][]) {
+  const version = await db
+    .prepare(
+      "SELECT object_version FROM source_observations WHERE path='Notes/Pear.md' LIMIT 1",
+    )
+    .first<string>("object_version");
+  const events: unknown[] = [];
+  for (const [path, text] of entries) {
+    const before = api.files.get(path);
+    if (text === null) api.files.delete(path);
+    else api.set(path, text);
+    const file = api.files.get(path) ?? before!;
+    const head = (await (
+      await api.fetch("https://eapi.pcloud.com/diff", { body: "last=0" })
+    ).json()) as { diffid: number };
+    events.push({
+      event:
+        text === null ? "deletefile" : before ? "modifyfile" : "createfile",
+      diffid: head.diffid,
+      time: modified,
+      metadata: {
+        isfolder: false,
+        ismine: true,
+        isshared: false,
+        fileid: file.fileid,
+        parentfolderid: JSON.parse(version!)[4],
+        name: path.split("/").at(-1),
+        ...(text === null
+          ? { isdeleted: true }
+          : { hash: file.hash, size: Buffer.byteLength(text), modified }),
+      },
+    });
+  }
+  api.diffPage = () => events;
+}
+/** Run scheduled work to publication, then account for old index cleanup. */
+async function publish(label: string) {
+  const totals = { queries: 0, rowsRead: 0, writes: 0 };
+  const started = performance.now();
+  let ticks = 0;
+  let last: ReconciliationLog;
+  do {
+    const { logs, usage } = await tick();
+    last = logs.at(-1)!;
+    ticks++;
+    totals.queries += usage.queries;
+    totals.rowsRead += usage.rowsRead;
+    for (const [phase, count] of Object.entries(last.writes ?? {}))
+      if (phase !== "indexCleanup") {
+        expect(count.source).toBe("measured");
+        if (count.source === "measured") totals.writes += count.rows;
+      }
+  } while (last.pcloudScan?.stopReason === "limit" && ticks < 50);
+  const elapsedMs = Math.round(performance.now() - started);
+  expect(last.pcloudScan?.stopReason).toBe("complete");
+  const job = await currentJob();
+  await markExtended();
+  return {
+    label,
+    path: job.updatePath,
+    chunks: job.chunksProcessed,
+    ticks,
+    ...totals,
+    elapsedMs,
+    transitions: last.pcloudTransitions ?? [],
+  };
+}
+async function cleanup() {
+  await db.batch([
+    db.prepare(
+      "UPDATE snapshots SET created=0 WHERE revision NOT IN (SELECT revision FROM deployment)",
+    ),
+    db.prepare(
+      "UPDATE ingestion_jobs SET created=0 WHERE id IS NOT (SELECT job FROM ingestion_state)",
+    ),
+  ]);
+  let rows = 0;
+  for (let n = 0; n < 60; n++) {
+    await db
+      .prepare(
+        "UPDATE index_cleanup_budget SET spent=0 WHERE id=1 AND spent>5000",
+      )
+      .run();
+    const written = (await tick()).logs.at(-1)!.writes!.indexCleanup!;
+    if (written.source !== "measured") throw new Error("Unmeasured cleanup");
+    rows += written.rows;
+    if (!written.rows) break;
+  }
+  return rows;
+}
+async function indexState() {
+  const rows = async (table: string) =>
+    (
+      await db
+        .prepare(
+          `SELECT data FROM ${table} WHERE revision=(SELECT revision FROM deployment)`,
+        )
+        .all<{ data: string }>()
+    ).results
+      .map(({ data }) => {
+        const row = JSON.parse(data) as Record<string, unknown>;
+        return JSON.stringify(
+          Object.fromEntries(
+            Object.entries(row).sort(([a], [b]) => (a < b ? -1 : 1)),
+          ),
+        );
+      })
+      .sort();
+  const notes = await rows("indexed_notes");
+  const search = [];
+  for (const query of ["zinnia", "cedar", "quince", "pear", "synthetic"])
+    search.push(
+      (
+        await request("/search", { query, mode: "lexical", limit: 20 })
+      ).results.map((r: { chunkId: string }) => r.chunkId),
+    );
+  const links = [];
+  for (const row of notes) {
+    const { note_id } = JSON.parse(row);
+    links.push(await request(`/links/notes/${note_id}`));
+    links.push(await request(`/links/backlinks/${note_id}`));
+  }
+  return {
+    notes,
+    chunks: await rows("chunks"),
+    // BM25 ties can follow row IDs, so compare membership rather than tied order.
+    search: search.map((ids) => [...ids].sort()),
+    links,
+    broken: await request("/links/broken"),
+  };
+}
+async function expectRebuildParity() {
+  const incremental = await indexState();
+  await rebuild();
+  expect(incremental).toEqual(await indexState());
+}
+
+it("appends to a long note and edits several longer notes by actual change", async () => {
+  await cleanup();
+  const measurements = [];
+  const cases: [string, [string, string][]][] = [
+    [
+      "append",
+      [
+        [
+          "Notes/Long.md",
+          `# Long\n\n[[Pear]]\n\n${sections("cedar", 60)}\n\n## Appendix\n\nA zinnia appendix.\n`,
+        ],
+      ],
+    ],
+    [
+      "multiple",
+      ["A", "B", "C"].map((name): [string, string] => [
+        `Notes/Medium${name}.md`,
+        `# Medium ${name}\n\n${sections("maple" + name, 24, 12)}`,
+      ]),
+    ],
+    // Offsets move in every following chunk, but their search text is unchanged.
+    [
+      "offsets",
+      [
+        [
+          "Notes/Long.md",
+          `# Long\n\nA zinnia introduction. [[Pear]]\n\n${sections("cedar", 60)}\n`,
+        ],
+      ],
+    ],
+    // Near the statement limit: most of the note receives new search text.
+    [
+      "large",
+      [
+        [
+          "Notes/Long.md",
+          `# Long\n\nA zinnia introduction. [[Pear]]\n\n${sections("cedar", 60)
+            .split("\n\n## ")
+            .map((part, i) =>
+              i < 45 ? part.replaceAll("cedar", "aspen") : part,
+            )
+            .join("\n\n## ")}\n`,
+        ],
+      ],
+    ],
+  ];
+  for (const [label, edits] of cases) {
+    const before = await store();
+    await change(edits);
+    const result = await publish(label);
+    expect(result.path).toBe("incremental");
+    expect(result.transitions).toEqual([]);
+    if (label === "append" || label === "multiple")
+      expect(result.chunks).toBeLessThan(10);
+    expect(await store()).toBe(before);
+    measurements.push({ ...result, cleanup: await cleanup() });
+  }
+  console.log("Synthetic changed-work publication", measurements);
+  await expectRebuildParity();
+}, 120000);
+
+it("publishes a new note with links using rebuild-equivalent results", async () => {
+  await cleanup();
+  const before = await store();
+  await change([
+    [
+      "Notes/Quince.md",
+      "# Quince\n\nA quince. [[Pear]] [[Sweet]] [[Twin]] [[Absent]] [Long](Long.md) [[Quince]] [[Medlar]]\n",
+    ],
+    [
+      "Notes/Medlar.md",
+      "# Medlar\n\n[Quince](./Quince.md) [Fig](/Notes/Fig.md)\n",
+    ],
+  ]);
+  const result = await publish("linked addition");
+  expect(result.path).toBe("incremental");
+  expect(result.transitions).toEqual([]);
+  expect(await store()).toBe(before);
+  console.log("Synthetic linked addition", {
+    ...result,
+    cleanup: await cleanup(),
+  });
+  const row = await db
+    .prepare(
+      "SELECT data FROM indexed_notes WHERE revision=? AND path='Notes/Quince.md'",
+    )
+    .bind(before)
+    .first<string>("data");
+  const links = JSON.parse(JSON.parse(row!).links_json) as {
+    target: string;
+    resolved: string | null;
+  }[];
+  expect(links.filter((l) => !l.resolved).map((l) => l.target)).toEqual([
+    "Twin",
+    "Absent",
+  ]);
+  await expectRebuildParity();
+}, 120000);
+
+it.each([
+  ["an unresolved link", "Notes/Unwritten.md", "# Draft\n\n[[Pear]]\n"],
+  [
+    "an unresolved Markdown path",
+    "Notes/Planned.md",
+    "# Drafted\n\n[[Pear]]\n",
+  ],
+  [
+    "a unique alias",
+    "Notes/Other.md",
+    "---\naliases: [Fig]\n---\n# Other\n\n[[Pear]]\n",
+  ],
+])(
+  "uses a complete scan when an added note affects %s",
+  async (_, path, text) => {
+    await change([[path, text]]);
+    const result = await publish("affected links");
+    expect(result.transitions).toEqual([
+      {
+        from: "selective",
+        to: "scan",
+        stage: "delta_prepare",
+        code: "LINK_TARGET_AFFECTED",
+      },
+      {
+        from: "scan",
+        to: "rebuild",
+        stage: "planning",
+        code: "MEMBERSHIP_CHANGED",
+      },
+    ]);
+    await expectRebuildParity();
+  },
+  120000,
+);
+
+it("keeps the publication and cursor when a source changes just before publication", async () => {
+  const before = { store: await store(), cursor: await cursor() };
+  const publications = await db.prepare("SELECT * FROM publications").all();
+  await change([["Notes/Late.md", "# Late\n\nA late nectarine. [[Pear]]\n"]]);
+  let reads = 0;
+  // Detection, admission and validation each confirm the account head.
+  onHead = () => {
+    if (++reads === 4)
+      api.set("Notes/Later.md", "# Late\n\nConcurrent synthetic note.\n");
+  };
+  const { logs } = await tick(8);
+  onHead = undefined;
+  expect(logs.at(-1)).toMatchObject({
+    pcloudScan: { stopReason: "limit" },
+    pcloudTransitions: [
+      {
+        from: "selective",
+        to: "scan",
+        stage: "publishing",
+        code: "SOURCE_CHANGED",
+      },
+    ],
+  });
+  expect({ store: await store(), cursor: await cursor() }).toEqual(before);
+  expect(
+    (await db.prepare("SELECT * FROM publications").all()).results,
+  ).toEqual(publications.results);
+  expect(
+    (await request("/search", { query: "nectarine", mode: "lexical" })).results,
+  ).toEqual([]);
+  const result = await publish("late change");
+  // The first decision remains visible after later ticks add another.
+  expect(result.transitions.map(({ stage, code }) => [stage, code])).toEqual([
+    ["publishing", "SOURCE_CHANGED"],
+    ["planning", "MEMBERSHIP_CHANGED"],
+  ]);
+  await expectRebuildParity();
+}, 120000);
+
+it("logs numeric budget transitions without source content or extra writes", async () => {
+  const fits = `# Long\n\n[[Pear]]\n\n${sections("secretmarker", 60)}`;
+  await change([["Notes/Long.md", fits]]);
+  const { logs } = await tick(8);
+  const log = logs.at(-1)!;
+  expect(log.pcloudScan?.stopReason).toBe("limit");
+  expect(log.pcloudTransitions).toEqual([
+    {
+      from: "selective",
+      to: "scan",
+      stage: "delta_prepare",
+      code: "STATEMENT_LIMIT",
+      observed: expect.any(Number),
+      limit: 256,
+    },
+  ]);
+  const result = await publish("statement limit");
+  expect(
+    result.transitions.map(({ from, to, code }) => [from, to, code]),
+  ).toEqual([
+    ["selective", "scan", "STATEMENT_LIMIT"],
+    ["scan", "rebuild", "STATEMENT_LIMIT"],
+  ]);
+  const text = JSON.stringify([logs, result.transitions]);
+  for (const secret of [
+    "secretmarker",
+    "Long",
+    "Notes",
+    "Pear",
+    "synthetic-token",
+    String(api.files.get("Notes/Long.md")!.fileid) + '"',
+  ])
+    expect(text).not.toContain(secret);
+  const nine = Array.from({ length: 9 }, (_, i): [string, string] => [
+    `Notes/Small${i}.md`,
+    `# Small ${i}\n\nRevised filler ${i}.\n`,
+  ]);
+  await change(nine);
+  expect((await publish("file limit")).transitions).toEqual([
+    {
+      from: "selective",
+      to: "scan",
+      stage: "detection",
+      code: "FILE_LIMIT",
+      observed: 9,
+      limit: 8,
+    },
+    {
+      from: "scan",
+      to: "rebuild",
+      stage: "planning",
+      code: "FILE_LIMIT",
+      observed: 9,
+      limit: 8,
+    },
+  ]);
+  const unchanged = (await tick()).logs.at(-1)!;
+  expect(unchanged.sync?.result).toBe("unchanged");
+  expect(unchanged.pcloudTransitions).toBeUndefined();
+  expect(unchanged.writes?.detection).toEqual({ source: "measured", rows: 0 });
+  expect(unchanged.writes?.ingestion).toEqual({ source: "measured", rows: 0 });
+}, 120000);

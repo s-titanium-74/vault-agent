@@ -32,6 +32,12 @@ import {
   planPCloudDelta,
   preparePCloudDeltaCommit,
 } from "./pcloud-delta.js";
+import {
+  fallback,
+  loggedTransitions,
+  type FallbackReason,
+  type PCloudTransition,
+} from "./pcloud-fallbacks.js";
 import { cloudSourceLimit } from "./source-limits.js";
 import {
   maintainMutations,
@@ -127,6 +133,7 @@ type Data = {
   sourceRetryAt?: number;
   sourceRetryCount?: number;
   sourceRecovery?: string;
+  pcloudTransitions?: PCloudTransition[];
   pcloudReconciliations?: number;
   pcloudRepairRounds?: number;
   pcloudRepairCursor?: string;
@@ -178,6 +185,7 @@ type SourceProbe = {
   selective?: SelectiveAdmission;
   diffFailure?: core.PCloudDiffFailure;
   syncReason?: core.SyncReason;
+  fallback?: FallbackReason;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -411,14 +419,15 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
     if (!pcloudDiffEnabled(env))
       return { ...changed, syncReason: "diff_unavailable" };
     const before = await detectionFence(env);
+    // An initial build has no publication from which to apply a diff.
+    if (!before?.store) return changed;
     if (
-      !before?.store ||
       !before.signature ||
       before.error ||
       before.state !== "complete" ||
       before.upload
     )
-      return changed;
+      return { ...changed, fallback: fallback("PREVIOUS_JOB_INCOMPLETE") };
     const policy = await policyDigest(env);
     const result = await probePCloudDiff(
       env,
@@ -439,11 +448,29 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
             : result.result === "deferred"
               ? ("deferred" as const)
               : ("full_verification" as const),
+      ...(result.result === "changed"
+        ? {
+            fallback: fallback(
+              result.failure ||
+                result.reason === "permission_denied" ||
+                result.reason === "temporary_failure"
+                ? "DIFF_UNAVAILABLE"
+                : result.reason === "full_verification"
+                  ? "BASELINE_EXPIRED"
+                  : result.reason === "scope_changed"
+                    ? "SCOPE_CHANGED"
+                    : result.reason === "head_changed"
+                      ? "VERSION_MISMATCH"
+                      : "BASELINE_UNAVAILABLE",
+            ),
+          }
+        : {}),
     };
     if (!result.nextHead && !result.failure && result.result === "changed")
       return summary;
     const after = await detectionFence(env);
-    if (JSON.stringify(before) !== JSON.stringify(after)) return changed;
+    if (JSON.stringify(before) !== JSON.stringify(after))
+      return { ...changed, fallback: fallback("VERSION_MISMATCH") };
     if (result.failure) return { ...summary, diffFailure: result.failure };
     if (
       result.nextHead &&
@@ -464,20 +491,23 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
         result.nextHead,
         deadline,
       );
-      if (outcome?.kind === "wait")
+      if (outcome.kind === "wait")
         return { ...summary, result: "deferred", syncReason: "deferred" };
-      if (outcome?.kind === "outside")
+      if (outcome.kind === "outside")
         return { ...summary, result: "unchanged", syncReason: "outside_scope" };
-      if (outcome?.kind === "selective")
-        return {
-          ...summary,
-          syncReason: "apply_diff",
-          selective: {
-            plan: outcome.plan,
-            ...fence,
-            policy,
-          },
-        };
+      if (outcome.kind === "fallback")
+        return { ...summary, fallback: outcome.reason };
+      return {
+        ...summary,
+        syncReason: "apply_diff",
+        // Admission can still lose a publication race.
+        fallback: fallback("VERSION_MISMATCH"),
+        selective: {
+          plan: outcome.plan,
+          ...fence,
+          policy,
+        },
+      };
     }
     return summary;
   }
@@ -947,6 +977,15 @@ async function startScan(
     data.policy === selective.policy
   ) {
     data.pcloudSelective = selective.plan;
+  } else if (probe?.fallback) {
+    data.pcloudTransitions = [
+      {
+        from: "selective",
+        to: "scan",
+        stage: "detection",
+        ...probe.fallback,
+      },
+    ];
   }
   await insertJob(
     env,
@@ -1150,6 +1189,7 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
         code === "INDEX_BUDGET_EXCEEDED" ||
         indexRowLimitErrors.includes(code);
       retry.sourceRecovery = d.sourceRecovery;
+      retry.pcloudTransitions = d.pcloudTransitions;
     }
     await env.DB.batch([
       ...(d.incremental &&
@@ -1405,8 +1445,24 @@ async function step(
     throw new CloudError("CONFIGURATION_CHANGED", 409);
   const save = (state: string, sql: D1PreparedStatement[] = []) =>
     fenced(env, job, token, sql, state, d);
-  const fallbackToFullScan = async (reason: string) => {
+  const transition = (
+    to: PCloudTransition["to"],
+    reason: FallbackReason,
+  ): PCloudTransition[] => [
+    ...(d.pcloudTransitions ?? []),
+    {
+      from: d.pcloudSelective ? "selective" : "scan",
+      to,
+      stage: job.state,
+      ...reason,
+    },
+  ];
+  const fallbackToFullScan = async (
+    reason: string,
+    transitionReason: FallbackReason,
+  ) => {
     d.sourceRecovery = reason;
+    d.pcloudTransitions = transition("scan", transitionReason);
     const reconciliations = (d.pcloudReconciliations ?? 0) + 1;
     if (reconciliations > 2)
       throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
@@ -1423,17 +1479,24 @@ async function step(
       force: d.force,
       requireEmbeddings: d.requireEmbeddings,
       sourceRecovery: reason,
+      pcloudTransitions: d.pcloudTransitions,
       pcloudReconciliations: reconciliations,
     });
   };
   const recoverPCloudFile = async (entry: Entry, error: unknown) => {
     if (!isPCloud(env) || !pcloudRevisionChanged(error)) throw error;
     if (d.pcloudChunkWrite) {
-      await fallbackToFullScan("SOURCE_PARTIAL_NOTE_CHANGED");
+      await fallbackToFullScan(
+        "SOURCE_PARTIAL_NOTE_CHANGED",
+        fallback("PARTIAL_NOTE_CHANGED"),
+      );
       return;
     }
     if (d.pcloudSelective) {
-      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+      await fallbackToFullScan(
+        "SELECTIVE_DIFF_INVALIDATED",
+        fallback("SOURCE_CHANGED"),
+      );
       return;
     }
     const observed = await pcloudSource(env)
@@ -1450,11 +1513,17 @@ async function step(
       old[0] !== actual[0] ||
       old[4] !== actual[4]
     ) {
-      await fallbackToFullScan("SOURCE_MEMBERSHIP_CHANGED");
+      await fallbackToFullScan(
+        "SOURCE_MEMBERSHIP_CHANGED",
+        fallback("SOURCE_MEMBERSHIP_CHANGED"),
+      );
       return;
     }
     if (observed.version === entry.etag || (d.pcloudFileRepairs ?? 0) >= 3) {
-      await fallbackToFullScan("SOURCE_FILE_UNSTABLE");
+      await fallbackToFullScan(
+        "SOURCE_FILE_UNSTABLE",
+        fallback("FILE_UNSTABLE"),
+      );
       return;
     }
     d.sourceRecovery = "SOURCE_FILE_REOBSERVED";
@@ -1550,7 +1619,10 @@ async function step(
         ingestionErrorCode(error) === "SOURCE_EXCLUDED"
       )
         throw error;
-      await fallbackToFullScan("SOURCE_VALIDATION_REOBSERVATION_CHANGED");
+      await fallbackToFullScan(
+        "SOURCE_VALIDATION_REOBSERVATION_CHANGED",
+        fallback("REOBSERVATION_CHANGED"),
+      );
       return;
     }
     await save(
@@ -1611,7 +1683,10 @@ async function step(
   if (job.state === "pcloud_selective") {
     const plan = d.pcloudSelective;
     if (!plan?.changes || !pcloudDiffEnabled(env)) {
-      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+      await fallbackToFullScan(
+        "SELECTIVE_DIFF_INVALIDATED",
+        fallback(plan?.changes ? "DIFF_UNAVAILABLE" : "VERSION_MISMATCH"),
+      );
       return;
     }
     const current = plan.changes.flatMap(({ path, current }) =>
@@ -1655,17 +1730,17 @@ async function step(
     return;
   }
   if (d.pcloudSelective && job.state === "validating") {
-    if (
-      !d.pcloudSelective.changes ||
-      !(await validateSelectivePCloudDiff(
-        env,
-        d.pcloudSelective,
-        d.policy!,
-        Date.now() + 15000,
-        true,
-      ))
-    ) {
-      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+    const reason = d.pcloudSelective.changes
+      ? await validateSelectivePCloudDiff(
+          env,
+          d.pcloudSelective,
+          d.policy!,
+          Date.now() + 15000,
+          true,
+        )
+      : fallback("VERSION_MISMATCH");
+    if (reason) {
+      await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED", reason);
       return;
     }
     await save("publishing");
@@ -1769,11 +1844,18 @@ async function step(
           job.state === "scanning"
             ? "SOURCE_FOLDER_CHANGED"
             : "SOURCE_VALIDATION_CHANGED",
+          fallback("SOURCE_CHANGED"),
         );
       } else if (!d.pcloudFtsLookup) {
-        await fallbackToFullScan("SOURCE_VALIDATION_REUSE_UNAVAILABLE");
+        await fallbackToFullScan(
+          "SOURCE_VALIDATION_REUSE_UNAVAILABLE",
+          fallback("REPAIR_UNAVAILABLE"),
+        );
       } else if ((d.pcloudRepairRounds ?? 0) >= 2) {
-        await fallbackToFullScan("SOURCE_VALIDATION_REOBSERVATION_LIMIT");
+        await fallbackToFullScan(
+          "SOURCE_VALIDATION_REOBSERVATION_LIMIT",
+          fallback("REOBSERVATION_LIMIT", (d.pcloudRepairRounds ?? 0) + 1, 2),
+        );
       } else {
         d.pcloudRepairRounds = (d.pcloudRepairRounds ?? 0) + 1;
         d.sourceRecovery = "SOURCE_VALIDATION_REOBSERVED";
@@ -1878,7 +1960,9 @@ async function step(
         await save("complete", [recordObservation(env, job, d, false)]);
         return;
       }
+      let reason = fallback("REBUILD_REQUESTED");
       if (!d.force && !d.requireEmbeddings && d.parent) {
+        reason = fallback("PREVIOUS_DELTA_FAILED");
         const failed = await env.DB.prepare(
           "SELECT 1 FROM delta_fallbacks WHERE signature=?",
         )
@@ -1892,7 +1976,8 @@ async function step(
             d.filesAccepted ?? 0,
             !!d.semantic,
           );
-          if (delta) {
+          if ("reason" in delta) reason = delta.reason;
+          else {
             d.incremental = true;
             d.pcloudDeltaPaths = delta.paths;
             d.updatePath = "incremental";
@@ -1905,6 +1990,7 @@ async function step(
           }
         }
       }
+      if (d.parent) d.pcloudTransitions = transition("rebuild", reason);
       d.updatePath = "rebuild-budget";
       await save("files", stagingSnapshot(env, d));
       return;
@@ -1974,12 +2060,12 @@ async function step(
       await save("complete", [recordObservation(env, job, d, false)]);
       return;
     }
-    const fallback = await env.DB.prepare(
+    const failedDelta = await env.DB.prepare(
       "SELECT signature FROM delta_fallbacks WHERE signature=?",
     )
       .bind(d.signature)
       .first();
-    if (!d.force && !d.requireEmbeddings && d.parent && !fallback) {
+    if (!d.force && !d.requireEmbeddings && d.parent && !failedDelta) {
       const legacyRows = await env.DB.prepare(
         "SELECT 1 FROM indexed_notes WHERE revision=? AND json_type(data,'$.wikilinks_json') IS NOT 'text' LIMIT 1",
       )
@@ -2025,15 +2111,27 @@ async function step(
         return;
       }
     }
-    d.updatePath = fallback ? "rebuild-recovery" : "rebuild";
+    if (isPCloud(env) && d.parent)
+      d.pcloudTransitions = transition(
+        "rebuild",
+        fallback(
+          d.force || d.requireEmbeddings
+            ? "REBUILD_REQUESTED"
+            : failedDelta
+              ? "PREVIOUS_DELTA_FAILED"
+              : "INDEX_INCOMPATIBLE",
+        ),
+      );
+    d.updatePath = failedDelta ? "rebuild-recovery" : "rebuild";
     await save("files", stagingSnapshot(env, d));
     return;
   }
-  const rebuildForDeltaBudget = async () => {
+  const rebuildForDeltaBudget = async (reason: FallbackReason) => {
     if (d.pcloudSelective) {
-      await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
+      await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET", reason);
       return;
     }
+    if (isPCloud(env)) d.pcloudTransitions = transition("rebuild", reason);
     d.incremental = false;
     d.pcloudDeltaPaths = undefined;
     d.updatePath = "rebuild-budget";
@@ -2070,7 +2168,7 @@ async function step(
       return;
     }
     if (prepared.rebuild) {
-      await rebuildForDeltaBudget();
+      await rebuildForDeltaBudget(prepared.reason);
       return;
     }
     d.filesProcessed = (d.filesProcessed ?? 0) + 1;
@@ -2083,7 +2181,7 @@ async function step(
   if (job.state === "delta_prepare") {
     const delta = await prepareDelta();
     if (!delta.fits) {
-      await rebuildForDeltaBudget();
+      await rebuildForDeltaBudget(delta.reason);
       return;
     }
     d.chunksProcessed = delta.changedChunks;
@@ -2610,28 +2708,33 @@ async function step(
     ).bind(d.parent, d.parentEpoch, d.parent);
     if (d.incremental) {
       if (d.pcloudSelective && !d.pcloudSelective.changes) {
-        await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+        await fallbackToFullScan(
+          "SELECTIVE_DIFF_INVALIDATED",
+          fallback("VERSION_MISMATCH"),
+        );
         return;
       }
       const delta = await prepareDelta();
       if (!delta.fits && d.pcloudSelective) {
-        await fallbackToFullScan("SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET");
+        await fallbackToFullScan(
+          "SELECTIVE_DIFF_EXCEEDS_DELTA_BUDGET",
+          delta.reason,
+        );
         return;
       }
       if (!delta.fits) throw new CloudError("INDEX_BUDGET_EXCEEDED", 413);
       const selectiveGuard: D1PreparedStatement[] = [];
       if (d.pcloudSelective) {
         const mutation = await mutationEpoch(env);
-        if (
-          !(await validateSelectivePCloudDiff(
-            env,
-            d.pcloudSelective,
-            d.policy!,
-            Date.now() + 15000,
-            true,
-          ))
-        ) {
-          await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED");
+        const reason = await validateSelectivePCloudDiff(
+          env,
+          d.pcloudSelective,
+          d.policy!,
+          Date.now() + 15000,
+          true,
+        );
+        if (reason) {
+          await fallbackToFullScan("SELECTIVE_DIFF_INVALIDATED", reason);
           return;
         }
         selectiveGuard.push(
@@ -2762,6 +2865,19 @@ type CronScanProgress = {
     | "no_progress";
 };
 
+async function scanTransitions(env: Env, id: string) {
+  try {
+    const value = await env.DB.prepare(
+      "SELECT json_extract(data,'$.pcloudTransitions') AS transitions FROM ingestion_jobs WHERE id=?",
+    )
+      .bind(id)
+      .first<string>("transitions");
+    return loggedTransitions(value ? JSON.parse(value) : null);
+  } catch {
+    return [];
+  }
+}
+
 export type ReconciliationLog = {
   event: "reconciliation";
   result: "start" | "unchanged" | "changed" | "resumed" | "deferred" | "failed";
@@ -2776,6 +2892,7 @@ export type ReconciliationLog = {
   verification?: VerificationSummary;
   cleanupBudget?: CleanupBudgetSummary;
   pcloudScan?: CronScanProgress;
+  pcloudTransitions?: PCloudTransition[];
 };
 const logCodes = new Set([
   "INDEX_INCOMPATIBLE",
@@ -2834,6 +2951,7 @@ export async function tick(
   log({ event: "reconciliation", result: "start" });
   let reason: core.SyncReason = "deferred";
   let pcloudScan: CronScanProgress | undefined;
+  let scanId: string | undefined;
   try {
     const { cleanupBudget, pcloudCronMaxCheckpoints } = config(env);
     await assertPublishedPCloudIndexRoot(env);
@@ -2896,13 +3014,15 @@ export async function tick(
       const scan =
         isPCloud(env) && !state?.upload ? await getJob(env, id) : null;
       let checkpoint = scan?.checkpoint;
-      if (scan?.kind === "scan")
+      if (scan?.kind === "scan") {
+        scanId = scan.id;
         pcloudScan = {
           attemptedSteps: 0,
           checkpointAdvances: 0,
           stage: scan.state,
           stopReason: "limit",
         };
+      }
       const limit = pcloudScan ? pcloudCronMaxCheckpoints : 8;
       for (let n = 0; n < limit; n++) {
         if (Date.now() >= deadline) {
@@ -2950,6 +3070,7 @@ export async function tick(
     const verification = isPCloud(env)
       ? await verificationSummary(env)
       : undefined;
+    const transitions = scanId ? await scanTransitions(env, scanId) : [];
     const cleanupUsage = await cleanupBudgetSummary(env.DB, cleanupBudget);
     log({
       event: "reconciliation",
@@ -2976,6 +3097,7 @@ export async function tick(
       ...(verification ? { verification } : {}),
       cleanupBudget: cleanupUsage,
       ...(pcloudScan ? { pcloudScan } : {}),
+      ...(transitions.length ? { pcloudTransitions: transitions } : {}),
       ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||
@@ -2988,6 +3110,7 @@ export async function tick(
     const code = logCode(error instanceof CloudError ? error.code : "");
     if (pcloudScan) pcloudScan.stopReason = "error";
     writes[phase] = meter.collect();
+    const transitions = scanId ? await scanTransitions(env, scanId) : [];
     log({
       event: "reconciliation",
       result: "failed",
@@ -2995,6 +3118,7 @@ export async function tick(
       errorCode: code,
       sync: { reason, result: "failed" },
       ...(pcloudScan ? { pcloudScan } : {}),
+      ...(transitions.length ? { pcloudTransitions: transitions } : {}),
       writes,
     });
     // The platform may log uncaught exceptions: never rethrow raw binding errors.

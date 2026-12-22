@@ -135,3 +135,13 @@ publication checks, source scope and retry behavior throughout.
 See [build batches](specifications/pcloud-build-batches.md) (#124),
 [selective publication limits](specifications/pcloud-selective-batch-budget.md)
 (#125) and [Cron timing](specifications/pcloud-cron-timing.md) (#126, #127).
+
+Decide in-place publication by the rows that actually change, with a separate
+bound on comparison (#129). A verified new note may contain internal links
+when its targets and its effect on other notes can be determined within fixed
+limits (#130). Results must equal a full rebuild, and D1 rows written through
+publication must not increase for the same input. Record why work moved from a
+selective update to a complete observation or rebuild, using fixed codes and
+counts without source content or additional D1 writes (#131). See
+[changed-work budgets](specifications/pcloud-selective-batch-budget.md) and
+[update path transitions](specifications/pcloud-delta-fallbacks.md).

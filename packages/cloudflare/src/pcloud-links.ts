@@ -1,6 +1,7 @@
 import * as core from "@vault-agent/core/portable";
 import type { Env } from "./config.js";
 import { utf8Bytes } from "./index-row-limits.js";
+import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 
 export async function stagePCloudLinkNames(
   env: Env,
@@ -72,4 +73,82 @@ export async function resolvePCloudLinks(
     exact!.results.map((item) => [item.key, item.note_id!]),
   );
   return core.resolveIndexLinkRow(row, byPath, byName, links);
+}
+
+const MAX_LINK_KEYS = 256;
+const MAX_LINK_CANDIDATES = 512;
+
+/** Resolve added notes against active membership with the batch's changes applied. */
+export async function resolveAddedPCloudLinks(
+  env: Env,
+  store: string,
+  added: readonly core.IndexRow[],
+  changedPaths: ReadonlySet<string>,
+): Promise<{ rows: core.IndexRow[] } | { reason: FallbackReason }> {
+  const names = new Set<string>();
+  const paths = new Set<string>();
+  for (const row of added) {
+    const keys = core.indexLinkLookupKeys(row, core.indexLinkInputs(row));
+    for (const name of keys.names) names.add(name);
+    for (const path of keys.paths) paths.add(path);
+  }
+  for (const { size } of [names, paths])
+    if (size > MAX_LINK_KEYS)
+      return { reason: fallback("LINK_LOOKUP_LIMIT", size, MAX_LINK_KEYS) };
+  const byName = new Map<string, Set<string>>();
+  const byPath = new Map<string, string>();
+  const admit = (row: core.IndexRow) => {
+    for (const name of core.indexLinkNames(row)) {
+      if (!names.has(name)) continue;
+      const ids = byName.get(name) ?? new Set<string>();
+      byName.set(name, ids.add(String(row.note_id)));
+    }
+  };
+  if (names.size) {
+    const targets = JSON.stringify([...names]);
+    // Match the stem, title and alias rules of indexLinkNames, then recheck there.
+    const [named, exact] = await env.DB.batch<core.IndexRow>([
+      env.DB.prepare(
+        `WITH targets AS MATERIALIZED (SELECT value FROM json_each(?)),
+         named AS (
+           SELECT note_id,path,json_extract(data,'$.title') AS title,
+             json_extract(data,'$.aliases_json') AS aliases_json,
+             substr(path,length(rtrim(path,replace(path,'/','')))+1) AS file
+           FROM indexed_notes WHERE revision=?
+         )
+         SELECT note_id,path,title,aliases_json FROM named
+         WHERE title IN (SELECT value FROM targets)
+           OR CASE WHEN lower(file) LIKE '%.markdown' THEN substr(file,1,length(file)-9)
+              WHEN lower(file) LIKE '%.md' THEN substr(file,1,length(file)-3) ELSE file END
+              IN (SELECT value FROM targets)
+           OR EXISTS(SELECT 1 FROM json_each(coalesce(aliases_json,'[]')) a
+              WHERE a.value IN (SELECT value FROM targets))
+         LIMIT ?`,
+      ).bind(targets, store, MAX_LINK_CANDIDATES + 1),
+      env.DB.prepare(
+        `SELECT n.note_id,n.path FROM json_each(?) targets
+         JOIN notes n ON n.revision=? AND n.path=targets.value`,
+      ).bind(JSON.stringify([...paths]), store),
+    ]);
+    if (named!.results.length > MAX_LINK_CANDIDATES)
+      return {
+        reason: fallback(
+          "LINK_LOOKUP_LIMIT",
+          named!.results.length,
+          MAX_LINK_CANDIDATES,
+        ),
+      };
+    for (const row of named!.results)
+      if (!changedPaths.has(String(row.path))) admit(row);
+    for (const row of exact!.results)
+      if (!changedPaths.has(String(row.path)))
+        byPath.set(String(row.path), String(row.note_id));
+  }
+  for (const row of added) {
+    admit(row);
+    byPath.set(String(row.path), String(row.note_id));
+  }
+  return {
+    rows: added.map((row) => core.resolveIndexLinkRow(row, byPath, byName)),
+  };
 }

@@ -134,6 +134,8 @@ these are application limits, not invented platform guarantees.
 Initial constants in `incremental.ts` are 80 statements including publication
 overhead, 512 KiB of note/chunk upserts and 8,000 generated gram rows. These
 conservative admission limits are locally tested, not certified hosted capacity.
+pCloud uses the separately measured
+[pCloud batch budget](pcloud-selective-batch-budget.md).
 
 If the delta exceeds a budget, use a separately staged full index store and
 switch the active pointer atomically after validation, as in the existing rebuild

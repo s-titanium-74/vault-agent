@@ -1,4 +1,4 @@
-# Incremental updates for extended pCloud indexes (#100)
+# Incremental updates for extended pCloud indexes (#100, #129, #130)
 
 After a complete scoped folder scan, a small update to an extended pCloud
 index can publish into the active D1 store. The scan and both confirmation
@@ -18,9 +18,26 @@ its previous row. Other notes' inbound links then retain the same targets.
 Changes to that evidence trigger a staged rebuild, as do strict semantic
 requests, incompatible index or embedding generations, and explicit rebuilds.
 
-Load old and replacement rows for changed notes only. Cap each delta at 32 old
-and 32 replacement chunks, 80 D1 statements, and 512 KiB of prepared row and
-lexical input bytes. Full builds record the FTS row ID of each chunk so a
+## Links in added notes
+
+Resolve the Wiki and Markdown links of a verified added note against the final
+membership: the active notes, minus removals, plus every note added in the
+same batch. Use the same path-first, unique-name rule as a rebuild. An
+ambiguous or missing target stays unresolved, as it would after a rebuild.
+Publish the resolved links with the note, so backlinks and unresolved-link
+reports use the same publication.
+
+An addition or removal must not change any link in an unchanged note. If one
+could, including an unresolved link that would now resolve or a unique name
+that would become ambiguous, select a complete observation. Limit the lookup
+to 256 distinct names, 256 distinct paths and 512 matching notes per batch.
+Select a complete observation beyond those limits.
+
+## Budgets
+
+Load old and replacement rows for changed notes only. The
+[batch budget](pcloud-selective-batch-budget.md) separately bounds the rows
+loaded for comparison and the rows actually changed. Full builds record the FTS row ID of each chunk so a
 targeted mutation can locate its word and trigram rows directly. A legacy extended
 store with no complete FTS row map goes through a staged rebuild when a new
 publication is needed. D1 stores the updated real counts and capped legacy
@@ -31,3 +48,5 @@ Retain ready semantic vectors for unchanged chunks. Invalidate replaced
 vectors at lexical publication and enqueue changed vectors using the existing
 semantic catch-up path and embedding cache. The preceding generation stays
 available during a separately staged rebuild. Source bytes remain in pCloud.
+[Transition codes](pcloud-delta-fallbacks.md) identify each decision to leave
+this path.

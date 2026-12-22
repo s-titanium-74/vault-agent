@@ -5,8 +5,12 @@ import * as core from "@vault-agent/core/portable";
 import type { Env } from "../src/config.js";
 import { ftsName } from "../src/d1.js";
 import { descriptor } from "../src/provider.js";
+import { DELTA_MAX_BYTES } from "../src/incremental.js";
+import { loggedTransitions } from "../src/pcloud-fallbacks.js";
+import { resolveAddedPCloudLinks } from "../src/pcloud-links.js";
 import { VAULT_ID } from "../scripts/fixture.js";
 import {
+  PCLOUD_DELTA_COMPARE_BYTES,
   pcloudFtsInsert,
   planPCloudDelta,
   preparePCloudDeltaCommit,
@@ -257,14 +261,15 @@ it("publishes changed chunks using mapped FTS rows while preserving link targets
     initial.original.chunks.length,
   );
   const plan = await planPCloudDelta(env, "eligible-job", store, 2, true);
-  expect(plan?.paths).toEqual([notePath]);
+  if ("reason" in plan) throw new Error(plan.reason.code);
+  expect(plan.paths).toEqual([notePath]);
   const result = await preparePCloudDeltaCommit(
     env,
     "eligible-job",
     store,
     manifest,
     true,
-    plan!.paths,
+    plan.paths,
   );
   expect(result.fits).toBe(true);
   // The heading/link chunk is identical between edits.
@@ -373,43 +378,34 @@ it("falls back to rebuild when link evidence or membership changes or the row ma
   await staged("renamed-title", initial, "# Changed title\n\n[[Companion]]\n");
   const { store, manifest } = initial;
   expect(
-    (await planPCloudDelta(env, "renamed-title", store, 2, true))?.paths,
-  ).toEqual([notePath]);
+    await planPCloudDelta(env, "renamed-title", store, 2, true),
+  ).toMatchObject({ paths: [notePath] });
   expect(
-    (
-      await preparePCloudDeltaCommit(
-        env,
-        "renamed-title",
-        store,
-        manifest,
-        true,
-        [notePath],
-      )
-    ).fits,
-  ).toBe(false);
-  expect(
-    await planPCloudDelta(env, "renamed-title", store, 1, true),
-  ).toBeNull();
-  expect(
-    await planPCloudDelta(env, "renamed-title", store, 2, false),
-  ).toBeNull();
+    await preparePCloudDeltaCommit(
+      env,
+      "renamed-title",
+      store,
+      manifest,
+      true,
+      [notePath],
+    ),
+  ).toMatchObject({ fits: false, reason: { code: "LINK_INPUT_CHANGED" } });
+  expect(await planPCloudDelta(env, "renamed-title", store, 1, true)).toEqual({
+    reason: { code: "MEMBERSHIP_CHANGED" },
+  });
+  expect(await planPCloudDelta(env, "renamed-title", store, 2, false)).toEqual({
+    reason: { code: "INDEX_INCOMPATIBLE" },
+  });
   await staged("missing-map", initial, text("citrustree", 2));
   await db
     .prepare("DELETE FROM pcloud_fts_rows WHERE revision=? AND chunk_id=?")
     .bind(store, initial.original.chunks[0]!.chunk_id)
     .run();
   expect(
-    (
-      await preparePCloudDeltaCommit(
-        env,
-        "missing-map",
-        store,
-        manifest,
-        true,
-        [notePath],
-      )
-    ).fits,
-  ).toBe(false);
+    await preparePCloudDeltaCommit(env, "missing-map", store, manifest, true, [
+      notePath,
+    ]),
+  ).toMatchObject({ fits: false, reason: { code: "INDEX_INCOMPATIBLE" } });
   expect(
     (
       await db
@@ -457,9 +453,11 @@ it("bounds the lexical publication of eight small note edits", async () => {
     ]),
   ]);
   expect(
-    (await preparePCloudDeltaCommit(env, job, store, manifest, false, paths))
-      .fits,
-  ).toBe(false);
+    await preparePCloudDeltaCommit(env, job, store, manifest, false, paths),
+  ).toMatchObject({
+    fits: false,
+    reason: { code: "FILE_LIMIT", observed: 9, limit: 8 },
+  });
   const result = await preparePCloudDeltaCommit(
     env,
     job,
@@ -479,4 +477,247 @@ it("bounds the lexical publication of eight small note edits", async () => {
   expect(result.statements.length).toBeLessThanOrEqual(70);
   expect(rowsWritten).toBeLessThanOrEqual(100);
   expect(rowsWritten).toBeGreaterThan(0);
+});
+
+/** Expand a parsed note into controlled synthetic chunk rows. */
+async function chunked(path: string, words: readonly string[]) {
+  const base = await source(path, `# Limits\n\n${words.join(" ")}\n`);
+  const chunks = words.map((word, i) => ({
+    ...base.chunks[0]!,
+    chunk_id: `${base.note.note_id}:${i}`,
+    chunk_index: i,
+    content: word,
+    content_hash: `synthetic-${word}`,
+    char_start: 0,
+    char_end: 1,
+    lexical_text: word,
+    embedding_input_text: word,
+  }));
+  return { ...base, chunks: chunks as core.IndexRow[] };
+}
+type Chunked = Awaited<ReturnType<typeof chunked>>;
+const words = (count: number, changed = 0) =>
+  Array.from({ length: count }, (_, i) =>
+    i < changed ? `new${i}` : `old${i}`,
+  );
+
+let limitCase = 0;
+async function limitFixture(count: number) {
+  const path = "Notes/Limits.md";
+  const original = await chunked(path, words(count));
+  const { store, manifest } = await seed(
+    `limit-${++limitCase}`,
+    [original],
+    false,
+  );
+  return {
+    path,
+    store,
+    original,
+    async prepare(next: Chunked, semantic = false) {
+      const job = `limit-job-${++limitCase}`;
+      await db.batch([
+        db
+          .prepare(
+            "INSERT INTO ingestion_jobs(id,request_hash,kind,state,data,created) VALUES(?,?,'scan','planning',?,0)",
+          )
+          .bind(
+            job,
+            job,
+            JSON.stringify({ layout: 2, observations: 1, manifest }),
+          ),
+        db
+          .prepare(
+            "INSERT INTO ingestion_entries(job,path,kind,size,digest,etag,updated,processed,object_version) VALUES(?,?,'note',?,?,?,?,1,?)",
+          )
+          .bind(
+            job,
+            path,
+            next.entry.size,
+            next.entry.revision,
+            next.entry.revision,
+            updated,
+            next.entry.revision,
+          ),
+        db
+          .prepare("INSERT INTO prepared_deltas VALUES(?,?,?)")
+          .bind(
+            job,
+            path,
+            JSON.stringify({ note: next.note, chunks: next.chunks }),
+          ),
+      ]);
+      return preparePCloudDeltaCommit(
+        env,
+        job,
+        store,
+        structuredClone(manifest),
+        semantic,
+        [path],
+      );
+    },
+  };
+}
+
+it("separates compared chunks from changed work at the count boundary", async () => {
+  const fixture = await limitFixture(127);
+  const append = await chunked(fixture.path, [...words(127), "zinnia"]);
+  const result = await fixture.prepare(append);
+  expect(result).toMatchObject({ fits: true, changedChunks: 1 });
+  expect(result.statements.length).toBeLessThan(15);
+  expect(
+    await fixture.prepare(await chunked(fixture.path, words(129))),
+  ).toMatchObject({
+    fits: false,
+    statements: [],
+    reason: { code: "COMPARE_CHUNK_LIMIT", observed: 129, limit: 128 },
+  });
+  const long = await limitFixture(129);
+  expect(await long.prepare(await chunked(long.path, ["short"]))).toMatchObject(
+    {
+      fits: false,
+      reason: { code: "COMPARE_CHUNK_LIMIT", observed: 129, limit: 128 },
+    },
+  );
+});
+
+it("admits exactly the SQL statement limit including its reserve", async () => {
+  const fixture = await limitFixture(100);
+  // 48 lexical replacements use 240 statements; the note and source rows use
+  // three and ten are reserved. Offset-only updates add one statement each.
+  const edit = async (moved: number) => {
+    const next = await chunked(fixture.path, words(100, 48));
+    for (const chunk of next.chunks.slice(48, 48 + moved))
+      chunk.char_start = Number(chunk.char_start) + 1;
+    return fixture.prepare(next);
+  };
+  const fits = await edit(3);
+  expect(fits).toMatchObject({ fits: true, changedChunks: 51 });
+  // Two snapshot summaries are already part of the ten reserved statements.
+  expect(fits.statements.length + 8).toBe(256);
+  expect(await edit(4)).toMatchObject({
+    fits: false,
+    statements: [],
+    reason: { code: "STATEMENT_LIMIT", observed: 257, limit: 256 },
+  });
+  const semantic = await fixture.prepare(
+    {
+      ...(await chunked(fixture.path, words(100))),
+      chunks: (await chunked(fixture.path, words(100))).chunks.map((c, i) =>
+        i < 48
+          ? { ...c, lexical_text: `new${i}`, embedding_input_text: `new${i}` }
+          : c,
+      ),
+    },
+    true,
+  );
+  // Vector bookkeeping consumes the same budget.
+  expect(semantic).toMatchObject({
+    fits: false,
+    reason: { code: "STATEMENT_LIMIT", observed: 13 + 48 * 9 },
+  });
+});
+
+it("bounds publication and comparison bytes separately", async () => {
+  const fixture = await limitFixture(4);
+  const edit = async (padding: number) => {
+    const next = await chunked(fixture.path, words(4));
+    next.chunks[0]!.embedding_input_text = "x".repeat(padding);
+    return fixture.prepare(next);
+  };
+  const over = await edit(DELTA_MAX_BYTES);
+  if (over.fits) throw new Error("Expected a byte limit");
+  expect(over.reason).toMatchObject({
+    code: "BYTE_LIMIT",
+    limit: DELTA_MAX_BYTES,
+  });
+  const exact = DELTA_MAX_BYTES - (over.reason.observed! - DELTA_MAX_BYTES);
+  expect((await edit(exact)).fits).toBe(true);
+  expect(await edit(exact + 1)).toMatchObject({
+    fits: false,
+    reason: { code: "BYTE_LIMIT", observed: DELTA_MAX_BYTES + 1 },
+  });
+  const large = await chunked(fixture.path, words(4));
+  for (const chunk of large.chunks)
+    chunk.embedding_input_text = "x".repeat(PCLOUD_DELTA_COMPARE_BYTES / 4);
+  const compareLimit = {
+    fits: false,
+    reason: {
+      code: "COMPARE_BYTE_LIMIT",
+      observed: expect.any(Number),
+      limit: PCLOUD_DELTA_COMPARE_BYTES,
+    },
+  };
+  expect(await fixture.prepare(large)).toMatchObject(compareLimit);
+
+  const many = await limitFixture(10);
+  await db
+    .prepare(
+      "UPDATE chunks SET data=json_set(data,'$.embedding_input_text',?) WHERE revision=? AND note_id=?",
+    )
+    .bind("x".repeat(220000), many.store, many.original.note.note_id)
+    .run();
+  expect(
+    await many.prepare(await chunked(many.path, words(10, 1))),
+  ).toMatchObject(compareLimit);
+});
+
+it("admits only fixed codes and safe numbers from persisted transitions", () => {
+  const item = {
+    from: "selective",
+    to: "scan",
+    stage: "detection",
+    code: "FILE_LIMIT",
+    observed: 9,
+    limit: 8,
+  };
+  expect(
+    loggedTransitions([
+      { ...item, path: "Notes/Private.md", cursor: "123" },
+      { ...item, observed: "Notes/Private.md", limit: -1 },
+      { ...item, code: "Notes/Private.md" },
+      { ...item, stage: "Notes/Private.md" },
+      null,
+    ]),
+  ).toEqual([
+    item,
+    { from: "selective", to: "scan", stage: "detection", code: "FILE_LIMIT" },
+  ]);
+  expect(loggedTransitions(null)).toEqual([]);
+});
+
+it("bounds link targets and candidate notes for additions", async () => {
+  const twins = await Promise.all(
+    Array.from({ length: 513 }, (_, i) =>
+      source(`Notes/Twin${i}.md`, "# Shared twin\n"),
+    ),
+  );
+  const { store } = await seed("link-limits", [], false);
+  const resolve = async (targets: string[]) => {
+    const added = await source(
+      "Notes/Added.md",
+      `# Added\n\n${targets.map((target) => `[[${target}]]`).join(" ")}\n`,
+    );
+    return resolveAddedPCloudLinks(
+      env,
+      store,
+      [added.note],
+      new Set(["Notes/Added.md"]),
+    );
+  };
+  const targets = Array.from({ length: 257 }, (_, i) => `Missing ${i}`);
+  expect(await resolve(targets.slice(1))).toHaveProperty("rows");
+  expect(await resolve(targets)).toEqual({
+    reason: { code: "LINK_LOOKUP_LIMIT", observed: 257, limit: 256 },
+  });
+  await db.batch(
+    twins.map(({ note }) =>
+      db
+        .prepare("INSERT INTO notes VALUES(?,?,?,?)")
+        .bind(store, note.note_id, note.path, JSON.stringify(note)),
+    ),
+  );
+  expect(await resolve(["Shared twin"])).toEqual({
+    reason: { code: "LINK_LOOKUP_LIMIT", observed: 513, limit: 512 },
+  });
 });
