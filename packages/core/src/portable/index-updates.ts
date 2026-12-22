@@ -50,22 +50,29 @@ export function prepareIndexDelta(
   };
 }
 
+/** Other notes' links keep their targets while a note's path and link names agree. */
+export function sameIndexLinkTarget(previous: IndexRow, next: IndexRow) {
+  return (
+    previous.note_id === next.note_id &&
+    previous.path === next.path &&
+    previous.title === next.title &&
+    indexRowsEqual(
+      JSON.parse(String(previous.aliases_json ?? "[]")),
+      JSON.parse(String(next.aliases_json ?? "[]")),
+    )
+  );
+}
+
 /** Reuse resolved links only when link inputs and the note's target identity agree. */
 export function reuseResolvedIndexLinks(
   previous: IndexRow,
   next: IndexRow,
 ): IndexRow | null {
   if (
-    previous.note_id !== next.note_id ||
-    previous.path !== next.path ||
-    previous.title !== next.title ||
+    !sameIndexLinkTarget(previous, next) ||
     typeof previous.links_json !== "string" ||
     typeof previous.wikilinks_json !== "string" ||
     typeof next.wikilinks_json !== "string" ||
-    !indexRowsEqual(
-      JSON.parse(String(previous.aliases_json ?? "[]")),
-      JSON.parse(String(next.aliases_json ?? "[]")),
-    ) ||
     !indexRowsEqual(indexLinkInputs(previous), indexLinkInputs(next))
   )
     return null;

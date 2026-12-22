@@ -227,7 +227,8 @@ chunk rows and cached embedding inputs. Ordinary updates can still use the
 atomic in-place delta when both indexes fit its existing budget. A delta that
 outgrows that budget switches to a separately staged build.
 Extended stores with an FTS row lookup can publish bounded edits to existing
-notes in place when link names and original link inputs stay stable.
+notes in place when their paths, titles and aliases stay stable. Changed links
+in those notes are resolved within fixed lookup limits.
 [Incremental publication for extended pCloud indexes](pcloud-incremental.md)
 
 Published search and explicitly addressed reads can use extended pCloud
@@ -275,7 +276,7 @@ rebuild. Initial builds expose no partial index.
 The [selective event path](pcloud-selective-events.md) can verify small
 additions, replacements and deletions. Subtree changes and ambiguous moves
 still need full observations. Membership changes discovered by a full scan
-and changes affecting link resolution still require staged rebuilds.
+and changes that can affect links in other notes still require staged rebuilds.
 
 Use small synthetic fixtures to verify build, search, updates, moves, deletion,
 rebuild and restart behavior, including transient errors, execution budgets

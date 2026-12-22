@@ -34,7 +34,7 @@ A `scan` to `scan` item is a restarted observation.
 | `STATEMENT_LIMIT`           | Too many SQL statements, including the publication reserve            |
 | `ROW_SIZE_LIMIT`            | A changed note or its chunks cannot use inline delta rows             |
 | `INDEX_SIZE_LIMIT`          | The aggregate index exceeds the small-index limits                    |
-| `LINK_INPUT_CHANGED`        | A changed note has different links, title or aliases                  |
+| `LINK_INPUT_CHANGED`        | A changed note has a different title or aliases                       |
 | `LINK_TARGET_AFFECTED`      | A membership change can affect another note's links                   |
 | `LINK_LOOKUP_LIMIT`         | Link targets or candidates exceed the lookup limit                    |
 | `MEMBERSHIP_CHANGED`        | The complete scan has an added, removed or non-note source            |

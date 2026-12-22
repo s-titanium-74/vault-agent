@@ -139,7 +139,8 @@ See [build batches](specifications/pcloud-build-batches.md) (#124),
 Decide in-place publication by the rows that actually change, with a separate
 bound on comparison (#129). A verified new note may contain internal links
 when its targets and its effect on other notes can be determined within fixed
-limits (#130). Results must equal a full rebuild, and D1 rows written through
+limits (#130). The same applies to changed links in an existing note whose
+path, title and aliases are unchanged (#133). Results must equal a full rebuild, and D1 rows written through
 publication must not increase for the same input. Record why work moved from a
 selective update to a complete observation or rebuild, using fixed codes and
 counts without source content or additional D1 writes (#131). See

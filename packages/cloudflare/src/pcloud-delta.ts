@@ -14,7 +14,7 @@ import {
 } from "./incremental.js";
 import { INLINE_NOTE_BYTES, jsonBytes, utf8Bytes } from "./index-row-limits.js";
 import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
-import { resolveAddedPCloudLinks } from "./pcloud-links.js";
+import { resolvePCloudDeltaLinks } from "./pcloud-links.js";
 
 export const PCLOUD_DELTA_MAX_FILES = 8;
 export const PCLOUD_DELTA_COMPARE_CHUNKS = 128;
@@ -155,9 +155,14 @@ async function membershipAffectsLinks(
   env: Env,
   store: string,
   membership: ReadonlyMap<string, core.IndexRow>,
+  relinked: readonly core.IndexRow[],
 ) {
   if (!membership.size) return null;
-  const paths = JSON.stringify([...membership.keys()]);
+  // Links of these notes are resolved again or removed by this batch.
+  const settled = JSON.stringify([
+    ...membership.keys(),
+    ...relinked.map((row) => row.path),
+  ]);
   const names = JSON.stringify([
     ...new Set([...membership.values()].flatMap(core.indexLinkNames)),
   ]);
@@ -175,7 +180,7 @@ async function membershipAffectsLinks(
           WHERE instr(json_extract(l.value,'$.targetPath'),file.value)>0))
      LIMIT ?`,
   )
-    .bind(store, paths, names, files, MAX_LINK_CANDIDATES + 1)
+    .bind(store, settled, names, files, MAX_LINK_CANDIDATES + 1)
     .all<{ path: string; link: string | null }>();
   const namesSet = new Set<string>(JSON.parse(names));
   const affected = candidates.results.some(({ path, link }) => {
@@ -265,7 +270,11 @@ export async function preparePCloudDeltaCommit(
 
   const intended = new Map(selective?.map((change) => [change.path, change]));
   const membership = new Map<string, core.IndexRow>();
-  const noteWrites: { old: string | null; row: core.IndexRow }[] = [];
+  const noteWrites: {
+    old: string | null;
+    row: core.IndexRow;
+    resolve?: boolean;
+  }[] = [];
   const removals: { row: core.IndexRow; bytes: number }[] = [];
   const replacementChunks: core.IndexRow[] = [];
   const replacementNotes: string[] = [];
@@ -327,14 +336,15 @@ export async function preparePCloudDeltaCommit(
           comparedBytes,
           PCLOUD_DELTA_COMPARE_BYTES,
         );
-      const row = previous
-        ? core.reuseResolvedIndexLinks(previous, staged.note)
-        : staged.note;
-      if (!row) return rebuildDelta("LINK_INPUT_CHANGED");
+      if (previous && !core.sameIndexLinkTarget(previous, staged.note))
+        return rebuildDelta("LINK_INPUT_CHANGED");
+      const reused =
+        previous && core.reuseResolvedIndexLinks(previous, staged.note);
+      const row = reused ?? staged.note;
       if (previous) replacementNotes.push(String(previous.note_id));
       else membership.set(path, row);
       replacementChunks.push(...staged.chunks);
-      noteWrites.push({ old: change.previous, row });
+      noteWrites.push({ old: change.previous, row, resolve: !reused });
     } else {
       if (!previous || change.prior_digest !== change.digest)
         return rebuildDelta("VERSION_MISMATCH");
@@ -347,18 +357,23 @@ export async function preparePCloudDeltaCommit(
         noteWrites.push({ old: change.previous, row });
     }
   }
-  const affected = await membershipAffectsLinks(env, store, membership);
+  const unresolved = noteWrites.filter((write) => write.resolve);
+  const affected = await membershipAffectsLinks(
+    env,
+    store,
+    membership,
+    unresolved.map(({ row }) => row),
+  );
   if (affected) return rebuildFor(affected);
-  const additions = noteWrites.filter((write) => write.old === null);
-  if (additions.length) {
-    const linked = await resolveAddedPCloudLinks(
+  if (unresolved.length) {
+    const linked = await resolvePCloudDeltaLinks(
       env,
       store,
-      additions.map(({ row }) => row),
+      unresolved.map(({ row }) => row),
       new Set(membership.keys()),
     );
     if ("reason" in linked) return rebuildFor(linked.reason);
-    for (const [i, write] of additions.entries()) write.row = linked.rows[i]!;
+    for (const [i, write] of unresolved.entries()) write.row = linked.rows[i]!;
   }
   for (const { row } of noteWrites) {
     const bytes = jsonBytes(row);

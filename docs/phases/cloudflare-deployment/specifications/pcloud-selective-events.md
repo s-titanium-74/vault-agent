@@ -62,11 +62,12 @@ Before publishing, repeat in-scope file or absence checks and verify the
 sampled account head, source policy, mutation epoch and baseline. Recheck
 the active store and publication epoch in the fenced write. Publish source,
 note, chunk, lexical and semantic bookkeeping together with the cursor.
-Membership adjustments use the bounded delta only when unchanged notes'
-link resolutions cannot be affected. If a removed or added path or name
+Membership adjustments use the bounded delta only when they cannot affect the
+links of notes that keep their existing resolutions. If a removed or added path or name
 could affect another note, the complete observation resolves links against
-final membership. An incoming note's own links are
-[resolved within lookup limits](pcloud-incremental.md#links-in-added-notes).
+final membership. The links of an added note, or of a note
+whose links changed, are
+[resolved within lookup limits](pcloud-incremental.md#links-in-added-and-edited-notes).
 
 Cursor-only updates are conditional on the same baseline, scope and active
 publication. Neither cursor-only updates nor selective publication extend

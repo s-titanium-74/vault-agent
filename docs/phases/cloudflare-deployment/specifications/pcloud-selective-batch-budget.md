@@ -1,4 +1,4 @@
-# Selective pCloud batch budget (#125, #129)
+# Selective pCloud batch budget (#125, #129, #133)
 
 Workers admit up to eight distinct changed Markdown paths from a complete
 diff page after repeated events for the same file identity have been
@@ -83,3 +83,24 @@ to 256 statements and still writes about 15% of the rebuild's rows. The former
 80-statement limit admits about 13 lexical chunk replacements. Local timings
 are single samples and do not predict remote latency or billing. Hosted D1 was
 not measured.
+
+## Link edit measurement (#133)
+
+The same fixture, extended with one note, compared link edits in existing
+notes with the version before #133. One case adds a link to one note. The
+other adds, changes and removes links in three notes. "Scan" plans the delta
+from a complete observation after the baseline expires.
+
+| Edit                          | Observation | Version |     Path | Cron ticks | Publication rows written | Later cleanup rows | Rows read | SQL statements |
+| ----------------------------- | ----------- | ------- | -------: | ---------: | -----------------------: | -----------------: | --------: | -------------: |
+| Add one link                  | Selective   | Before  |  Rebuild |          4 |                    2,183 |                966 |     4,737 |          1,329 |
+|                               |             | After   | In place |          1 |                       53 |                105 |     2,284 |            124 |
+|                               | Scan        | Before  |  Rebuild |          4 |                    2,146 |              1,255 |     5,099 |          1,277 |
+|                               |             | After   | In place |          1 |                      228 |                540 |     2,325 |            193 |
+| Edit the links of three notes | Selective   | Before  |  Rebuild |          5 |                    2,232 |                970 |     5,162 |          1,400 |
+|                               |             | After   | In place |          1 |                       97 |                 12 |     3,159 |            164 |
+|                               | Scan        | Before  |  Rebuild |          4 |                    2,169 |              1,079 |     4,768 |          1,309 |
+|                               |             | After   | In place |          2 |                      264 |                 50 |     3,147 |            236 |
+
+Cleanup rows include job data and old indexes left by preceding fixture builds.
+Hosted D1 was not measured.
