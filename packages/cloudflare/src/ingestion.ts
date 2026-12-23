@@ -29,6 +29,7 @@ import {
 } from "./pcloud-selective.js";
 import {
   pcloudFtsInsert,
+  pcloudScanMatchesStore,
   planPCloudDelta,
   preparePCloudDeltaCommit,
 } from "./pcloud-delta.js";
@@ -1064,6 +1065,13 @@ async function extendedPCloudSignature(env: Env, d: Data) {
   );
 }
 
+/**
+ * A selective publication has no complete observation to sign. Keep its policy
+ * readable so that a later complete scan can verify the active index (#135).
+ */
+const selectiveSignaturePrefix = (policy: string | undefined) =>
+  `pcloud-selective-v2:${policy}:`;
+
 async function pcloudSignaturePage(env: Env, job: string, d: Data) {
   const { results } = await env.DB.prepare(
     "SELECT path,size,etag,updated FROM ingestion_entries WHERE job=? AND path>? ORDER BY path LIMIT 100",
@@ -1694,13 +1702,11 @@ async function step(
     );
     d.pcloudDeltaPaths = plan.changes.map(({ path }) => path);
     d.pcloudDiffBaseline = plan.baseline;
-    d.signature = await core.contentRevision(
-      JSON.stringify([
-        "pcloud-selective-v1",
-        plan.baseline.scope,
-        plan.baseline.cursor,
-      ]),
-    );
+    d.signature =
+      selectiveSignaturePrefix(d.policy) +
+      (await core.contentRevision(
+        JSON.stringify([plan.baseline.scope, plan.baseline.cursor]),
+      ));
     d.incremental = true;
     d.updatePath = "incremental";
     d.manifest.embeddingModel = plan.manifest.embeddingModel;
@@ -1948,16 +1954,29 @@ async function step(
         ? JSON.parse(previous.manifest)
         : null;
       if (parentManifest && requiresReparse(parentManifest)) d.force = true;
+      const signatureMatches = d.signature === previous?.signature;
       if (
         !d.force &&
         !d.requireEmbeddings &&
-        d.signature === previous?.signature &&
-        parentManifest
+        parentManifest &&
+        (signatureMatches ||
+          (previous?.signature?.startsWith(
+            selectiveSignaturePrefix(d.policy),
+          ) &&
+            (await pcloudScanMatchesStore(
+              env,
+              job.id,
+              d.parent!,
+              d.filesAccepted ?? 0,
+            ))))
       ) {
         d.revision = d.parentSnapshot ?? d.parent!;
         d.manifest = parentManifest;
         d.notesSkipped = d.manifest.noteCount;
-        await save("complete", [recordObservation(env, job, d, false)]);
+        await save("complete", [
+          // Later scans can then compare complete signatures.
+          recordObservation(env, job, d, !signatureMatches),
+        ]);
         return;
       }
       let reason = fallback("REBUILD_REQUESTED");
