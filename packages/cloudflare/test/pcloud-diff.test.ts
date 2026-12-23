@@ -210,6 +210,49 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
   }
 });
 
+it("classifies cursor failures without retaining provider details", async () => {
+  const { env, fetch } = fixture();
+  const cause = async (response: Response | Error) => {
+    if (response instanceof Error) fetch.mockRejectedValueOnce(response);
+    else fetch.mockResolvedValueOnce(response);
+    const { failure } = await capturePCloudDiffBaseline(env, policy);
+    expect(JSON.stringify(failure)).not.toContain("private");
+    return failure?.cause;
+  };
+  const status = (code: number) => new Response("private", { status: code });
+  expect(await cause(status(401))).toBe("permission_denied");
+  expect(await cause(Response.json({ result: 2096 }))).toBe(
+    "permission_denied",
+  );
+  expect(await cause(status(429))).toBe("rate_limited");
+  expect(await cause(status(408))).toBe("timeout");
+  expect(await cause(status(503))).toBe("provider_error");
+  expect(await cause(new Error("private transport"))).toBe("provider_error");
+  expect(await cause(new Response("private"))).toBe("invalid");
+
+  fetch.mockImplementationOnce(
+    (_, init) =>
+      new Promise((_, reject) =>
+        init!.signal!.addEventListener("abort", () =>
+          reject(new Error("private abort")),
+        ),
+      ),
+  );
+  await expect(
+    pcloudSource(env).readDiffHead(AbortSignal.timeout(10)),
+  ).rejects.toMatchObject({
+    code: "SOURCE_TEMPORARY_UNAVAILABLE",
+    timedOut: true,
+  });
+  // The pinned path is part of the same check.
+  fetch.mockResolvedValueOnce(status(503));
+  const pinned = pcloudSource({ ...env, PCLOUD_FOLDER_PATH: "/Vault" });
+  await expect(pinned.readDiffHead()).rejects.toMatchObject({
+    code: "SOURCE_TEMPORARY_UNAVAILABLE",
+    timedOut: false,
+  });
+});
+
 it("reconciles at the full baseline TTL and rejects a capture from the future", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const { env, state, fetch } = fixture();
