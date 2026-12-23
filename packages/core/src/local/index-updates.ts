@@ -9,10 +9,11 @@ import {
   type PCloudDiffRetry,
 } from "../portable/pcloud-diff.js";
 import {
+  pcloudDiffFileIds,
   pcloudEventParent,
-  planPCloudDiffEvents,
   type PCloudSource,
 } from "../portable/pcloud.js";
+import { classifyPCloudDiff } from "../portable/pcloud-events.js";
 import { sourcePolicy, SourceError } from "../portable/source-policy.js";
 import { contentRevision } from "../portable/identifiers.js";
 import {
@@ -92,7 +93,6 @@ async function advanceOutsidePCloudCursor(
   try {
     const events = await remote.readDiffEvents(prior.cursor, head, signal);
     const published = new Map<string, { path: string; version: string }>();
-    const parents = new Map<string, string>();
     const knownFile = db.prepare(
       `SELECT path,version FROM pcloud_observations
        WHERE CASE WHEN json_valid(version) THEN json_extract(version,'$[0]') END=? LIMIT 2`,
@@ -101,33 +101,42 @@ async function advanceOutsidePCloudCursor(
       `SELECT path FROM pcloud_observations
        WHERE CASE WHEN json_valid(version) THEN json_extract(version,'$[4]') END=? LIMIT 1`,
     );
-    for (const id of new Set(events.map((event) => event.fileId))) {
+    const allParents = db.prepare(
+      `SELECT CASE WHEN json_valid(version) THEN json_extract(version,'$[4]') END AS id,min(path) AS path
+       FROM pcloud_observations GROUP BY 1`,
+    );
+    for (const id of pcloudDiffFileIds(events)) {
       const matches = knownFile.all(id) as { path: string; version: string }[];
       if (matches.length > 1) return false;
       if (matches[0]) published.set(id, matches[0]);
     }
-    const unknownParents = new Set<string>();
-    for (const id of new Set(events.map((event) => event.parentId))) {
-      if (id === "0" || id === pcloud.folder_id) continue;
-      const match = knownParent.get(id) as { path: string } | undefined;
-      if (match) parents.set(id, pcloudEventParent(match.path));
-      else unknownParents.add(id);
-    }
-    for (const [id, path] of await remote.readDiffParentPaths(
-      unknownParents,
-      signal,
-    ))
-      parents.set(id, path);
-    const plan = planPCloudDiffEvents(
+    const plan = await classifyPCloudDiff(
+      remote,
       events,
       published,
-      parents,
+      {
+        find: async (ids) =>
+          new Map(
+            ids.flatMap((id) => {
+              const match = knownParent.get(id) as { path: string } | undefined;
+              return match ? [[id, pcloudEventParent(match.path)]] : [];
+            }),
+          ),
+        all: async () =>
+          new Map(
+            (allParents.all() as { id: string; path: string }[]).map(
+              ({ id, path }) => [id, pcloudEventParent(path)],
+            ),
+          ),
+      },
       pcloud.folder_id,
       sourcePolicy(pcloud.includes, config.vault.exclude),
+      signal,
     );
     if (
       plan?.length !== 0 ||
-      (await remote.readDiffHead(signal)) !== head ||
+      // A newer head only adds events for the next check.
+      BigInt(await remote.readDiffHead(signal)) < BigInt(head) ||
       Date.now() >= deadline ||
       !freshPCloudDiffBaseline(prior)
     )

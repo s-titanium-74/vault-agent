@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PCloudSource } from "../src/portable/pcloud.js";
+import { SourceError } from "../src/portable/source-policy.js";
 import { SyntheticPCloud } from "./helpers/pcloud.js";
 import { contentRevision } from "../src/portable/identifiers.js";
 import { DEFAULT_CONFIG, ConfigManager } from "../src/config.js";
@@ -102,8 +103,16 @@ it("rejects selective deletion when the old ID survives a rename or the parent i
     "Notes/Sibling.md",
     "# Synthetic sibling that keeps the parent present",
   );
-  const parents = await source.readDiffParentPaths(new Set([parentId]));
-  expect(parents).toEqual(new Map([[parentId, "Notes"]]));
+  api.addFolder("Notes/Empty");
+  api.addFolder("Notes/Empty/Deep");
+  const tree = await source.readFolderTree();
+  expect(tree.get(parentId)).toBe("Notes");
+  expect([...tree.values()].sort()).toEqual([
+    "",
+    "Notes",
+    "Notes/Empty",
+    "Notes/Empty/Deep",
+  ]);
   expect(await source.confirmDiffChange(change)).toBe(true);
   expect(await source.confirmDiffChange({ ...change, parentId: "404" })).toBe(
     false,
@@ -172,6 +181,105 @@ it("advances only the SQLite cursor for an outside account event", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+it("ignores outside folders and files locally but scans when a vault folder leaves (#138)", async () => {
+  const { api } = make();
+  vi.stubGlobal("fetch", api.fetch);
+  const config = structuredClone(DEFAULT_CONFIG);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-far-"));
+  config.index.dir = dir;
+  config.vault.pcloud = {
+    region: "eu",
+    folder_id: "1",
+    access_token: "synthetic-token",
+    includes: ["Notes"],
+    poll_seconds: 300,
+  };
+  const time = "Mon, 02 Nov 2026 00:00:00 +0000";
+  const methods = async () => {
+    api.requests.length = 0;
+    await indexVault(config, { pcloudPoll: true });
+    return api.requests.map(({ method }) => method);
+  };
+  try {
+    await indexVault(config);
+    const head = api.advanceHead(300);
+    api.diffPage = () =>
+      Array.from({ length: 300 }, (_, i) => ({
+        diffid: head - 299 + i,
+        event: i % 2 ? "modifyfolder" : "createfile",
+        time,
+        metadata: {
+          ismine: true,
+          isshared: false,
+          isfolder: i % 2 === 1,
+          folderid: 9000 + i,
+          fileid: 9000 + i,
+          parentfolderid: 8000,
+          name: "far.bin",
+          size: 2 ** 33,
+          modified: time,
+          hash: "1",
+        },
+      }));
+    // Head, two pages, one folder tree and the final head.
+    expect(await methods()).toEqual([
+      "/diff",
+      "/diff",
+      "/diff",
+      "/listfolder",
+      "/diff",
+    ]);
+    expect(await methods()).toEqual(["/diff"]);
+
+    const folderid = JSON.parse((await make().source.observe())[0]!.version)[4];
+    api.files.delete("Notes/Apple.md");
+    api.diffPage = (diffid) => [
+      {
+        diffid,
+        event: "modifyfolder",
+        time,
+        metadata: { isfolder: true, folderid, parentfolderid: 8000 },
+      },
+    ];
+    expect((await methods()).filter((m) => m === "/listfolder").length).toBe(3);
+    const store = await IndexStore.open(getIndexPath(config));
+    expect(store.getManifest()!.noteCount).toBe(0);
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+it("checks a pinned folder path when outside folders change (#138)", async () => {
+  const api = new SyntheticPCloud();
+  api.set("Home/Vault/Notes/Apple.md", "# Apple");
+  const options = {
+    vaultId: "synthetic-vault",
+    region: "eu" as const,
+    folderPath: "/Home/Vault",
+    accessToken: "synthetic-secret",
+    includes: ["Notes"],
+    fetch: api.fetch,
+  };
+  const { folderId } = await new PCloudSource(options).checkConnection();
+  const pinned = new PCloudSource({ ...options, folderId });
+  // The recursive response omits the path, so the pin is checked separately.
+  api.requests.length = 0;
+  expect([...(await pinned.readFolderTree()).values()]).toEqual(["", "Notes"]);
+  expect(api.requests).toHaveLength(2);
+  await expect(pinned.readDiffHead()).resolves.toEqual(expect.any(String));
+  // Renaming a parent is an outside folder event, but breaks the pinned path.
+  api.moveFolder("Home", "Renamed");
+  await expect(pinned.readFolderTree()).rejects.toBeInstanceOf(SourceError);
+  await expect(pinned.readDiffHead()).rejects.toMatchObject({
+    code: "SOURCE_NOT_FOUND",
+  });
+  const byId = new PCloudSource({
+    ...options,
+    folderPath: undefined,
+    folderId,
+  });
+  expect([...(await byId.readFolderTree()).values()]).toEqual(["", "Notes"]);
 });
 it("persists pCloud permission backoff across scheduled SQLite opens and bypasses it manually", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });

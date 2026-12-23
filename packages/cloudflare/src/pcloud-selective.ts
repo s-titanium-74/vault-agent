@@ -1,12 +1,14 @@
 import {
+  classifyPCloudDiff,
   isPCloudDiffCursor,
   pcloudDiffBatchReady,
+  pcloudDiffFileIds,
   pcloudEventParent,
   PCLOUD_READ_BATCH_SIZE,
-  planPCloudDiffEvents,
   SourceError,
   type IndexManifest,
   type PCloudDiffChange,
+  type PCloudIndexedFolders,
 } from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
 import { mutationEpoch } from "./mutation-state.js";
@@ -98,42 +100,60 @@ async function batchReady(
   return false;
 }
 
-async function publishedEvidence(
-  env: Env,
-  store: string,
-  ids: readonly string[],
-  parentIds: readonly string[],
-) {
+const publishedNote =
+  "s.revision=o.revision AND s.path=o.path AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version";
+const versionField = (index: 0 | 4) =>
+  `CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[${index}]') END`;
+
+/** Look up any number of identities with one statement and indexed reads. */
+async function publishedFiles(env: Env, store: string, ids: readonly string[]) {
   const published = new Map<string, { path: string; version: string }>();
-  const parents = new Map<string, string>();
-  const observations = await env.DB.batch<{ path: string; version: string }>([
-    ...ids.map((fileId) =>
-      env.DB.prepare(
-        `SELECT o.path,o.object_version AS version FROM source_observations o
-         JOIN sources s ON s.revision=o.revision AND s.path=o.path
-         WHERE o.revision=? AND CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[0]') END=?
-           AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version LIMIT 2`,
-      ).bind(store, fileId),
-    ),
-    ...parentIds.map((parentId) =>
-      env.DB.prepare(
-        `SELECT o.path,o.object_version AS version FROM source_observations o
-         JOIN sources s ON s.revision=o.revision AND s.path=o.path
-         WHERE o.revision=? AND CASE WHEN json_valid(o.object_version) THEN json_extract(o.object_version,'$[4]') END=?
-           AND s.kind='note' AND o.digest=s.digest AND o.etag=o.object_version LIMIT 1`,
-      ).bind(store, parentId),
-    ),
-  ]);
-  for (let i = 0; i < ids.length; i++) {
-    const matches = observations[i]!.results;
-    if (matches.length > 1) return null;
-    if (matches[0]) published.set(ids[i]!, matches[0]);
+  if (!ids.length) return published;
+  const { results } = await env.DB.prepare(
+    `SELECT e.value AS id,o.path,o.object_version AS version FROM json_each(?) e
+     CROSS JOIN source_observations o JOIN sources s ON ${publishedNote}
+     WHERE o.revision=? AND ${versionField(0)}=e.value`,
+  )
+    .bind(JSON.stringify(ids), store)
+    .all<{ id: string; path: string; version: string }>();
+  for (const { id, path, version } of results) {
+    if (published.has(id)) return null;
+    published.set(id, { path, version });
   }
-  for (let i = 0; i < parentIds.length; i++) {
-    const match = observations[ids.length + i]!.results[0];
-    if (match) parents.set(parentIds[i]!, pcloudEventParent(match.path));
-  }
-  return { published, parents };
+  return published;
+}
+
+function publishedFolders(env: Env, store: string): PCloudIndexedFolders {
+  const folders = (rows: { id: string; path: string | null }[]) =>
+    new Map(
+      rows.flatMap(({ id, path }) =>
+        path === null ? [] : [[id, pcloudEventParent(path)] as const],
+      ),
+    );
+  return {
+    async find(ids) {
+      if (!ids.length) return new Map();
+      const { results } = await env.DB.prepare(
+        `SELECT e.value AS id,(
+           SELECT o.path FROM source_observations o JOIN sources s ON ${publishedNote}
+           WHERE o.revision=? AND ${versionField(4)}=e.value LIMIT 1
+         ) AS path FROM json_each(?) e`,
+      )
+        .bind(store, JSON.stringify(ids))
+        .all<{ id: string; path: string | null }>();
+      return folders(results);
+    },
+    async all() {
+      const { results } = await env.DB.prepare(
+        `SELECT ${versionField(4)} AS id,min(o.path) AS path
+         FROM source_observations o JOIN sources s ON ${publishedNote}
+         WHERE o.revision=? GROUP BY 1`,
+      )
+        .bind(store)
+        .all<{ id: string; path: string }>();
+      return folders(results);
+    },
+  };
 }
 
 export async function planSelectivePCloudDiff(
@@ -176,26 +196,20 @@ export async function planSelectivePCloudDiff(
       nextHead,
       signal,
     );
-    const ids = [...new Set(events.map((item) => item.fileId))];
-    const parentIds = [...new Set(events.map((item) => item.parentId))].filter(
-      (id) => id !== env.PCLOUD_FOLDER_ID && id !== "0",
+    const published = await publishedFiles(
+      env,
+      fence.store,
+      pcloudDiffFileIds(events),
     );
-    const evidence = await publishedEvidence(env, fence.store, ids, parentIds);
-    if (!evidence) return leave("VERSION_MISMATCH");
-    const unknownParents = new Set(
-      parentIds.filter((id) => !evidence.parents.has(id)),
-    );
-    for (const [id, path] of await source.readDiffParentPaths(
-      unknownParents,
-      signal,
-    ))
-      evidence.parents.set(id, path);
-    const changes = planPCloudDiffEvents(
+    if (!published) return leave("VERSION_MISMATCH");
+    const changes = await classifyPCloudDiff(
+      source,
       events,
-      evidence.published,
-      evidence.parents,
+      published,
+      publishedFolders(env, fence.store),
       env.PCLOUD_FOLDER_ID!,
       settings.allowed,
+      signal,
     );
     if (!changes) return leave("EVENTS_UNSUPPORTED");
     if (changes.length > PCLOUD_DELTA_MAX_FILES)
@@ -212,6 +226,7 @@ export async function planSelectivePCloudDiff(
         policy,
         deadline,
         signal,
+        true,
       );
       if (reason) return { kind: "fallback", reason };
       return (await advanceOutsideCursor(env, fence, advance, mutation))
@@ -242,8 +257,12 @@ async function confirmHead(
   policy: string,
   deadline: number,
   signal: AbortSignal,
+  allowNewer = false,
 ) {
-  if ((await pcloudSource(env).readDiffHead(signal)) !== head)
+  // Skipped outside events stay valid: a newer head only adds later events,
+  // and any of those that affect the vault are read by the next check.
+  const current = await pcloudSource(env).readDiffHead(signal);
+  if (allowNewer ? BigInt(current) < BigInt(head) : current !== head)
     return fallback("SOURCE_CHANGED");
   if (Date.now() >= deadline) return fallback("DEADLINE");
   if (!freshPCloudDiffBaseline(baseline)) return fallback("BASELINE_EXPIRED");

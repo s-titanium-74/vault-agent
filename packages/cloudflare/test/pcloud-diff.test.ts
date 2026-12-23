@@ -188,17 +188,35 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
   expect(await source.readDiffEvents("25", "30")).toEqual([
     { action: "delete", fileId: "12", parentId: "5", name: "Note.md" },
   ]);
+  // Usable only to place the event, never as an eligible note change.
+  for (const metadata of [
+    { deletedfileid: 13 },
+    { isshared: true },
+    { encrypted: true },
+    { name: "a/b" },
+    { size: 3 * 1024 * 1024 },
+  ]) {
+    fetch.mockResolvedValueOnce(
+      Response.json({
+        result: 0,
+        diffid: 30,
+        entries: [{ ...event, metadata: { ...event.metadata, ...metadata } }],
+      }),
+    );
+    expect(await source.readDiffEvents("25", "30")).toMatchObject([
+      { action: "unsupported", fileId: "12", parentId: "5" },
+    ]);
+  }
+  // Events after the sampled head are left for the next check.
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      result: 0,
+      diffid: 31,
+      entries: [event, { ...event, diffid: 31 }],
+    }),
+  );
+  expect(await source.readDiffEvents("25", "30")).toHaveLength(1);
   for (const payload of [
-    {
-      diffid: 30,
-      entries: [
-        { ...event, metadata: { ...event.metadata, deletedfileid: 13 } },
-      ],
-    },
-    {
-      diffid: 30,
-      entries: [{ ...event, metadata: { ...event.metadata, isshared: true } }],
-    },
     { diffid: 30, entries: [{ ...event, diffid: 29 }] },
     { diffid: 30, entries: [event], has_more: true },
     { diffid: 30, entries: [{ ...event, diffid: 29 }] },

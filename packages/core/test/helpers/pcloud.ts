@@ -34,6 +34,13 @@ export class SyntheticPCloud {
     this.set(path, "");
     this.files.get(path)!.bytes = bytes;
   }
+  /** Advance the account head as if unrelated changes had occurred. */
+  advanceHead(count: number) {
+    return (this.diffHead += count);
+  }
+  addFolder(path: string) {
+    this.emptyFolders.add(path);
+  }
   moveFolder(from: string, to: string) {
     for (const [path, value] of this.files) {
       if (!path.startsWith(from + "/")) continue;
@@ -77,12 +84,21 @@ export class SyntheticPCloud {
     if (url.pathname === "/diff") {
       if (this.diffError !== null)
         return Response.json({ result: this.diffError });
-      if (params.has("diffid") && this.diffPage)
+      if (params.has("diffid") && this.diffPage) {
+        const all = this.diffPage(this.diffHead) as { diffid: number }[];
+        const rest = all.filter(
+          ({ diffid }) => diffid > Number(params.get("diffid")),
+        );
+        const entries = rest.slice(0, Number(params.get("limit")));
         return Response.json({
           result: 0,
-          diffid: this.diffHead,
-          entries: this.diffPage(this.diffHead),
+          diffid:
+            entries.length < rest.length
+              ? entries.at(-1)!.diffid
+              : this.diffHead,
+          entries,
         });
+      }
       if (
         params.get("last") !== "0" ||
         params.has("block") ||
@@ -117,7 +133,8 @@ export class SyntheticPCloud {
         hosts: [this.downloadHost],
         path: `/${params.get("fileid")}`,
       });
-    if (params.has("nofiles"))
+    const foldersOnly = params.has("nofiles");
+    if (foldersOnly && url.pathname !== "/listfolder")
       throw new Error("nofiles is a presence flag and would hide all notes");
     if (url.pathname === "/deletefile") {
       const entry = [...this.files].find(
@@ -176,7 +193,10 @@ export class SyntheticPCloud {
             parentfolderid: folderId(prefix),
           })),
         ...[...this.files]
-          .filter(([p]) => p.split("/").slice(0, -1).join("/") === prefix)
+          .filter(
+            ([p]) =>
+              !foldersOnly && p.split("/").slice(0, -1).join("/") === prefix,
+          )
           .map(([p, f]) => ({
             isfolder: false,
             ismine: true,
