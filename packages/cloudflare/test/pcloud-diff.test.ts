@@ -216,11 +216,31 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
     }),
   );
   expect(await source.readDiffEvents("25", "30")).toHaveLength(1);
+  // The event at the sampled head may be left out (#143).
+  for (const [diffid, ids] of [
+    [30, [29]],
+    [31, [29]],
+    [31, [29, 31]],
+    [30, []],
+    [31, []],
+  ] as const) {
+    const entries = ids.map((diffid) => ({ ...event, diffid }));
+    fetch.mockResolvedValueOnce(Response.json({ result: 0, diffid, entries }));
+    expect(await source.readDiffEvents("25", "30")).toHaveLength(
+      ids.filter((id) => id <= 30).length,
+    );
+  }
   for (const payload of [
-    { diffid: 30, entries: [{ ...event, diffid: 29 }] },
+    { diffid: 29, entries: [{ ...event, diffid: 29 }] },
+    { diffid: 29, entries: [] },
+    { diffid: 29, entries: [event] },
+    { diffid: 30, entries: [{ ...event, diffid: 31 }] },
+    { entries: [] },
+    { diffid: 30 },
     { diffid: 30, entries: [event], has_more: true },
-    { diffid: 30, entries: [{ ...event, diffid: 29 }] },
+    { diffid: 30, entries: [], truncated: true },
     { diffid: 30, entries: [event, event] },
+    { diffid: 30, entries: [{ ...event, diffid: 25 }] },
   ]) {
     fetch.mockResolvedValueOnce(Response.json({ result: 0, ...payload }));
     await expect(source.readDiffEvents("25", "30")).rejects.toMatchObject({

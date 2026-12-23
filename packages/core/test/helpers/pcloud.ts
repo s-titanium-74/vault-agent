@@ -15,6 +15,8 @@ export class SyntheticPCloud {
   diffError: number | null = null;
   restrictedFolder?: string;
   diffPage?: (head: number) => unknown[];
+  /** IDs of events that cancel each other, which the change list leaves out. */
+  readonly cancelledDiffs = new Set<number>();
   downloadHost = "c1.pcloud.com";
   onDownload?: () => void;
   private serial = 10;
@@ -87,15 +89,16 @@ export class SyntheticPCloud {
       if (params.has("diffid") && this.diffPage) {
         const all = this.diffPage(this.diffHead) as { diffid: number }[];
         const rest = all.filter(
-          ({ diffid }) => diffid > Number(params.get("diffid")),
+          ({ diffid }) =>
+            diffid > Number(params.get("diffid")) &&
+            !this.cancelledDiffs.has(diffid),
         );
-        const entries = rest.slice(0, Number(params.get("limit")));
+        const limit = Number(params.get("limit"));
+        const entries = rest.slice(0, limit);
         return Response.json({
           result: 0,
           diffid:
-            entries.length < rest.length
-              ? entries.at(-1)!.diffid
-              : this.diffHead,
+            entries.length === limit ? entries.at(-1)!.diffid : this.diffHead,
           entries,
         });
       }

@@ -232,6 +232,36 @@ it("ignores outside folders and files locally but scans when a vault folder leav
     ]);
     expect(await methods()).toEqual(["/diff"]);
 
+    // Cancelled events are left out, including the one at the head (#143).
+    const listed = api.diffPage();
+    const cursor = async () => {
+      const store = await IndexStore.open(getIndexPath(config));
+      try {
+        return store
+          .getDb()
+          .prepare("SELECT cursor FROM pcloud_diff_baseline")
+          .pluck()
+          .get();
+      } finally {
+        store.close();
+      }
+    };
+    for (const [count, expected] of [
+      [0, ["/diff", "/diff", "/diff"]],
+      [1, ["/diff", "/diff", "/listfolder", "/diff"]],
+      [200, ["/diff", "/diff", "/diff", "/listfolder", "/diff"]],
+    ] as const) {
+      const next = api.advanceHead(count + 1);
+      api.cancelledDiffs.add(next);
+      api.diffPage = () =>
+        listed.slice(0, count + 1).map((event, i) => ({
+          ...(event as object),
+          diffid: next - count + i,
+        }));
+      expect(await methods()).toEqual(expected);
+      expect(await cursor()).toBe(String(next));
+    }
+
     const folderid = JSON.parse((await make().source.observe())[0]!.version)[4];
     api.files.delete("Notes/Apple.md");
     api.diffPage = (diffid) => [
