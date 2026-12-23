@@ -901,6 +901,13 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
       ...expected,
     });
   }
+  const attempts = (value: number) =>
+    db
+      .prepare(
+        "INSERT INTO pcloud_diff_retry SELECT 1,scope,'temporary_failure',?,0 FROM pcloud_diff_baseline WHERE true ON CONFLICT(id) DO UPDATE SET attempts=excluded.attempts,retry_at=0",
+      )
+      .bind(value)
+      .run();
   for (const [result, code] of [
     [2096, "DIFF_PERMISSION_DENIED"],
     [4000, "DIFF_RATE_LIMITED"],
@@ -908,13 +915,103 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
     [9999, "DIFF_INVALID"],
   ] as const) {
     api.diffError = result;
+    if (result !== 2096) await attempts(2);
     expect(await reason()).toMatchObject({ code });
     await db.prepare("UPDATE pcloud_diff_retry SET retry_at=0").run();
-    expect(await reason()).toMatchObject({ code: "DIFF_RETRY" });
+    // A temporary failure is read again. A permission failure is not.
+    expect(await reason()).toMatchObject({
+      code: result === 2096 ? "DIFF_RETRY" : code,
+    });
     api.diffError = null;
     await rebuild();
   }
   const text = JSON.stringify(logged);
   for (const value of [secret, "98765432", "synthetic-token"])
     expect(text).not.toContain(value);
+}, 120000);
+
+it("does not scan for short cursor outages while the cursor is unchanged (#137)", async () => {
+  await rebuild();
+  const job = () =>
+    db.prepare("SELECT job FROM ingestion_state").first<string>("job");
+  const retry = () =>
+    db
+      .prepare("SELECT reason,attempts,retry_at FROM pcloud_diff_retry")
+      .first<{ reason: string; attempts: number; retry_at: number }>();
+  const elapse = () =>
+    db.prepare("UPDATE pcloud_diff_retry SET retry_at=0").run();
+  const detect = async () => {
+    api.requests.length = 0;
+    const log = (await tick()).logs.at(-1)!;
+    return {
+      log,
+      rows: log.writes!.detection,
+      scanned: api.requests.some(({ method }) => method === "/listfolder"),
+    };
+  };
+  const before = { job: await job(), cursor: await cursor() };
+  api.diffError = 5000;
+  for (const attempt of [1, 2]) {
+    const failed = await detect();
+    expect(failed).toMatchObject({
+      scanned: false,
+      rows: { source: "measured", rows: 1 },
+      log: {
+        sync: { reason: "diff_unavailable", result: "deferred" },
+        pcloudDeferral: { code: "DIFF_PROVIDER_ERROR" },
+      },
+    });
+    expect(failed.log.pcloudTransitions).toBeUndefined();
+    expect((await retry())!.attempts).toBe(attempt);
+    // Waiting neither calls the provider nor writes.
+    const waiting = await detect();
+    expect(waiting.rows).toEqual({ source: "measured", rows: 0 });
+    expect(waiting.log.pcloudDeferral).toBeUndefined();
+    expect(api.requests).toHaveLength(0);
+    expect(waiting.log.verification!.nextDueAt).toMatchObject({
+      time: expect.any(Number),
+    });
+    await elapse();
+  }
+  api.diffError = null;
+  expect(await detect()).toMatchObject({
+    scanned: false,
+    rows: { source: "measured", rows: 1 },
+    log: { sync: { reason: "no_changes", result: "unchanged" } },
+  });
+  expect(await retry()).toBeNull();
+  expect({ job: await job(), cursor: await cursor() }).toEqual(before);
+
+  // An advanced cursor uses the change page after an outage.
+  api.diffError = 5000;
+  await detect();
+  await elapse();
+  api.diffError = null;
+  await change([["Notes/Small3.md", "# Small 3\n\nA late tangerine.\n"]]);
+  expect(await publish("after outage")).toMatchObject({
+    path: "incremental",
+    transitions: [],
+  });
+  expect(await retry()).toBeNull();
+
+  // Persistent failure scans once. The kept cursor then avoids another scan.
+  api.diffError = 5000;
+  for (let n = 0; n < 2; n++) {
+    await detect();
+    await elapse();
+  }
+  await db.prepare("UPDATE ingestion_state SET full_verified_at=0").run();
+  expect((await publish("persistent")).transitions[0]).toMatchObject({
+    code: "DIFF_PROVIDER_ERROR",
+  });
+  expect(await verifiedAt()).toBeGreaterThan(0);
+  expect((await retry())!.attempts).toBe(3);
+  await elapse();
+  api.diffError = null;
+  expect(await detect()).toMatchObject({
+    scanned: false,
+    log: { sync: { result: "unchanged" } },
+  });
+  expect(await retry()).toBeNull();
+  await expectRebuildParity();
 }, 120000);

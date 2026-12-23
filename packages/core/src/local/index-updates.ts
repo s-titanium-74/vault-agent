@@ -62,6 +62,17 @@ export interface LocalIndexUpdateOptions {
   publishStagedIndex?: () => void;
   pcloudPoll?: boolean;
 }
+function savePCloudDiffRetry(
+  db: ReturnType<IndexStore["getDb"]>,
+  failure: PCloudDiffFailure,
+) {
+  const retry = schedulePCloudDiffRetry(failure);
+  db.prepare(
+    `INSERT INTO pcloud_diff_retry(id,scope,reason,attempts,retry_at) VALUES(1,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,reason=excluded.reason,attempts=excluded.attempts,retry_at=excluded.retry_at`,
+  ).run(retry.scope, retry.reason, retry.attempts, retry.retry_at);
+}
+
 async function advanceOutsidePCloudCursor(
   store: IndexStore,
   remote: PCloudSource,
@@ -151,6 +162,7 @@ export async function updateLocalIndex(
   const remote = config.vault.pcloud ? pcloudSource(config) : null;
   let diffBaseline: PCloudDiffBaseline | null = null;
   let diffFailure: PCloudDiffFailure | null = null;
+  let embeddingsIncomplete = false;
   if (remote && config.vault.pcloud?.diff_enabled !== false) {
     const db = store.getDb();
     const scope = (sequence: number) =>
@@ -171,7 +183,7 @@ export async function updateLocalIndex(
       );
     const readHead = (signal?: AbortSignal) => remote.readDiffHead(signal);
     const captureScope = await scope(sourceSequence);
-    const retry = db
+    let retry = db
       .prepare(
         "SELECT scope,reason,attempts,retry_at FROM pcloud_diff_retry WHERE id=1",
       )
@@ -195,6 +207,12 @@ export async function updateLocalIndex(
         deadline,
         retry,
       );
+      if (probe.failure && probe.result === "deferred")
+        savePCloudDiffRetry(db, probe.failure);
+      if (probe.recovered) {
+        db.prepare("DELETE FROM pcloud_diff_retry WHERE id=1").run();
+        retry = undefined;
+      }
       if (
         probe.result !== "changed" ||
         (previous &&
@@ -475,6 +493,7 @@ export async function updateLocalIndex(
     const unavailable = !store.isVecAvailable();
     if (unavailable || endpointError) {
       diffBaseline = null;
+      embeddingsIncomplete = true;
       const code = unavailable
         ? "EMBEDDING_UNAVAILABLE"
         : model
@@ -584,6 +603,7 @@ export async function updateLocalIndex(
             "Embedding preparation failed; the previous index was preserved.",
           );
         diffBaseline = null;
+        embeddingsIncomplete = true;
         dimension ??= store.getEmbeddingDimension();
         warnings.push({
           code: publicIndexErrorCode(error, "EMBEDDING_FAILED"),
@@ -646,7 +666,6 @@ export async function updateLocalIndex(
       }
       if (remoteObserved) {
         const db = store.getDb();
-        const diffRetry = diffFailure && schedulePCloudDiffRetry(diffFailure);
         if (diffBaseline)
           db.prepare(
             `INSERT INTO pcloud_diff_baseline(id,cursor,scope,captured_at) VALUES(1,?,?,?)
@@ -656,18 +675,10 @@ export async function updateLocalIndex(
             diffBaseline.scope,
             diffBaseline.captured_at,
           );
-        else if (!diffRetry)
+        // A kept cursor could later skip the scan that completes embeddings.
+        else if (!diffFailure || embeddingsIncomplete)
           db.prepare("DELETE FROM pcloud_diff_baseline WHERE id=1").run();
-        if (diffRetry)
-          db.prepare(
-            `INSERT INTO pcloud_diff_retry(id,scope,reason,attempts,retry_at) VALUES(1,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,reason=excluded.reason,attempts=excluded.attempts,retry_at=excluded.retry_at`,
-          ).run(
-            diffRetry.scope,
-            diffRetry.reason,
-            diffRetry.attempts,
-            diffRetry.retry_at,
-          );
+        if (diffFailure) savePCloudDiffRetry(db, diffFailure);
         else db.prepare("DELETE FROM pcloud_diff_retry WHERE id=1").run();
         const verified = new Map<string, { noteId: string; digest: string }>();
         const forget = db.prepare(

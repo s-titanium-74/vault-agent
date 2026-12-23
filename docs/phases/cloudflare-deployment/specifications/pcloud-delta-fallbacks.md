@@ -68,7 +68,10 @@ A `scan` to `scan` item is a restarted observation.
 The cursor codes describe the read made by the detection step (#139). The job
 log does not repeat the original cause when a later retry is due. A pinned
 folder path is confirmed with the cursor, so a temporary failure there uses the
-same codes and a path that no longer matches uses `SOURCE_CHANGED`. Older jobs
+same codes and a path that no longer matches uses `SOURCE_CHANGED`. The first two
+temporary failures start no scan and create no transition
+([temporary failures](pcloud-diff.md#temporary-failures-137)). The `reconciliation` log of
+that tick reports their code as `pcloudDeferral` instead. Older jobs
 may still contain `DIFF_UNAVAILABLE` for any of these cases.
 
 `BASELINE_EXPIRED` is scheduled verification, not a failure. `DEADLINE` applies

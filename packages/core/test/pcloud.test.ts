@@ -229,6 +229,71 @@ it("persists pCloud permission backoff across scheduled SQLite opens and bypasse
     await rm(dir, { recursive: true, force: true });
   }
 });
+it("defers local scans during a short cursor outage and still completes embeddings (#137)", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { api } = make();
+  vi.stubGlobal("fetch", api.fetch);
+  const config = structuredClone(DEFAULT_CONFIG);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pcloud-outage-"));
+  config.index.dir = dir;
+  config.vault.pcloud = {
+    region: "eu",
+    folder_id: "1",
+    access_token: "synthetic-secret",
+    includes: ["Notes"],
+    poll_seconds: 300,
+  };
+  const poll = async () => {
+    vi.setSystemTime(Date.now() + 300_000);
+    api.requests.length = 0;
+    await indexVault(config, { pcloudPoll: true });
+    return api.requests.map(({ method }) => method);
+  };
+  const state = async () => {
+    const store = await IndexStore.open(getIndexPath(config));
+    try {
+      const get = (sql: string) => store.getDb().prepare(sql).get();
+      return {
+        baseline: get("SELECT cursor FROM pcloud_diff_baseline"),
+        retry: get("SELECT attempts FROM pcloud_diff_retry"),
+      };
+    } finally {
+      store.close();
+    }
+  };
+  try {
+    await indexVault(config);
+    const { baseline } = await state();
+    api.diffError = 5000;
+    expect(await poll()).toEqual(["/diff"]);
+    expect(await poll()).toEqual(["/diff"]);
+    expect(await state()).toEqual({ baseline, retry: { attempts: 2 } });
+    api.diffError = null;
+    expect(await poll()).toEqual(["/diff"]);
+    expect(await state()).toEqual({ baseline, retry: undefined });
+
+    api.diffError = 5000;
+    await poll();
+    await poll();
+    expect(await poll()).toContain("/listfolder");
+    expect(await state()).toEqual({ baseline, retry: { attempts: 3 } });
+    vi.setSystemTime(Date.now() + 15 * 60_000);
+    api.diffError = null;
+    expect(await poll()).toEqual(["/diff"]);
+    expect(await state()).toEqual({ baseline, retry: undefined });
+
+    // Incomplete embeddings must not be hidden behind the kept cursor.
+    config.embedding = { ...config.embedding, enabled: true, model: "" };
+    api.diffError = 5000;
+    await indexVault(config);
+    expect(await state()).toEqual({
+      baseline: undefined,
+      retry: { attempts: 2 },
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 it("preserves 64-bit observation hashes and verifies exact byte digests", async () => {
   const { api, source } = make();
   const [observed] = await source.observe();
