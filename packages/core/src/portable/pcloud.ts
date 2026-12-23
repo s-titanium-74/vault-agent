@@ -650,8 +650,10 @@ export class PCloudSource implements VaultSource {
       let previous = BigInt(after);
       const events: PCloudDiffEvent[] = [];
       for (let page = 0; page < PCLOUD_DIFF_MAX_PAGES; page++) {
-        const entries = await this.diffPage(String(previous), signal);
-        let reached = false;
+        const { entries, cursor: end } = await this.diffPage(
+          String(previous),
+          signal,
+        );
         for (const value of entries) {
           const entry = record(value);
           const cursor = id(entry.diffid);
@@ -660,11 +662,15 @@ export class PCloudSource implements VaultSource {
           previous = BigInt(cursor);
           // Later events belong to the next check.
           if (previous <= last) events.push(this.diffEvent(entry));
-          if (previous === last) reached = true;
         }
-        if (reached) return events;
-        if (previous > last || entries.length < PCLOUD_DIFF_PAGE_EVENTS)
-          throw unavailable();
+        if (end < previous) throw unavailable();
+        if (previous >= last) return events;
+        // pCloud omits events that cancel out, possibly the one at the head.
+        // Only a short page proves that nothing else is listed before its end.
+        if (entries.length < PCLOUD_DIFF_PAGE_EVENTS) {
+          if (end < last) throw unavailable();
+          return events;
+        }
       }
       throw new PCloudDiffPageError(
         "event_limit",
@@ -691,16 +697,16 @@ export class PCloudSource implements VaultSource {
       throw error;
     });
     const entries: unknown = data.entries;
+    const cursor = id(data.diffid);
     if (
       data.truncated ||
       data.has_more ||
       !Array.isArray(entries) ||
-      !entries.length ||
       entries.length > PCLOUD_DIFF_PAGE_EVENTS ||
-      id(data.diffid) !== id(record(entries.at(-1)).diffid)
+      !isPCloudDiffCursor(cursor)
     )
       throw unavailable();
-    return entries as unknown[];
+    return { entries: entries as unknown[], cursor: BigInt(cursor) };
   }
 
   /** Keep only the evidence needed to place an event and plan a note change. */

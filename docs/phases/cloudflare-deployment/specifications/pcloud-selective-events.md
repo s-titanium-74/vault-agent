@@ -1,4 +1,4 @@
-# Selective pCloud reconciliation (#100, #119, #138)
+# Selective pCloud reconciliation (#100, #119, #138, #143)
 
 A Cron probe can use a complete account diff page when the last full observation
 is fresh and matches the current vault, policy, credential and mutation epoch.
@@ -9,10 +9,25 @@ the active pCloud index has a complete FTS row lookup.
 ## Complete pages and batching
 
 Request the events after the stored cursor in pages, up to the sampled head.
-Require strictly increasing event IDs and an event at that head. Event IDs may
-have gaps. Events after the head are left for the next check. The feed covers
-the whole account, so reading it has its own bounds, applied before any event
-is classified (#138):
+Require strictly increasing event IDs. IDs may have gaps, because pCloud leaves
+out events that cancel each other, such as creating and deleting a folder. The
+event at the head may be left out too, so do not require it (#143).
+
+The list is complete through the sampled head when either condition holds:
+
+- A listed event has an ID at or above the head.
+- A page has fewer events than requested, possibly none, and its response
+  `diffid` is at or above the head.
+
+After a full page that does not reach the head, request the next page from the
+last listed event, not from the response `diffid`. Reject a short page whose
+`diffid` is below the head, any page whose `diffid` is below its last event,
+and responses marked as truncated.
+
+Events after the head are left for the next check, and the stored cursor never
+moves past the sampled head. An empty list advances the cursor in the same way
+as a page of exclusively skipped events. The feed covers the whole account, so
+reading it has its own bounds, applied before any event is classified (#138):
 
 | Bound                                 |      Limit |
 | ------------------------------------- | ---------: |

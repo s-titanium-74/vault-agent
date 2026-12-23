@@ -908,7 +908,6 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
       },
     ],
     [page(1, { fileid: "invalid" }), { code: "DIFF_INVALID" }],
-    [[], { code: "DIFF_INVALID" }],
   ];
   const logged: unknown[] = [];
   const reason = async () => {
@@ -1040,8 +1039,61 @@ it("does not scan for short cursor outages while the cursor is unchanged (#137)"
   await expectRebuildParity();
 }, 120000);
 
+it("advances past cancelled events without a complete scan (#143)", async () => {
+  await rebuild();
+  const outside = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      event: "modifyfile",
+      time: modified,
+      metadata: {
+        isfolder: false,
+        ismine: true,
+        isshared: false,
+        fileid: 730000 + i,
+        parentfolderid: 740000,
+        name: "outside.bin",
+        hash: "1",
+        size: 1,
+        modified,
+      },
+    }));
+  const active = await store();
+  // An empty list, a short page, a later page, and a full page before an empty one.
+  for (const [count, pages] of [
+    [1, 1],
+    [3, 1],
+    [250, 2],
+    [201, 2],
+  ] as const) {
+    feed(outside(count));
+    const head = api.advanceHead(0);
+    api.cancelledDiffs.add(head);
+    api.requests.length = 0;
+    expect((await tick()).logs.at(-1)).toMatchObject({
+      sync: { reason: "outside_scope", result: "unchanged" },
+    });
+    expect(
+      api.requests.filter(({ params }) => params.has("diffid")),
+    ).toHaveLength(pages);
+    expect(await cursor()).toBe(String(head));
+    expect(await store()).toBe(active);
+  }
+  // A note change listed before the omitted head is still published.
+  await change([["Notes/Small3.md", "# Small 3\n\nAn edited quince.\n"]]);
+  const head = api.advanceHead(1);
+  api.cancelledDiffs.add(head);
+  expect(await publish("cancelled head")).toMatchObject({
+    path: "incremental",
+    transitions: [],
+  });
+  expect(await cursor()).toBe(String(head));
+  await expectRebuildParity();
+}, 120000);
+
 it("ignores outside changes of any number, size or type (#138)", async () => {
   await rebuild();
+  // Pending index cleanup would add queries to the measured ticks.
+  await cleanup();
   const folderid = await notesFolder();
   const event = (event: string, overrides: object = {}) => ({
     event,
