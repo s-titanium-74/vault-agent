@@ -1,7 +1,7 @@
 # Selective pCloud batch budget (#125, #129, #133)
 
-Workers admit up to eight distinct changed Markdown paths from a complete
-diff page after repeated events for the same file identity have been
+Workers admit up to eight distinct changed Markdown paths from the complete
+diff events after repeated events for the same file identity have been
 collapsed. A ninth changed path selects complete reconciliation. The same
 path count applies to deltas prepared after a complete scan.
 

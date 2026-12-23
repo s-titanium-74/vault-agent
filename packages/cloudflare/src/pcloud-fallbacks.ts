@@ -32,6 +32,7 @@ const codes = [
   "DIFF_INVALID",
   "DIFF_EVENT_LIMIT",
   "DIFF_RESPONSE_LIMIT",
+  "DIFF_FOLDER_LIMIT",
   "EVENTS_UNSUPPORTED",
   "SOURCE_CHANGED",
   "DEADLINE",
@@ -94,6 +95,7 @@ export const causeFallback = (cause: PCloudDiffFailureCause) =>
 const pageCodes = {
   event_limit: "DIFF_EVENT_LIMIT",
   response_limit: "DIFF_RESPONSE_LIMIT",
+  folder_limit: "DIFF_FOLDER_LIMIT",
   unsupported: "EVENTS_UNSUPPORTED",
 } as const;
 /** Describe a failed provider read or an unusable change page. */

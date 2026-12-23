@@ -79,14 +79,19 @@ export interface PCloudDiffModification {
   version: string;
 }
 
-export type PCloudDiffEvent = {
-  fileId: string;
-  parentId: string;
-  name: string;
-} & (
-  | { action: "delete" }
-  | (PCloudDiffModification & { action: "create" | "modify" })
-);
+export type PCloudDiffEvent =
+  | { action: "folder"; folderId: string; parentId: string }
+  /** Usable only as evidence of a change outside the source scope. */
+  | {
+      action: "unsupported";
+      fileId: string;
+      parentId: string;
+      name?: string;
+      replacedId?: string;
+      size?: number;
+    }
+  | { action: "delete"; fileId: string; parentId: string; name: string }
+  | (PCloudDiffModification & { action: "create" | "modify" });
 
 export type PCloudDiffChange =
   | { path: string; parentId: string; removedId: string; current?: undefined }
@@ -102,26 +107,78 @@ export function pcloudEventParent(path: string) {
   return path.slice(0, Math.max(0, path.lastIndexOf("/")));
 }
 
-/** Validate every event before reducing a complete page to its final changes. */
+/** File identities whose published state decides how a page is handled. */
+export function pcloudDiffFileIds(events: readonly PCloudDiffEvent[]) {
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (event.action === "folder") continue;
+    ids.add(event.fileId);
+    if (event.action === "unsupported" && event.replacedId)
+      ids.add(event.replacedId);
+  }
+  return [...ids];
+}
+
+/**
+ * Validate every event before reducing a complete page to its final changes.
+ * `outside` holds folder IDs that a complete vault folder tree does not contain.
+ */
 export function planPCloudDiffEvents(
   events: readonly PCloudDiffEvent[],
   published: ReadonlyMap<string, { path: string; version: string }>,
   parents: ReadonlyMap<string, string>,
+  outside: ReadonlySet<string>,
   rootId: string,
   allowed: (path: string) => boolean,
 ): PCloudDiffChange[] | null {
-  const locations = new Map<string, { parentId: string; name: string }>();
+  const isOutside = (id: string) =>
+    rootId !== "0" && (id === "0" || outside.has(id));
+  const locations = new Map<string, { parentId: string; name?: string }>();
+  const outsideFiles = new Set<string>();
   const changes = new Map<string, PCloudDiffChange>();
   for (const event of events) {
+    if (event.action === "folder") {
+      if (!isOutside(event.folderId) || !isOutside(event.parentId)) return null;
+      continue;
+    }
     const { fileId, parentId, name, action } = event;
+    const old = published.get(fileId);
+    if (
+      action === "unsupported" &&
+      event.replacedId &&
+      published.has(event.replacedId)
+    )
+      return null;
+    if (!old && isOutside(parentId)) {
+      // A file that was inside earlier in the page has left the vault.
+      if (locations.has(fileId)) return null;
+      outsideFiles.add(fileId);
+      continue;
+    }
     const earlier = locations.get(fileId);
-    if (earlier && (earlier.parentId !== parentId || earlier.name !== name))
+    if (
+      outsideFiles.has(fileId) ||
+      (earlier && (earlier.parentId !== parentId || earlier.name !== name))
+    )
       return null;
     locations.set(fileId, event);
-    const old = published.get(fileId);
-    if (!old && rootId !== "0" && parentId === "0") continue;
     const parent = parentId === rootId ? "" : parents.get(parentId);
     if (!old && parent === undefined) return null;
+    if (action === "unsupported") {
+      if (
+        !old &&
+        name !== undefined &&
+        !allowed(parent ? parent + "/" + name : name)
+      )
+        continue;
+      if (event.size !== undefined && event.size > PCLOUD_MAX_NOTE_BYTES)
+        throw new PCloudDiffPageError(
+          "unsupported",
+          event.size,
+          PCLOUD_MAX_NOTE_BYTES,
+        );
+      return null;
+    }
     const path = old?.path ?? (parent ? parent + "/" + name : name);
     if (old) {
       let marker: unknown;
@@ -174,13 +231,19 @@ export function planPCloudDiffEvents(
 type Metadata = Record<string, unknown>;
 export const PCLOUD_MAX_NOTE_BYTES = 2 * 1024 * 1024;
 export const PCLOUD_READ_BATCH_SIZE = 4;
-const PCLOUD_DIFF_LIMIT = 16;
-const PCLOUD_DIFF_RESPONSE_BYTES = 16 * 1024;
+const PCLOUD_DIFF_HEAD_BYTES = 16 * 1024;
+/** Bounds for reading the account feed, before any event is classified. */
+const PCLOUD_DIFF_PAGE_EVENTS = 200;
+const PCLOUD_DIFF_MAX_PAGES = 5;
+const PCLOUD_DIFF_PAGE_BYTES = 512 * 1024;
+const PCLOUD_LIST_BYTES = 4 * 1024 * 1024;
+const PCLOUD_MAX_TREE_FOLDERS = 10000;
 const unavailable = () => new SourceError("SOURCE_UNAVAILABLE");
 /** A readable change page that cannot be used, with content-free evidence. */
 export class PCloudDiffPageError extends SourceError {
   constructor(
-    readonly reason: "event_limit" | "response_limit" | "unsupported",
+    readonly reason:
+      "event_limit" | "response_limit" | "folder_limit" | "unsupported",
     readonly observed?: number,
     readonly limit?: number,
   ) {
@@ -356,7 +419,11 @@ export class PCloudSource implements VaultSource {
       new TextDecoder("utf-8", { fatal: true }).decode(
         await bounded(
           response,
-          method === "diff" ? PCLOUD_DIFF_RESPONSE_BYTES : 4 * 1024 * 1024,
+          method !== "diff"
+            ? PCLOUD_LIST_BYTES
+            : "diffid" in params
+              ? PCLOUD_DIFF_PAGE_BYTES
+              : PCLOUD_DIFF_HEAD_BYTES,
           reportTemporaryErrors,
         ),
       ),
@@ -569,7 +636,7 @@ export class PCloudSource implements VaultSource {
     });
   }
 
-  /** Accept a single complete page of owned file events through a sampled head. */
+  /** Read every event after a cursor through a sampled head, within bounds. */
   async readDiffEvents(after: string, head: string, signal?: AbortSignal) {
     return this.operation(signal, async (signal) => {
       if (
@@ -579,139 +646,178 @@ export class PCloudSource implements VaultSource {
         BigInt(after) >= BigInt(head)
       )
         throw unavailable();
+      const last = BigInt(head);
+      let previous = BigInt(after);
+      const events: PCloudDiffEvent[] = [];
+      for (let page = 0; page < PCLOUD_DIFF_MAX_PAGES; page++) {
+        const entries = await this.diffPage(String(previous), signal);
+        let reached = false;
+        for (const value of entries) {
+          const entry = record(value);
+          const cursor = id(entry.diffid);
+          if (!isPCloudDiffCursor(cursor) || BigInt(cursor) <= previous)
+            throw unavailable();
+          previous = BigInt(cursor);
+          // Later events belong to the next check.
+          if (previous <= last) events.push(this.diffEvent(entry));
+          if (previous === last) reached = true;
+        }
+        if (reached) return events;
+        if (previous > last || entries.length < PCLOUD_DIFF_PAGE_EVENTS)
+          throw unavailable();
+      }
+      throw new PCloudDiffPageError(
+        "event_limit",
+        events.length + 1,
+        PCLOUD_DIFF_MAX_PAGES * PCLOUD_DIFF_PAGE_EVENTS,
+      );
+    });
+  }
+
+  private async diffPage(after: string, signal: AbortSignal) {
+    const data = await this.call(
+      "diff",
+      { diffid: after, limit: String(PCLOUD_DIFF_PAGE_EVENTS) },
+      signal,
+      undefined,
+      true,
+    ).catch((error: unknown) => {
+      if (error instanceof SourceError && error.code === "SOURCE_TOO_LARGE")
+        throw new PCloudDiffPageError(
+          "response_limit",
+          PCLOUD_DIFF_PAGE_BYTES + 1,
+          PCLOUD_DIFF_PAGE_BYTES,
+        );
+      throw error;
+    });
+    const entries: unknown = data.entries;
+    if (
+      data.truncated ||
+      data.has_more ||
+      !Array.isArray(entries) ||
+      !entries.length ||
+      entries.length > PCLOUD_DIFF_PAGE_EVENTS ||
+      id(data.diffid) !== id(record(entries.at(-1)).diffid)
+    )
+      throw unavailable();
+    return entries as unknown[];
+  }
+
+  /** Keep only the evidence needed to place an event and plan a note change. */
+  private diffEvent(entry: Metadata): PCloudDiffEvent {
+    if (
+      typeof entry.event !== "string" ||
+      !Number.isFinite(Date.parse(String(entry.time)))
+    )
+      throw unavailable();
+    const match = /^(create|modify|delete)(file|folder)$/.exec(entry.event);
+    if (!match) throw new PCloudDiffPageError("unsupported");
+    const item = record(entry.metadata);
+    if (item.isfolder !== (match[2] === "folder"))
+      throw new PCloudDiffPageError("unsupported");
+    const parentId = id(item.parentfolderid);
+    if (item.isfolder)
+      return { action: "folder", folderId: id(item.folderid), parentId };
+    const fileId = id(item.fileid);
+    const replacedId = Object.hasOwn(item, "deletedfileid")
+      ? id(item.deletedfileid)
+      : undefined;
+    let name: string | undefined;
+    try {
+      if (typeof item.name === "string" && !item.name.includes("/"))
+        name = canonicalSourcePath(item.name);
+    } catch {
+      // The name matters only when the file is inside the vault.
+    }
+    if (
+      name === undefined ||
+      replacedId !== undefined ||
+      !ownedUnshared(item) ||
+      item.encrypted ||
+      item.isencrypted
+    )
+      return { action: "unsupported", fileId, parentId, name, replacedId };
+    if (match[1] === "delete")
+      return { action: "delete", fileId, parentId, name };
+    const { size, updated, version } = this.observation(
+      item,
+      name,
+      parentId,
+      "note",
+    );
+    if (size > PCLOUD_MAX_NOTE_BYTES)
+      return { action: "unsupported", fileId, parentId, name, size };
+    return {
+      action: match[1] === "create" ? "create" : "modify",
+      fileId,
+      parentId,
+      name,
+      size,
+      updated,
+      version,
+    };
+  }
+
+  /** Map every folder ID in the vault, including empty folders, to its path. */
+  async readFolderTree(signal?: AbortSignal) {
+    return this.operation(signal, async (signal) => {
+      const root = this.rootId;
       const data = await this.call(
-        "diff",
-        { diffid: after, limit: String(PCLOUD_DIFF_LIMIT) },
+        "listfolder",
+        { ...this.folderSelector(root), recursive: "1", nofiles: "1" },
         signal,
         undefined,
         true,
       ).catch((error: unknown) => {
         if (error instanceof SourceError && error.code === "SOURCE_TOO_LARGE")
           throw new PCloudDiffPageError(
-            "response_limit",
-            PCLOUD_DIFF_RESPONSE_BYTES + 1,
-            PCLOUD_DIFF_RESPONSE_BYTES,
+            "folder_limit",
+            PCLOUD_LIST_BYTES + 1,
+            PCLOUD_LIST_BYTES,
           );
         throw error;
       });
       if (
-        Array.isArray(data.entries) &&
-        data.entries.length >= PCLOUD_DIFF_LIMIT
+        this.options.folderPath !== undefined &&
+        id(record(data.metadata).folderid) !== root
       )
-        throw new PCloudDiffPageError(
-          "event_limit",
-          data.entries.length,
-          PCLOUD_DIFF_LIMIT - 1,
-        );
-      if (
-        data.truncated ||
-        data.has_more ||
-        id(data.diffid) !== head ||
-        !Array.isArray(data.entries) ||
-        !data.entries.length
-      )
+        throw new SourceError("SOURCE_REVISION_MISMATCH");
+      const top = this.folder(data.metadata, root);
+      // Some recursive responses omit the path needed to verify a pinned folder.
+      if (this.options.folderPath !== undefined && top.path === undefined)
+        await this.confirmPinnedConnection(signal, true);
+      else this.verifyFolderPath(top);
+      if (data.truncated || data.has_more || !ownedUnshared(top))
         throw unavailable();
-      let previous = BigInt(after);
-      const files: PCloudDiffEvent[] = [];
-      for (const value of data.entries as unknown[]) {
-        const entry = record(value);
-        const cursor = id(entry.diffid);
-        if (
-          !isPCloudDiffCursor(cursor) ||
-          BigInt(cursor) <= previous ||
-          typeof entry.event !== "string" ||
-          !Number.isFinite(Date.parse(String(entry.time)))
-        )
+      const tree = new Map([[root, ""]]);
+      const walk = (folder: Metadata, parentId: string, depth: number) => {
+        if (depth > 64 || folder.truncated || folder.has_more)
           throw unavailable();
-        previous = BigInt(cursor);
-        if (!["createfile", "modifyfile", "deletefile"].includes(entry.event))
-          throw new PCloudDiffPageError("unsupported");
-        const file = record(entry.metadata);
-        if (
-          !ownedUnshared(file) ||
-          file.isfolder !== false ||
-          file.encrypted ||
-          file.isencrypted ||
-          Object.hasOwn(file, "deletedfileid") ||
-          typeof file.name !== "string" ||
-          file.name.includes("/")
-        )
-          throw new PCloudDiffPageError("unsupported");
-        const name = canonicalSourcePath(file.name);
-        const fileId = id(file.fileid);
-        const parentId = id(file.parentfolderid);
-        if (entry.event === "deletefile") {
-          files.push({ action: "delete", fileId, parentId, name });
-          continue;
+        const prefix = tree.get(parentId)!;
+        for (const value of folder.contents as unknown[]) {
+          const child = record(value);
+          if (child.isfolder !== true) continue;
+          const folderId = id(child.folderid);
+          if (
+            typeof child.name !== "string" ||
+            !child.name ||
+            child.name.includes("/") ||
+            id(child.parentfolderid) !== parentId ||
+            tree.has(folderId)
+          )
+            throw unavailable();
+          if (tree.size >= PCLOUD_MAX_TREE_FOLDERS)
+            throw new PCloudDiffPageError(
+              "folder_limit",
+              tree.size + 1,
+              PCLOUD_MAX_TREE_FOLDERS,
+            );
+          tree.set(folderId, prefix ? `${prefix}/${child.name}` : child.name);
+          walk(this.folder(child, folderId), folderId, depth + 1);
         }
-        const { size, updated, version } = this.observation(
-          file,
-          name,
-          parentId,
-          "note",
-        );
-        if (size > PCLOUD_MAX_NOTE_BYTES)
-          throw new PCloudDiffPageError(
-            "unsupported",
-            size,
-            PCLOUD_MAX_NOTE_BYTES,
-          );
-        files.push({
-          action: entry.event === "createfile" ? "create" : "modify",
-          fileId,
-          parentId,
-          name,
-          size,
-          updated,
-          version,
-        });
-      }
-      if (previous !== BigInt(head)) throw unavailable();
-      return files;
-    });
-  }
-
-  /** Identify direct folders through the configured root without entering them. */
-  async readDiffParentPaths(ids: ReadonlySet<string>, signal?: AbortSignal) {
-    const parents = new Map<string, string>();
-    if (!ids.size) return parents;
-    return this.operation(signal, async (signal) => {
-      const root = this.rootId;
-      const data = await this.call(
-        "listfolder",
-        this.folderSelector(root),
-        signal,
-        undefined,
-        true,
-      );
-      const folder = this.folder(data.metadata, root);
-      this.verifyFolderPath(folder);
-      if (
-        data.truncated ||
-        data.has_more ||
-        folder.truncated ||
-        folder.has_more ||
-        !ownedUnshared(folder)
-      )
-        throw unavailable();
-      const names = new Set<string>();
-      for (const value of folder.contents as unknown[]) {
-        const child = record(value);
-        if (
-          typeof child.name !== "string" ||
-          child.name.includes("/") ||
-          names.has(child.name)
-        )
-          throw unavailable();
-        names.add(child.name);
-        if (child.isfolder !== true) continue;
-        const folderId = id(child.folderid);
-        if (!ids.has(folderId)) continue;
-        this.checkChild(child, root, true);
-        if (parents.has(folderId)) throw unavailable();
-        parents.set(folderId, canonicalSourcePath(child.name));
-      }
-      return parents;
+      };
+      walk(top, root, 0);
+      return tree;
     });
   }
 

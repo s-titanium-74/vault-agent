@@ -210,6 +210,25 @@ async function change(entries: [path: string, text: string | null][]) {
   }
   api.diffPage = () => events;
 }
+const notesFolder = async () =>
+  Number(
+    JSON.parse(
+      (await db
+        .prepare(
+          "SELECT object_version FROM source_observations WHERE path='Notes/Pear.md' LIMIT 1",
+        )
+        .first<string>("object_version"))!,
+    )[4],
+  );
+/** Expose events as the newest account changes, with consecutive IDs. */
+function feed(events: unknown[]) {
+  const head = api.advanceHead(Math.max(1, events.length));
+  api.diffPage = () =>
+    events.map((event, i) => ({
+      ...(event as object),
+      diffid: head - events.length + 1 + i,
+    }));
+}
 /** Run scheduled work to publication, then account for old index cleanup. */
 async function publish(label: string) {
   const totals = { queries: 0, rowsRead: 0, writes: 0 };
@@ -845,13 +864,14 @@ it("rebuilds after a selective update when the policy or sources differ (#135)",
 
 it("logs fixed reasons for unusable change pages and cursor failures (#139)", async () => {
   const secret = "secret-folder-name";
+  const folderid = await notesFolder();
   const metadata = {
     isfolder: false,
     ismine: true,
     isshared: false,
     fileid: 987654321,
-    parentfolderid: 987654322,
-    name: `${secret}.bin`,
+    parentfolderid: folderid,
+    name: `${secret}.md`,
     hash: "1",
     size: 1,
     modified,
@@ -859,13 +879,12 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
   const page = (count: number, overrides: object = {}, event = "modifyfile") =>
     Array.from({ length: count }, () => ({
       event,
-      diffid: 1,
       time: modified,
       metadata: { ...metadata, ...overrides },
     }));
   const cases: [unknown[], object][] = [
     [
-      page(1, { isfolder: true, folderid: 5 }, "createfolder"),
+      page(1, { isfolder: true, folderid }, "createfolder"),
       { code: "EVENTS_UNSUPPORTED" },
     ],
     [
@@ -876,10 +895,17 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
         limit: 2 * 1024 * 1024,
       },
     ],
-    [page(16), { code: "DIFF_EVENT_LIMIT", observed: 16, limit: 15 }],
     [
-      page(1, { padding: "x".repeat(16 * 1024) }),
-      { code: "DIFF_RESPONSE_LIMIT", observed: 16385, limit: 16384 },
+      page(1001, { parentfolderid: 987654322 }),
+      { code: "DIFF_EVENT_LIMIT", observed: 1001, limit: 1000 },
+    ],
+    [
+      page(1, { padding: "x".repeat(512 * 1024) }),
+      {
+        code: "DIFF_RESPONSE_LIMIT",
+        observed: 512 * 1024 + 1,
+        limit: 512 * 1024,
+      },
     ],
     [page(1, { fileid: "invalid" }), { code: "DIFF_INVALID" }],
     [[], { code: "DIFF_INVALID" }],
@@ -890,10 +916,8 @@ it("logs fixed reasons for unusable change pages and cursor failures (#139)", as
     logged.push(transitions);
     return transitions[0];
   };
-  for (const [index, [events, expected]] of cases.entries()) {
-    api.set("Unrelated.md", `Synthetic ${index}`);
-    api.diffPage = (head) =>
-      events.map((event) => ({ ...(event as object), diffid: head }));
+  for (const [events, expected] of cases) {
+    feed(events);
     expect(await reason()).toEqual({
       from: "selective",
       to: "scan",
@@ -1013,5 +1037,135 @@ it("does not scan for short cursor outages while the cursor is unchanged (#137)"
     log: { sync: { result: "unchanged" } },
   });
   expect(await retry()).toBeNull();
+  await expectRebuildParity();
+}, 120000);
+
+it("ignores outside changes of any number, size or type (#138)", async () => {
+  await rebuild();
+  const folderid = await notesFolder();
+  const event = (event: string, overrides: object = {}) => ({
+    event,
+    time: modified,
+    metadata: {
+      isfolder: event.endsWith("folder"),
+      ismine: true,
+      isshared: false,
+      folderid: 700001,
+      fileid: 700002,
+      parentfolderid: 700003,
+      name: "private-outside-name.zip",
+      hash: "1",
+      size: 5 * 1024 ** 3,
+      modified,
+      ...overrides,
+    },
+  });
+  const detect = async () => {
+    api.requests.length = 0;
+    const { logs, usage } = await tick();
+    return {
+      log: logs.at(-1)!,
+      usage,
+      lists: api.requests.filter(({ method }) => method === "/listfolder"),
+    };
+  };
+  const state = async () => ({
+    store: await store(),
+    job: await db
+      .prepare("SELECT job FROM ingestion_state")
+      .first<string>("job"),
+    baseline: await db
+      .prepare("SELECT captured_at FROM pcloud_diff_baseline")
+      .first<number>("captured_at"),
+  });
+  const before = await state();
+  const outside = [
+    event("createfolder"),
+    event("modifyfolder", { folderid: 700004, parentfolderid: 0 }),
+    event("deletefolder"),
+    event("modifyfile", { isshared: true, deletedfileid: 700005 }),
+    event("deletefile", { encrypted: true }),
+    ...Array.from({ length: 600 }, (_, i) =>
+      event("modifyfile", {
+        fileid: 710000 + (i >> 1),
+        parentfolderid: 720000 + (i % 2),
+      }),
+    ),
+  ];
+  const queries: number[] = [];
+  const rowsRead: number[] = [];
+  for (const events of [outside.slice(3, 5), outside]) {
+    feed(events);
+    const { log, usage, lists } = await detect();
+    expect(log).toMatchObject({
+      sync: { reason: "outside_scope", result: "unchanged" },
+      writes: { detection: { source: "measured", rows: 1 } },
+    });
+    expect(log.pcloudTransitions).toBeUndefined();
+    expect(lists.map(({ params }) => params.has("nofiles"))).toEqual([true]);
+    expect(JSON.stringify(log)).not.toMatch(/private-outside|7[012]000/);
+    queries.push(usage.queries);
+    rowsRead.push(usage.rowsRead);
+  }
+  // Lookups of the 300 added identities use an index. Reading every note for
+  // each of them would exceed 8,000 rows.
+  expect(rowsRead[1]! - rowsRead[0]!).toBeLessThan(1000);
+  // One more query reads all indexed folders. Event counts add none.
+  expect(queries[1]! - queries[0]!).toBeLessThanOrEqual(1);
+  expect(await state()).toEqual(before);
+  expect(await cursor()).toBe(String(api.advanceHead(0)));
+
+  // Later outside activity does not turn the skipped page into a scan.
+  feed(outside.slice(0, 5));
+  let reads = 0;
+  onHead = () => {
+    if (++reads === 2) api.advanceHead(1);
+  };
+  const seen = api.advanceHead(0);
+  expect((await detect()).log.sync).toMatchObject({ reason: "outside_scope" });
+  onHead = undefined;
+  expect(await cursor()).toBe(String(seen));
+  feed([event("modifyfile")]);
+  expect((await detect()).log.sync).toMatchObject({ reason: "outside_scope" });
+
+  // A mixed page still publishes its note change in place.
+  await change([["Notes/Small4.md", "# Small 4\n\nA mixed persimmon.\n"]]);
+  const notes = api.diffPage!(0);
+  feed([...outside, ...notes, event("createfolder")]);
+  expect(await publish("mixed")).toMatchObject({
+    path: "incremental",
+    transitions: [],
+  });
+  expect((await state()).store).toBe(before.store);
+  expect(
+    (await request("/search", { query: "persimmon", mode: "lexical" })).results,
+  ).toHaveLength(1);
+
+  // Changes to vault folders, and moves in either direction, still scan.
+  const pear = api.files.get("Notes/Pear.md")!.fileid;
+  for (const events of [
+    [event("modifyfolder", { folderid })],
+    [event("createfolder", { parentfolderid: folderid })],
+    [event("deletefolder", { parentfolderid: 1 })],
+    [event("modifyfile", { fileid: pear, name: "Pear.md", size: 1 })],
+    [
+      event("modifyfile", { size: 1 }),
+      event("modifyfile", { size: 1, parentfolderid: folderid, name: "In.md" }),
+    ],
+  ]) {
+    feed(events);
+    expect((await publish("vault change")).transitions[0]).toMatchObject({
+      code: "EVENTS_UNSUPPORTED",
+    });
+  }
+  const persisted = JSON.stringify(
+    await Promise.all(
+      ["ingestion_jobs", "pcloud_diff_baseline", "ingestion_state"].map(
+        async (table) =>
+          (await db.prepare(`SELECT * FROM ${table}`).all()).results,
+      ),
+    ),
+  );
+  expect(persisted).not.toMatch(/private-outside|7[012]000\d/);
   await expectRebuildParity();
 }, 120000);
