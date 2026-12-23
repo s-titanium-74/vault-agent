@@ -19,6 +19,7 @@ export class SourceError extends Error {
       | "INVALID_CURSOR",
     message = "Source operation failed.",
     public readonly retryAfterMs?: number,
+    public readonly timedOut = false,
   ) {
     super(message);
     this.name = "SourceError";

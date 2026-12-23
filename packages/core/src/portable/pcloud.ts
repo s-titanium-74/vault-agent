@@ -175,7 +175,18 @@ type Metadata = Record<string, unknown>;
 export const PCLOUD_MAX_NOTE_BYTES = 2 * 1024 * 1024;
 export const PCLOUD_READ_BATCH_SIZE = 4;
 const PCLOUD_DIFF_LIMIT = 16;
+const PCLOUD_DIFF_RESPONSE_BYTES = 16 * 1024;
 const unavailable = () => new SourceError("SOURCE_UNAVAILABLE");
+/** A readable change page that cannot be used, with content-free evidence. */
+export class PCloudDiffPageError extends SourceError {
+  constructor(
+    readonly reason: "event_limit" | "response_limit" | "unsupported",
+    readonly observed?: number,
+    readonly limit?: number,
+  ) {
+    super("SOURCE_UNAVAILABLE");
+  }
+}
 export function isPCloudDiffCursor(value: unknown): value is string {
   return typeof value === "string" && /^(0|[1-9]\d{0,19})$/.test(value);
 }
@@ -291,6 +302,12 @@ export class PCloudSource implements VaultSource {
       return await run(combined);
     } catch (error) {
       // Never propagate fetch URLs, signed links, provider messages or caller reasons.
+      if (
+        error instanceof SourceError &&
+        error.code === "SOURCE_TEMPORARY_UNAVAILABLE" &&
+        combined.aborted
+      )
+        throw new SourceError(error.code, undefined, error.retryAfterMs, true);
       if (error instanceof SourceError) throw error;
       throw unavailable();
     }
@@ -339,7 +356,7 @@ export class PCloudSource implements VaultSource {
       new TextDecoder("utf-8", { fatal: true }).decode(
         await bounded(
           response,
-          method === "diff" ? 16 * 1024 : 4 * 1024 * 1024,
+          method === "diff" ? PCLOUD_DIFF_RESPONSE_BYTES : 4 * 1024 * 1024,
           reportTemporaryErrors,
         ),
       ),
@@ -384,6 +401,7 @@ export class PCloudSource implements VaultSource {
         limited ? "SOURCE_RATE_LIMITED" : "SOURCE_TEMPORARY_UNAVAILABLE",
         undefined,
         Number.isSafeInteger(delay) && delay > 0 ? delay : undefined,
+        response.status === 408,
       );
     }
     return response;
@@ -417,12 +435,17 @@ export class PCloudSource implements VaultSource {
     };
   }
 
-  private async resolveFolderSelection(signal: AbortSignal) {
+  private async resolveFolderSelection(
+    signal: AbortSignal,
+    reportTemporaryErrors = false,
+  ) {
     const path = this.options.folderPath;
     const data = await this.call(
       "listfolder",
       path === undefined ? { folderid: this.rootId } : { path },
       signal,
+      undefined,
+      reportTemporaryErrors,
     );
     const metadata = record(data.metadata);
     const folderId = id(metadata.folderid);
@@ -467,9 +490,12 @@ export class PCloudSource implements VaultSource {
       throw new SourceError("SOURCE_REVISION_MISMATCH");
   }
 
-  private async confirmPinnedConnection(signal: AbortSignal) {
+  private async confirmPinnedConnection(
+    signal: AbortSignal,
+    reportTemporaryErrors = false,
+  ) {
     if (this.options.folderId === undefined) throw unavailable();
-    await this.resolveFolderSelection(signal);
+    await this.resolveFolderSelection(signal, reportTemporaryErrors);
   }
 
   private get rootId(): string {
@@ -521,7 +547,7 @@ export class PCloudSource implements VaultSource {
     return this.operation(signal, async (signal) => {
       if (this.options.folderPath !== undefined) {
         // A diff cursor alone cannot establish that the pinned path still exists.
-        await this.confirmPinnedConnection(signal);
+        await this.confirmPinnedConnection(signal, true);
       }
       const data = await this.call(
         "diff",
@@ -559,14 +585,30 @@ export class PCloudSource implements VaultSource {
         signal,
         undefined,
         true,
-      );
+      ).catch((error: unknown) => {
+        if (error instanceof SourceError && error.code === "SOURCE_TOO_LARGE")
+          throw new PCloudDiffPageError(
+            "response_limit",
+            PCLOUD_DIFF_RESPONSE_BYTES + 1,
+            PCLOUD_DIFF_RESPONSE_BYTES,
+          );
+        throw error;
+      });
+      if (
+        Array.isArray(data.entries) &&
+        data.entries.length >= PCLOUD_DIFF_LIMIT
+      )
+        throw new PCloudDiffPageError(
+          "event_limit",
+          data.entries.length,
+          PCLOUD_DIFF_LIMIT - 1,
+        );
       if (
         data.truncated ||
         data.has_more ||
         id(data.diffid) !== head ||
         !Array.isArray(data.entries) ||
-        !data.entries.length ||
-        data.entries.length >= PCLOUD_DIFF_LIMIT
+        !data.entries.length
       )
         throw unavailable();
       let previous = BigInt(after);
@@ -577,13 +619,13 @@ export class PCloudSource implements VaultSource {
         if (
           !isPCloudDiffCursor(cursor) ||
           BigInt(cursor) <= previous ||
-          !["createfile", "modifyfile", "deletefile"].includes(
-            String(entry.event),
-          ) ||
+          typeof entry.event !== "string" ||
           !Number.isFinite(Date.parse(String(entry.time)))
         )
           throw unavailable();
         previous = BigInt(cursor);
+        if (!["createfile", "modifyfile", "deletefile"].includes(entry.event))
+          throw new PCloudDiffPageError("unsupported");
         const file = record(entry.metadata);
         if (
           !ownedUnshared(file) ||
@@ -594,7 +636,7 @@ export class PCloudSource implements VaultSource {
           typeof file.name !== "string" ||
           file.name.includes("/")
         )
-          throw unavailable();
+          throw new PCloudDiffPageError("unsupported");
         const name = canonicalSourcePath(file.name);
         const fileId = id(file.fileid);
         const parentId = id(file.parentfolderid);
@@ -608,7 +650,12 @@ export class PCloudSource implements VaultSource {
           parentId,
           "note",
         );
-        if (size > PCLOUD_MAX_NOTE_BYTES) throw unavailable();
+        if (size > PCLOUD_MAX_NOTE_BYTES)
+          throw new PCloudDiffPageError(
+            "unsupported",
+            size,
+            PCLOUD_MAX_NOTE_BYTES,
+          );
         files.push({
           action: entry.event === "createfile" ? "create" : "modify",
           fileId,

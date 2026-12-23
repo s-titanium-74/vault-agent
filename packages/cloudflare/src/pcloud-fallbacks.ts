@@ -1,3 +1,10 @@
+import {
+  PCloudDiffPageError,
+  pcloudDiffFailureCause,
+  type PCloudDiffFailureCause,
+  type SourceError,
+} from "@vault-agent/core/portable";
+
 const codes = [
   "FILE_LIMIT",
   "COMPARE_CHUNK_LIMIT",
@@ -17,6 +24,14 @@ const codes = [
   "BASELINE_UNAVAILABLE",
   "BASELINE_EXPIRED",
   "DIFF_UNAVAILABLE",
+  "DIFF_TIMEOUT",
+  "DIFF_RATE_LIMITED",
+  "DIFF_PROVIDER_ERROR",
+  "DIFF_PERMISSION_DENIED",
+  "DIFF_RETRY",
+  "DIFF_INVALID",
+  "DIFF_EVENT_LIMIT",
+  "DIFF_RESPONSE_LIMIT",
   "EVENTS_UNSUPPORTED",
   "SOURCE_CHANGED",
   "DEADLINE",
@@ -64,6 +79,28 @@ export const fallback = (
   ...(observed === undefined ? {} : { observed }),
   ...(limit === undefined ? {} : { limit }),
 });
+
+const causeCodes: Record<PCloudDiffFailureCause, FallbackReason["code"]> = {
+  permission_denied: "DIFF_PERMISSION_DENIED",
+  rate_limited: "DIFF_RATE_LIMITED",
+  timeout: "DIFF_TIMEOUT",
+  provider_error: "DIFF_PROVIDER_ERROR",
+  source_changed: "SOURCE_CHANGED",
+  invalid: "DIFF_INVALID",
+};
+export const causeFallback = (cause: PCloudDiffFailureCause) =>
+  fallback(causeCodes[cause]);
+
+const pageCodes = {
+  event_limit: "DIFF_EVENT_LIMIT",
+  response_limit: "DIFF_RESPONSE_LIMIT",
+  unsupported: "EVENTS_UNSUPPORTED",
+} as const;
+/** Describe a failed provider read or an unusable change page. */
+export const sourceFallback = (error: SourceError) =>
+  error instanceof PCloudDiffPageError
+    ? fallback(pageCodes[error.reason], error.observed, error.limit)
+    : causeFallback(pcloudDiffFailureCause(error));
 
 /** Admit only known values from persisted job data into logs. */
 export function loggedTransitions(value: unknown): PCloudTransition[] {

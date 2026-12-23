@@ -34,6 +34,7 @@ import {
   preparePCloudDeltaCommit,
 } from "./pcloud-delta.js";
 import {
+  causeFallback,
   fallback,
   loggedTransitions,
   type FallbackReason,
@@ -451,19 +452,20 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
               : ("full_verification" as const),
       ...(result.result === "changed"
         ? {
-            fallback: fallback(
-              result.failure ||
-                result.reason === "permission_denied" ||
-                result.reason === "temporary_failure"
-                ? "DIFF_UNAVAILABLE"
-                : result.reason === "full_verification"
-                  ? "BASELINE_EXPIRED"
-                  : result.reason === "scope_changed"
-                    ? "SCOPE_CHANGED"
-                    : result.reason === "head_changed"
-                      ? "VERSION_MISMATCH"
-                      : "BASELINE_UNAVAILABLE",
-            ),
+            fallback: result.failure
+              ? causeFallback(result.failure.cause)
+              : fallback(
+                  result.reason === "permission_denied" ||
+                    result.reason === "temporary_failure"
+                    ? "DIFF_RETRY"
+                    : result.reason === "full_verification"
+                      ? "BASELINE_EXPIRED"
+                      : result.reason === "scope_changed"
+                        ? "SCOPE_CHANGED"
+                        : result.reason === "head_changed"
+                          ? "VERSION_MISMATCH"
+                          : "BASELINE_UNAVAILABLE",
+                ),
           }
         : {}),
     };

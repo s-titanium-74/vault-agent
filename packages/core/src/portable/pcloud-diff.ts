@@ -10,22 +10,56 @@ export interface PCloudDiffBaseline {
   captured_at: number;
 }
 
+export type PCloudDiffFailureCause =
+  | "permission_denied"
+  | "rate_limited"
+  | "timeout"
+  | "provider_error"
+  | "source_changed"
+  | "invalid";
+
+/** Classify a provider failure without retaining its message. */
+export function pcloudDiffFailureCause(
+  error: SourceError,
+): PCloudDiffFailureCause {
+  switch (error.code) {
+    case "SOURCE_DIFF_PERMISSION_DENIED":
+    case "SOURCE_AUTH_FAILED":
+      return "permission_denied";
+    case "SOURCE_RATE_LIMITED":
+      return "rate_limited";
+    case "SOURCE_TEMPORARY_UNAVAILABLE":
+      return error.timedOut ? "timeout" : "provider_error";
+    case "SOURCE_REVISION_MISMATCH":
+    case "SOURCE_NOT_FOUND":
+      return "source_changed";
+    default:
+      return "invalid";
+  }
+}
+
 export interface PCloudDiffFailure {
   scope: string;
+  cause: PCloudDiffFailureCause;
   reason: "permission_denied" | "temporary_failure";
   attempts: number;
   delayMs: number;
 }
 
-export interface PCloudDiffRetry extends Omit<PCloudDiffFailure, "delayMs"> {
+export interface PCloudDiffRetry extends Omit<
+  PCloudDiffFailure,
+  "delayMs" | "cause"
+> {
   retry_at: number;
 }
 
 export function schedulePCloudDiffRetry({
+  scope,
+  reason,
+  attempts,
   delayMs,
-  ...state
 }: PCloudDiffFailure): PCloudDiffRetry {
-  return { ...state, retry_at: Date.now() + delayMs };
+  return { scope, reason, attempts, retry_at: Date.now() + delayMs };
 }
 
 export interface PCloudDiffProbe {
@@ -71,7 +105,7 @@ async function readHead(
   | { baseline: null; failure: PCloudDiffFailure }
 > {
   const captured_at = Date.now();
-  let reason: PCloudDiffRetry["reason"] = "temporary_failure";
+  let cause: PCloudDiffFailureCause = "invalid";
   let providerDelay = 0;
   try {
     const cursor = await read(signal);
@@ -79,13 +113,11 @@ async function readHead(
       return { baseline: { cursor, scope, captured_at }, failure: null };
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
-    if (
-      error.code === "SOURCE_DIFF_PERMISSION_DENIED" ||
-      error.code === "SOURCE_AUTH_FAILED"
-    )
-      reason = "permission_denied";
+    cause = pcloudDiffFailureCause(error);
     providerDelay = error.retryAfterMs ?? 0;
   }
+  const reason: PCloudDiffRetry["reason"] =
+    cause === "permission_denied" ? cause : "temporary_failure";
   const attempts =
     previous?.scope === scope && previous.reason === reason
       ? Math.min(previous.attempts + 1, 5)
@@ -99,7 +131,7 @@ async function readHead(
         );
   return {
     baseline: null,
-    failure: { scope, reason, attempts, delayMs },
+    failure: { scope, cause, reason, attempts, delayMs },
   };
 }
 

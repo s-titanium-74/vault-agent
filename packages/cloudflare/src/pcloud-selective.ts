@@ -18,7 +18,11 @@ import {
   pcloudDiffEnabled,
   type PCloudDiffBaseline,
 } from "./pcloud-diff.js";
-import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
+import {
+  fallback,
+  sourceFallback,
+  type FallbackReason,
+} from "./pcloud-fallbacks.js";
 import { pcloudSource } from "./source.js";
 
 type CursorAdvance = {
@@ -225,7 +229,9 @@ export async function planSelectivePCloudDiff(
     return reason ? { kind: "fallback", reason } : { kind: "selective", plan };
   } catch (error) {
     if (!(error instanceof SourceError)) throw error;
-    return leave(Date.now() >= deadline ? "DEADLINE" : "DIFF_UNAVAILABLE");
+    return Date.now() >= deadline
+      ? leave("DEADLINE")
+      : { kind: "fallback", reason: sourceFallback(error) };
   }
 }
 
@@ -331,6 +337,8 @@ export async function validateSelectivePCloudDiff(
           error.code === "SOURCE_AUTH_FAILED"))
     )
       throw error;
-    return fallback(Date.now() >= deadline ? "DEADLINE" : "SOURCE_CHANGED");
+    return Date.now() >= deadline
+      ? fallback("DEADLINE")
+      : sourceFallback(error);
   }
 }

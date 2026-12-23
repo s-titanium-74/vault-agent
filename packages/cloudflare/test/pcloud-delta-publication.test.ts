@@ -842,3 +842,79 @@ it("rebuilds after a selective update when the policy or sources differ (#135)",
   });
   expect(await store()).not.toBe(before);
 }, 120000);
+
+it("logs fixed reasons for unusable change pages and cursor failures (#139)", async () => {
+  const secret = "secret-folder-name";
+  const metadata = {
+    isfolder: false,
+    ismine: true,
+    isshared: false,
+    fileid: 987654321,
+    parentfolderid: 987654322,
+    name: `${secret}.bin`,
+    hash: "1",
+    size: 1,
+    modified,
+  };
+  const page = (count: number, overrides: object = {}, event = "modifyfile") =>
+    Array.from({ length: count }, () => ({
+      event,
+      diffid: 1,
+      time: modified,
+      metadata: { ...metadata, ...overrides },
+    }));
+  const cases: [unknown[], object][] = [
+    [
+      page(1, { isfolder: true, folderid: 5 }, "createfolder"),
+      { code: "EVENTS_UNSUPPORTED" },
+    ],
+    [
+      page(1, { size: 3 * 1024 * 1024 }),
+      {
+        code: "EVENTS_UNSUPPORTED",
+        observed: 3 * 1024 * 1024,
+        limit: 2 * 1024 * 1024,
+      },
+    ],
+    [page(16), { code: "DIFF_EVENT_LIMIT", observed: 16, limit: 15 }],
+    [
+      page(1, { padding: "x".repeat(16 * 1024) }),
+      { code: "DIFF_RESPONSE_LIMIT", observed: 16385, limit: 16384 },
+    ],
+    [page(1, { fileid: "invalid" }), { code: "DIFF_INVALID" }],
+    [[], { code: "DIFF_INVALID" }],
+  ];
+  const logged: unknown[] = [];
+  const reason = async () => {
+    const { transitions } = await publish("reason");
+    logged.push(transitions);
+    return transitions[0];
+  };
+  for (const [index, [events, expected]] of cases.entries()) {
+    api.set("Unrelated.md", `Synthetic ${index}`);
+    api.diffPage = (head) =>
+      events.map((event) => ({ ...(event as object), diffid: head }));
+    expect(await reason()).toEqual({
+      from: "selective",
+      to: "scan",
+      stage: "detection",
+      ...expected,
+    });
+  }
+  for (const [result, code] of [
+    [2096, "DIFF_PERMISSION_DENIED"],
+    [4000, "DIFF_RATE_LIMITED"],
+    [5000, "DIFF_PROVIDER_ERROR"],
+    [9999, "DIFF_INVALID"],
+  ] as const) {
+    api.diffError = result;
+    expect(await reason()).toMatchObject({ code });
+    await db.prepare("UPDATE pcloud_diff_retry SET retry_at=0").run();
+    expect(await reason()).toMatchObject({ code: "DIFF_RETRY" });
+    api.diffError = null;
+    await rebuild();
+  }
+  const text = JSON.stringify(logged);
+  for (const value of [secret, "98765432", "synthetic-token"])
+    expect(text).not.toContain(value);
+}, 120000);
