@@ -3,6 +3,9 @@ import { SourceError } from "./source-policy.js";
 
 const minute = 60_000;
 const day = 24 * 60 * minute;
+/** Consecutive temporary failures reported as "not checked" before a scan. */
+const DEFERRED_FAILURES = 2;
+const RETRY_MINUTES = [1, 5, 15, 30, 60];
 
 export interface PCloudDiffBaseline {
   cursor: string;
@@ -77,7 +80,10 @@ export interface PCloudDiffProbe {
   files: number;
   retryAt?: number;
   nextHead?: string;
+  /** With a deferred result, persist it and keep the baseline. */
   failure?: PCloudDiffFailure;
+  /** The head is readable again, so an earlier retry record is obsolete. */
+  recovered?: true;
 }
 
 export function pcloudFullVerificationDue(capturedAt: number) {
@@ -99,6 +105,7 @@ async function readHead(
   read: ReadHead,
   scope: string,
   previous: PCloudDiffRetry | null,
+  firstAttempt: number,
   signal?: AbortSignal,
 ): Promise<
   | { baseline: PCloudDiffBaseline; failure: null }
@@ -118,15 +125,20 @@ async function readHead(
   }
   const reason: PCloudDiffRetry["reason"] =
     cause === "permission_denied" ? cause : "temporary_failure";
-  const attempts =
-    previous?.scope === scope && previous.reason === reason
-      ? Math.min(previous.attempts + 1, 5)
-      : 1;
+  const attempts = Math.min(
+    Math.max(
+      previous?.scope === scope && previous.reason === reason
+        ? previous.attempts + 1
+        : 1,
+      reason === "temporary_failure" ? firstAttempt : 1,
+    ),
+    RETRY_MINUTES.length,
+  );
   const delayMs =
     reason === "permission_denied"
       ? 6 * 60 * minute
       : Math.max(
-          Math.min(5 * 2 ** (attempts - 1), 60) * minute,
+          RETRY_MINUTES[attempts - 1]! * minute,
           Math.min(providerDelay, day),
         );
   return {
@@ -140,7 +152,8 @@ export function capturePCloudCursor(
   scope: string,
   previous: PCloudDiffRetry | null = null,
 ) {
-  return readHead(read, scope, previous);
+  // The caller scans anyway, so its next check follows the second delay.
+  return readHead(read, scope, previous, 2);
 }
 
 export async function probePCloudCursor(
@@ -156,14 +169,19 @@ export async function probePCloudCursor(
     return { ...changed, result: "deferred", reason: "deadline" };
   if (!baseline && !retry) return { ...changed, reason: "uninitialized" };
   const currentScope = await scope();
-  if (retry?.scope === currentScope)
-    return {
-      ...changed,
-      result: Date.now() < retry.retry_at ? "deferred" : "changed",
-      reason: retry.reason,
-      retryAt: retry.retry_at,
-    };
-  if (retry || baseline?.scope !== currentScope)
+  if (retry && retry.scope !== currentScope)
+    return { ...changed, reason: "scope_changed" };
+  if (retry) {
+    const waiting = Date.now() < retry.retry_at;
+    if (waiting || !baseline || retry.reason === "permission_denied")
+      return {
+        ...changed,
+        result: waiting ? "deferred" : "changed",
+        reason: retry.reason,
+        retryAt: retry.retry_at,
+      };
+  }
+  if (baseline?.scope !== currentScope)
     return { ...changed, reason: "scope_changed" };
   if (!isPCloudDiffCursor(baseline.cursor))
     return { ...changed, reason: "uninitialized" };
@@ -175,7 +193,8 @@ export async function probePCloudCursor(
   const { baseline: sample, failure } = await readHead(
     read,
     currentScope,
-    null,
+    retry,
+    1,
     AbortSignal.timeout(remaining),
   );
   const observed = { ...changed, pages: 1 };
@@ -183,19 +202,38 @@ export async function probePCloudCursor(
   if (Date.now() >= deadline)
     return { ...observed, result: "deferred", reason: "deadline" };
   if (!sameScope) return { ...observed, reason: "scope_changed" };
-  if (failure)
+  if (failure) {
+    const deferred =
+      failure.reason === "temporary_failure" &&
+      failure.cause !== "source_changed" &&
+      failure.attempts <= DEFERRED_FAILURES;
+    if (deferred)
+      // No scan ran, so the regular verification must not move.
+      failure.delayMs = Math.min(
+        failure.delayMs,
+        Math.max(
+          0,
+          pcloudFullVerificationDue(baseline.captured_at) - Date.now(),
+        ),
+      );
     return {
       ...observed,
+      ...(deferred ? { result: "deferred" as const } : {}),
       reason: failure.reason,
       failure,
       retryAt: schedulePCloudDiffRetry(failure).retry_at,
     };
-  if (!freshPCloudDiffBaseline(baseline))
-    return { ...observed, reason: "full_verification" };
-  if (sample.cursor === baseline.cursor)
-    return { ...observed, result: "unchanged", reason: "head_unchanged" };
-  return {
+  }
+  const readable = {
     ...observed,
+    ...(retry ? { recovered: true as const } : {}),
+  };
+  if (!freshPCloudDiffBaseline(baseline))
+    return { ...readable, reason: "full_verification" };
+  if (sample.cursor === baseline.cursor)
+    return { ...readable, result: "unchanged", reason: "head_unchanged" };
+  return {
+    ...readable,
     reason: "head_changed",
     ...(BigInt(sample.cursor) > BigInt(baseline.cursor)
       ? { nextHead: sample.cursor }

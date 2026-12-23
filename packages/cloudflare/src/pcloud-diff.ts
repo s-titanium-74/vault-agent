@@ -43,6 +43,22 @@ function getPCloudDiffRetry(env: Env) {
   ).first<PCloudDiffRetry>();
 }
 
+/** Record a failed check only while the baseline it kept is still current. */
+export function deferPCloudDiff(env: Env, failure: PCloudDiffFailure) {
+  const retry = schedulePCloudDiffRetry(failure);
+  return env.DB.prepare(
+    `INSERT INTO pcloud_diff_retry(id,scope,reason,attempts,retry_at)
+     SELECT 1,scope,?,?,? FROM pcloud_diff_baseline WHERE id=1 AND scope=?
+     ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,reason=excluded.reason,attempts=excluded.attempts,retry_at=excluded.retry_at`,
+  )
+    .bind(retry.reason, retry.attempts, retry.retry_at, retry.scope)
+    .run();
+}
+
+export function clearPCloudDiffRetry(env: Env) {
+  return env.DB.prepare("DELETE FROM pcloud_diff_retry WHERE id=1").run();
+}
+
 export async function capturePCloudDiffBaseline(env: Env, policy: string) {
   if (!pcloudDiffEnabled(env)) return { baseline: null, failure: null };
   const source = pcloudSource(env);

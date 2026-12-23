@@ -23,19 +23,52 @@ and publication in place. Missing, changed, rewound or expired cursors
 select the existing folder reconciliation. A depleted Cron budget defers new
 work until the next tick.
 
-When the feed is unavailable, allow the first full folder observation. A
+## Temporary failures (#137)
+
+A temporary cursor failure means "not checked yet". While a fresh baseline for
+the same scope exists, the first two consecutive failures only record the next
+attempt, after 1 and 5 minutes, and keep the baseline. The next eligible check
+reads the cursor again. An unchanged cursor finishes without a scan, and an
+advanced cursor uses the normal diff path. The third consecutive failure starts
+a complete scan, so a persistent outage leads to a scan at the third eligible
+check, at least 6 minutes after the first failure. Later failures scan again
+after 15, 30, 60 and then every 60 minutes. A longer provider Retry-After
+replaces an interval, up to 24 hours. It never postpones the 24-hour complete
+verification of the baseline, which is therefore the latest possible scan. A
+check that uses up its own time budget is deferred without counting as a
+failure and has the same upper bound.
+
+Permission failures, a pinned folder that no longer matches, and a missing or
+expired baseline are not deferred. Manual index and reindex always scan.
+
+A completed scan whose cursor capture failed keeps the earlier baseline. That
+cursor precedes the scan, so an unchanged cursor still proves that nothing
+changed since, and an advanced cursor may only repeat changes that the scan
+already contains. SQLite discards the baseline when a scan leaves embeddings
+incomplete, because a later complete scan must finish them.
+
+Each eligible failed check writes one retry row, and the first successful check
+deletes it. Checks between eligible times write nothing and make no provider
+request. An outage therefore adds at most three single-row writes outside the
+scan jobs. The scheduled log reports a deferred failure as `pcloudDeferral`
+with a fixed [transition code](pcloud-delta-fallbacks.md).
+
+## Failed captures and permissions
+
+When no usable baseline exists, allow the first full folder observation. A
 successful fallback sets the next eligible scheduled check relative to scan
 completion and records it in the same transaction as publication or the
 unchanged observation. An idle probe that already received a failure reuses
 that result when starting the fallback scan. pCloud result
 `2096` and other authentication failures use a six-hour interval. Transient
-failures, including malformed responses and rate limits, use intervals of 5,
-10, 20, 40, then 60 minutes. A provider Retry-After can extend a transient
-interval up to 24 hours. At expiry, the scheduled job samples the head again
-and performs a full scoped observation. Between checks the scheduler skips
+failures, including malformed responses and rate limits, use the intervals
+above, starting with 5 minutes when the scan itself could not capture a cursor.
+At expiry without a usable baseline, or after a permission failure, the
+scheduled job samples the head again and performs a full scoped observation.
+Between checks the scheduler skips
 both the provider request and the folder scan without writing retry state.
-The original cursor is retained but cannot admit selective updates while a
-retry is pending. A successful capture and full observation replace that
+The original cursor is retained but cannot admit selective updates until a
+retry has read the cursor successfully. A successful capture and full observation replace that
 cursor and clear the pending retry. The normal 24-hour full verification
 interval still applies with a usable cursor.
 

@@ -16,6 +16,8 @@ import {
 import { resolvePCloudLinks, stagePCloudLinkNames } from "./pcloud-links.js";
 import {
   capturePCloudDiffBaseline,
+  clearPCloudDiffRetry,
+  deferPCloudDiff,
   pcloudDiffBaselineStatements,
   pcloudDiffEnabled,
   pcloudDiffScope,
@@ -188,6 +190,8 @@ type SourceProbe = {
   diffFailure?: core.PCloudDiffFailure;
   syncReason?: core.SyncReason;
   fallback?: FallbackReason;
+  /** A temporary cursor failure that did not start a scan. */
+  deferral?: FallbackReason;
 };
 export const ingestionEnabled = (env: Env) =>
   String(env.INGESTION_ENABLED) === "true";
@@ -394,7 +398,7 @@ async function pcloudSizePage(
 // One statement captures the durable reader/writer state on either side of LIST.
 async function detectionFence(env: Env) {
   return env.DB.prepare(
-    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.stopPCloudCron') AS stop_pcloud_cron,json_extract(j.data,'$.pcloudDiffBaseline.captured_at') AS diff_captured_at,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
+    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.stopPCloudCron') AS stop_pcloud_cron,(json_extract(j.data,'$.pcloudDiffBaseline.captured_at') IS NOT NULL OR json_extract(j.data,'$.pcloudDiffFailure.scope') IS NOT NULL) AS diff_recorded,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
   ).first<{
     job: string | null;
     signature: string | null;
@@ -402,7 +406,7 @@ async function detectionFence(env: Env) {
     state: string | null;
     checkpoint: number | null;
     stop_pcloud_cron: number | null;
-    diff_captured_at: number | null;
+    diff_recorded: number | null;
     store: string | null;
     snapshot: string | null;
     epoch: number | null;
@@ -435,7 +439,7 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
       env,
       policy,
       deadline,
-      before.diff_captured_at !== null,
+      !!before.diff_recorded,
     );
     const summary = {
       result: result.result,
@@ -474,7 +478,12 @@ async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
     const after = await detectionFence(env);
     if (JSON.stringify(before) !== JSON.stringify(after))
       return { ...changed, fallback: fallback("VERSION_MISMATCH") };
+    if (result.failure && result.result === "deferred") {
+      await deferPCloudDiff(env, result.failure);
+      return { ...summary, deferral: causeFallback(result.failure.cause) };
+    }
     if (result.failure) return { ...summary, diffFailure: result.failure };
+    if (result.recovered) await clearPCloudDiffRetry(env);
     if (
       result.nextHead &&
       before.job &&
@@ -2827,20 +2836,25 @@ async function verificationSummary(env: Env): Promise<VerificationSummary> {
     const row = await env.DB.prepare(
       `SELECT full_verified_at,
        (SELECT captured_at FROM pcloud_diff_baseline WHERE id=1) AS captured_at,
-       (SELECT retry_at FROM pcloud_diff_retry WHERE id=1) AS retry_at
+       (SELECT retry_at FROM pcloud_diff_retry WHERE id=1) AS retry_at,
+       (SELECT reason FROM pcloud_diff_retry WHERE id=1) AS retry_reason
        FROM ingestion_state WHERE id=1`,
     ).first<{
       full_verified_at: number | null;
       captured_at: number | null;
       retry_at: number | null;
+      retry_reason: string | null;
     }>();
     const full = row?.full_verified_at;
+    const due = row?.captured_at
+      ? core.pcloudFullVerificationDue(row.captured_at)
+      : null;
+    // A temporary retry reads the cursor first and usually needs no scan.
     const next = !pcloudDiffEnabled(env)
       ? null
-      : (row?.retry_at ??
-        (row?.captured_at
-          ? core.pcloudFullVerificationDue(row.captured_at)
-          : null));
+      : row?.retry_at && due && row.retry_reason === "temporary_failure"
+        ? Math.max(row.retry_at, due)
+        : (row?.retry_at ?? due);
     return {
       lastVerifiedAt: full ? { source: "measured", time: full } : unavailable,
       nextDueAt: next ? { source: "estimated", time: next } : unavailable,
@@ -2914,6 +2928,7 @@ export type ReconciliationLog = {
   cleanupBudget?: CleanupBudgetSummary;
   pcloudScan?: CronScanProgress;
   pcloudTransitions?: PCloudTransition[];
+  pcloudDeferral?: FallbackReason;
 };
 const logCodes = new Set([
   "INDEX_INCOMPATIBLE",
@@ -3012,6 +3027,7 @@ export async function tick(
             syncReason: "deferred" as const,
           }
         : await probeSources(env, deadline);
+    const deferral = "deferral" in probe ? probe.deferral : undefined;
     reason =
       probe.syncReason ??
       (probe.result === "unchanged" ? "no_changes" : "full_verification");
@@ -3119,6 +3135,7 @@ export async function tick(
       cleanupBudget: cleanupUsage,
       ...(pcloudScan ? { pcloudScan } : {}),
       ...(transitions.length ? { pcloudTransitions: transitions } : {}),
+      ...(deferral ? { pcloudDeferral: deferral } : {}),
       ...(failure || waiting ? { errorCode: failure ?? waiting } : {}),
       ...(maintenance.failed ||
       maintenance.recoveryInspected ||

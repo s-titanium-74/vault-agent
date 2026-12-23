@@ -92,7 +92,7 @@ it("captures only the full-width account head and checks equality without alteri
   );
 });
 
-it("reconciles on head advance, rewind, unusable responses and provider errors", async () => {
+it("reconciles on head advance or rewind and defers unusable responses and provider errors", async () => {
   const { env, state, fetch } = fixture();
   fetch.mockResolvedValueOnce(
     Response.json({ result: 0, diffid: 25, entries: [] }),
@@ -121,10 +121,11 @@ it("reconciles on head advance, rewind, unusable responses and provider errors",
     new Response(null, { status: 501 }),
     new Response("invalid JSON"),
   ];
-  for (const response of responses) {
+  for (const [index, response] of responses.entries()) {
     fetch.mockResolvedValueOnce(response);
     expect(await probePCloudDiff(env, policy, deadline())).toMatchObject({
-      result: "changed",
+      // Only a rewound cursor and the authentication failure need a scan now.
+      result: [0, 5].includes(index) ? "changed" : "deferred",
       pages: 1,
       files: 0,
     });
@@ -208,6 +209,94 @@ it("accepts a complete modification page and rejects membership or ambiguous evi
       code: "SOURCE_UNAVAILABLE",
     });
   }
+});
+
+it("defers a short run of temporary cursor failures before scanning (#137)", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { env, state, fetch } = fixture();
+  const ok = () => Response.json({ result: 0, diffid: 25 });
+  const down = (headers?: HeadersInit) =>
+    new Response(null, { status: 503, headers });
+  const probe = () => probePCloudDiff(env, policy, deadline());
+  const fail = async (response = down()) => {
+    fetch.mockResolvedValueOnce(response);
+    const result = await probe();
+    state.retry = schedulePCloudDiffRetry(result.failure!);
+    return result;
+  };
+  fetch.mockResolvedValueOnce(ok());
+  state.baseline = (await capturePCloudDiffBaseline(env, policy)).baseline;
+  const captured = state.baseline!.captured_at;
+
+  // One failure, no request while waiting, then an unchanged cursor.
+  expect(await fail()).toMatchObject({
+    result: "deferred",
+    reason: "temporary_failure",
+    retryAt: Date.now() + 60_000,
+  });
+  const calls = fetch.mock.calls.length;
+  expect(await probe()).toMatchObject({ result: "deferred", pages: 0 });
+  expect(fetch).toHaveBeenCalledTimes(calls);
+  vi.setSystemTime(state.retry!.retry_at);
+  fetch.mockResolvedValueOnce(ok());
+  expect(await probe()).toMatchObject({
+    result: "unchanged",
+    recovered: true,
+  });
+  fetch.mockResolvedValueOnce(Response.json({ result: 0, diffid: 26 }));
+  expect(await probe()).toMatchObject({
+    result: "changed",
+    nextHead: "26",
+    recovered: true,
+  });
+
+  // The third consecutive failure scans, and so does every later one.
+  state.retry = null;
+  for (const [result, minutes] of [
+    ["deferred", 1],
+    ["deferred", 5],
+    ["changed", 15],
+    ["changed", 30],
+    ["changed", 60],
+    ["changed", 60],
+  ] as const) {
+    expect(await fail()).toMatchObject({
+      result,
+      retryAt: Date.now() + minutes * 60_000,
+    });
+    vi.setSystemTime(state.retry!.retry_at);
+  }
+
+  // Retry-After is kept, but cannot postpone the regular verification.
+  state.retry = null;
+  expect(await fail(down({ "Retry-After": "7200" }))).toMatchObject({
+    result: "deferred",
+    retryAt: Date.now() + 7_200_000,
+  });
+  state.retry = null;
+  expect(await fail(down({ "Retry-After": "864000" }))).toMatchObject({
+    result: "deferred",
+    retryAt: captured + day,
+  });
+  vi.setSystemTime(captured + day);
+  expect(await probe()).toMatchObject({
+    result: "changed",
+    reason: "full_verification",
+    pages: 0,
+  });
+
+  // Permission failures and a pinned folder that moved are not deferred.
+  vi.setSystemTime(captured);
+  state.retry = null;
+  expect(await fail(Response.json({ result: 2096 }))).toMatchObject({
+    result: "changed",
+    reason: "permission_denied",
+  });
+  state.retry = null;
+  expect(await fail(Response.json({ result: 2005 }))).toMatchObject({
+    result: "changed",
+    failure: { cause: "source_changed" },
+  });
 });
 
 it("classifies cursor failures without retaining provider details", async () => {
@@ -384,7 +473,7 @@ it("uses persisted permission and temporary failure deadlines with the shared ba
     reason: "permission_denied",
   });
   fetch.mockImplementation(async () => new Response(null, { status: 503 }));
-  for (const minutes of [5, 10, 20, 40, 60, 60]) {
+  for (const minutes of [5, 15, 30, 60, 60]) {
     const capture = await capturePCloudDiffBaseline(env, policy);
     state.retry = schedulePCloudDiffRetry(capture.failure!);
     const retryAt = Date.now() + minutes * 60_000;
