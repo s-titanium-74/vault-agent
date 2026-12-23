@@ -97,6 +97,50 @@ export async function pcloudDeltaParent(
   return { total: parent.entry_count, manifest };
 }
 
+/** Observed files whose source evidence differs from the active index. */
+async function changedObservations(
+  env: Env,
+  job: string,
+  store: string,
+  limit: number,
+) {
+  const { results } = await env.DB.prepare(
+    `SELECT e.path,s.path AS prior,e.kind,s.kind AS prior_kind
+     FROM ingestion_entries e LEFT JOIN sources s ON s.revision=? AND s.path=e.path
+     LEFT JOIN source_observations o ON o.revision=s.revision AND o.path=s.path
+     WHERE e.job=? AND (
+       s.path IS NULL OR e.kind IS NOT s.kind OR e.size IS NOT s.size OR e.updated IS NOT s.updated
+       OR o.digest IS NOT s.digest OR o.etag IS NOT e.etag OR o.object_version IS NOT e.object_version
+     ) ORDER BY e.path LIMIT ?`,
+  )
+    .bind(store, job, limit)
+    .all<{
+      path: string;
+      prior: string | null;
+      kind: string;
+      prior_kind: string | null;
+    }>();
+  return results;
+}
+
+/** Whether a complete scan observed exactly the sources of the active index. */
+export async function pcloudScanMatchesStore(
+  env: Env,
+  job: string,
+  store: string,
+  filesAccepted: number,
+) {
+  const total = await env.DB.prepare(
+    "SELECT entry_count FROM pcloud_snapshot_sizes WHERE revision=?",
+  )
+    .bind(store)
+    .first<number>("entry_count");
+  return (
+    total === filesAccepted &&
+    !(await changedObservations(env, job, store, 1)).length
+  );
+}
+
 export async function planPCloudDelta(
   env: Env,
   job: string,
@@ -110,22 +154,12 @@ export async function planPCloudDelta(
   if (!parent) return { reason: fallback("INDEX_INCOMPATIBLE") };
   if (filesAccepted !== parent.total)
     return { reason: fallback("MEMBERSHIP_CHANGED") };
-  const { results } = await env.DB.prepare(
-    `SELECT e.path,s.path AS prior,e.kind,s.kind AS prior_kind
-     FROM ingestion_entries e LEFT JOIN sources s ON s.revision=? AND s.path=e.path
-     LEFT JOIN source_observations o ON o.revision=s.revision AND o.path=s.path
-     WHERE e.job=? AND (
-       s.path IS NULL OR e.kind IS NOT s.kind OR e.size IS NOT s.size OR e.updated IS NOT s.updated
-       OR o.digest IS NOT s.digest OR o.etag IS NOT e.etag OR o.object_version IS NOT e.object_version
-     ) ORDER BY e.path LIMIT ?`,
-  )
-    .bind(store, job, PCLOUD_DELTA_MAX_FILES + 1)
-    .all<{
-      path: string;
-      prior: string | null;
-      kind: string;
-      prior_kind: string | null;
-    }>();
+  const results = await changedObservations(
+    env,
+    job,
+    store,
+    PCLOUD_DELTA_MAX_FILES + 1,
+  );
   if (!results.length) return { reason: fallback("VERSION_MISMATCH") };
   if (results.length > PCLOUD_DELTA_MAX_FILES)
     return {

@@ -1,4 +1,4 @@
-# Incremental updates for extended pCloud indexes (#100, #129, #130, #133)
+# Incremental updates for extended pCloud indexes (#100, #129, #130, #133, #135)
 
 After a complete scoped folder scan, a small update to an extended pCloud
 index can publish into the active D1 store. The scan and both confirmation
@@ -19,6 +19,19 @@ again as described below. In both cases other notes' inbound links retain the
 same targets. A changed title or alias triggers a staged rebuild, as do strict
 semantic requests, incompatible index or embedding generations, and explicit
 rebuilds.
+
+## Unchanged complete scans
+
+A complete scan whose source signature equals the stored one finishes without
+a publication. A selective publication has no complete observation to sign, so
+it stores its source policy instead (#135). When the next complete scan has the
+same policy, compare it with the active index: the source count and every
+path, kind, size, modified time and version must match. If they do, keep the
+current publication, store the complete signature, and renew the verification
+time and diff baseline as for any unchanged scan. A different policy, any
+source difference, strict semantic work or an explicit rebuild follows the
+normal update path. Selective publications from earlier versions did not
+store their policy, so the first unchanged scan after one can still rebuild.
 
 ## Links in added and edited notes
 

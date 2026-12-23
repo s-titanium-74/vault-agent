@@ -758,3 +758,87 @@ it("keeps the previous links when an edited source changes just before publicati
   ]);
   await expectRebuildParity();
 }, 120000);
+
+const verifiedAt = () =>
+  db
+    .prepare("SELECT full_verified_at FROM ingestion_state")
+    .first<number>("full_verified_at");
+const expired = {
+  from: "selective",
+  to: "scan",
+  stage: "detection",
+  code: "BASELINE_EXPIRED",
+};
+
+it.each<[string, [string, string | null][]]>([
+  ["edit", [["Notes/Small0.md", "# Small 0\n\nAn edited kumquat.\n"]]],
+  ["addition", [["Notes/Extra.md", "# Extra\n\nAn added kumquat.\n"]]],
+  ["deletion", [["Notes/Extra.md", null]]],
+])(
+  "finishes an unchanged complete scan without a rebuild after a selective %s (#135)",
+  async (label, entries) => {
+    await change(entries);
+    expect(await publish(label)).toMatchObject({
+      path: "incremental",
+      transitions: [],
+    });
+    const active = await store();
+    const publications = await db.prepare("SELECT * FROM publications").all();
+
+    // The second scan compares complete signatures.
+    for (let n = 0; n < 2; n++) {
+      await expireBaseline();
+      await db.prepare("UPDATE ingestion_state SET full_verified_at=0").run();
+      expect((await publish("verification")).transitions).toEqual([expired]);
+      expect(await store()).toBe(active);
+      expect(
+        (await db.prepare("SELECT * FROM publications").all()).results,
+      ).toEqual(publications.results);
+      expect(await verifiedAt()).toBeGreaterThan(0);
+      expect(
+        await db
+          .prepare("SELECT captured_at FROM pcloud_diff_baseline")
+          .first<number>("captured_at"),
+      ).toBeGreaterThan(0);
+    }
+    await expectRebuildParity();
+  },
+  120000,
+);
+
+it("rebuilds after a selective update when the policy or sources differ (#135)", async () => {
+  const active = async (text: string) => {
+    await change([["Notes/Small1.md", `# Small 1\n\n${text}\n`]]);
+    expect((await publish("edit")).path).toBe("incremental");
+    await expireBaseline();
+    return store();
+  };
+  // Another policy, and the format that did not record one.
+  for (const signature of [
+    `pcloud-selective-v2:${"0".repeat(64)}:${"1".repeat(64)}`,
+    "2".repeat(64),
+  ]) {
+    const before = await active(`Policy ${signature.length}.`);
+    await db
+      .prepare("UPDATE ingestion_state SET signature=?")
+      .bind(signature)
+      .run();
+    expect((await publish("policy")).transitions).toEqual([
+      expired,
+      {
+        from: "scan",
+        to: "rebuild",
+        stage: "planning",
+        code: "VERSION_MISMATCH",
+      },
+    ]);
+    expect(await store()).not.toBe(before);
+  }
+  const before = await active("Membership.");
+  api.files.delete("Notes/Small2.md");
+  expect((await publish("removed")).transitions.at(-1)).toMatchObject({
+    to: "rebuild",
+    code: "MEMBERSHIP_CHANGED",
+  });
+  expect(await store()).not.toBe(before);
+}, 120000);
