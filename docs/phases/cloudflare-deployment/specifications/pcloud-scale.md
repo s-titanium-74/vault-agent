@@ -263,6 +263,17 @@ retire the abandoned staging revision through normal cleanup, and allow up to
 two full reconciliations before requiring a new job. Both validation passes
 must succeed before the active revision changes.
 
+A job that exhausts these reconciliations fails with
+`SOURCE_REVISION_MISMATCH`. The source kept changing, so Cron starts a new job
+by itself after 5 minutes, then 30 minutes, 2 hours, and every 6 hours while
+consecutive scheduled jobs keep failing this way. The intervals bound D1
+writes when a source never settles. The count and deadline are saved with the
+failed job, and a completed job ends the sequence. An older failed job without
+a deadline is due at once. A manual index or reindex starts immediately. Ticks
+before the deadline make no source request and log `deferred` with the job's
+`errorCode`. Other permanent source and index limit failures still require an
+administrator to start a new job, and their ticks log the same field.
+
 Job status exposes the current stage, progress, error, `retryAt` (Unix epoch
 milliseconds, or null) and `sourceRecovery` (the last repair or reconciliation
 reason, or null). Deployment detection also exposes the retry deadline. A job

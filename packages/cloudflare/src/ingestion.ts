@@ -151,6 +151,8 @@ type Data = {
   };
   pcloudResign?: boolean;
   stopPCloudCron?: boolean;
+  pcloudRestartCount?: number;
+  pcloudRestartAt?: number;
 };
 type Job = {
   id: string;
@@ -240,6 +242,8 @@ const indexRowLimitErrors = [
   "INDEX_CHUNK_ROW_TOO_LARGE",
 ];
 const revisionPattern = /^[a-f0-9]{64}$/;
+// A source that never settles must not consume the daily D1 write allowance.
+const PCLOUD_RESTART_MINUTES = [5, 30, 120, 360];
 const uuidPattern =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 function assertId(id: string) {
@@ -264,11 +268,13 @@ function publicJob(row: Job) {
           ? "Reduce the source file size, then start a new scan."
           : row.error && indexRowLimitErrors.includes(row.error)
             ? "Reduce the note or chunk index row size, then start a new index job."
-            : d.stopPCloudCron
-              ? (d.sourceRetryCount ?? 0) >= 7
-                ? "Source retry limit reached. Resolve the source error, then start a new index job."
-                : "Resolve the source error, then start a new index job."
-              : undefined;
+            : row.state === "failed" && d.pcloudRestartAt
+              ? "The source kept changing. Cron will start a new scan automatically, or start a new index job."
+              : d.stopPCloudCron
+                ? (d.sourceRetryCount ?? 0) >= 7
+                  ? "Source retry limit reached. Resolve the source error, then start a new index job."
+                  : "Resolve the source error, then start a new index job."
+                : undefined;
   return {
     jobId: row.id,
     state: row.state,
@@ -398,7 +404,7 @@ async function pcloudSizePage(
 // One statement captures the durable reader/writer state on either side of LIST.
 async function detectionFence(env: Env) {
   return env.DB.prepare(
-    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.stopPCloudCron') AS stop_pcloud_cron,(json_extract(j.data,'$.pcloudDiffBaseline.captured_at') IS NOT NULL OR json_extract(j.data,'$.pcloudDiffFailure.scope') IS NOT NULL) AS diff_recorded,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
+    "SELECT s.job,s.signature,s.error,j.state,j.checkpoint,json_extract(j.data,'$.stopPCloudCron') AS stop_pcloud_cron,json_extract(j.data,'$.pcloudRestartAt') AS pcloud_restart_at,(json_extract(j.data,'$.pcloudDiffBaseline.captured_at') IS NOT NULL OR json_extract(j.data,'$.pcloudDiffFailure.scope') IS NOT NULL) AS diff_recorded,d.revision AS store,p.snapshot,p.epoch,(SELECT id FROM ingestion_jobs WHERE kind='upload' AND state='applying' ORDER BY created LIMIT 1) AS upload FROM ingestion_state s LEFT JOIN ingestion_jobs j ON j.id=s.job LEFT JOIN deployment d ON d.id=1 LEFT JOIN publications p ON p.store=d.revision WHERE s.id=1",
   ).first<{
     job: string | null;
     signature: string | null;
@@ -406,12 +412,24 @@ async function detectionFence(env: Env) {
     state: string | null;
     checkpoint: number | null;
     stop_pcloud_cron: number | null;
+    pcloud_restart_at: number | null;
     diff_recorded: number | null;
     store: string | null;
     snapshot: string | null;
     epoch: number | null;
     upload: string | null;
   }>();
+}
+
+/** Whether a failed pCloud scan keeps Cron from starting another one. */
+function pcloudCronHeld(
+  state: NonNullable<Awaited<ReturnType<typeof detectionFence>>>,
+) {
+  if (state.state !== "failed") return false;
+  // Jobs that failed before restarts were scheduled have no deadline.
+  return state.error === "SOURCE_REVISION_MISMATCH"
+    ? Date.now() < (state.pcloud_restart_at ?? 0)
+    : !!state.stop_pcloud_cron;
 }
 
 async function probeSources(env: Env, deadline: number): Promise<SourceProbe> {
@@ -955,8 +973,11 @@ async function startScan(
   const existing = await env.DB.prepare(
     "SELECT job FROM ingestion_state WHERE id=1",
   ).first<{ job: string | null }>();
+  let restartCount: number | undefined;
   if (existing?.job) {
     const job = await getJob(env, existing.job);
+    if (probe && job.state === "failed")
+      restartCount = (JSON.parse(job.data) as Data).pcloudRestartCount;
     if (!["complete", "failed"].includes(job.state)) {
       if (
         force ||
@@ -971,6 +992,7 @@ async function startScan(
   const data = await newData(env, await active(env));
   data.force = force;
   data.requireEmbeddings = requireEmbeddings;
+  data.pcloudRestartCount = restartCount;
   const selective = probe?.selective;
   if (
     probe?.diffFailure &&
@@ -1202,11 +1224,21 @@ export async function advance(env: Env, id: string, checkpoint?: number) {
     delete retry.sourceRetryAt;
     if (pcloudScan) {
       // Writer races and deploy changes can be replanned by the next tick.
+      const sourceChanged = code === "SOURCE_REVISION_MISMATCH";
       retry.stopPCloudCron =
-        code.startsWith("SOURCE_") ||
+        (code.startsWith("SOURCE_") && !sourceChanged) ||
         code === "INDEX_STORAGE_FULL" ||
         code === "INDEX_BUDGET_EXCEEDED" ||
         indexRowLimitErrors.includes(code);
+      if (sourceChanged) {
+        retry.pcloudRestartCount = Math.min(
+          (retry.pcloudRestartCount ?? 0) + 1,
+          PCLOUD_RESTART_MINUTES.length,
+        );
+        retry.pcloudRestartAt =
+          Date.now() +
+          PCLOUD_RESTART_MINUTES[retry.pcloudRestartCount - 1]! * 60_000;
+      }
       retry.sourceRecovery = d.sourceRecovery;
       retry.pcloudTransitions = d.pcloudTransitions;
     }
@@ -1500,6 +1532,7 @@ async function step(
       sourceRecovery: reason,
       pcloudTransitions: d.pcloudTransitions,
       pcloudReconciliations: reconciliations,
+      pcloudRestartCount: d.pcloudRestartCount,
     });
   };
   const recoverPCloudFile = async (entry: Entry, error: unknown) => {
@@ -3012,6 +3045,7 @@ export async function tick(
       !["complete", "failed"].includes(state.state)
         ? state.job
         : null);
+    const held = !resumed && isPCloud(env) && !!state && pcloudCronHeld(state);
     const probe = resumed
       ? {
           result: "resumed" as const,
@@ -3019,7 +3053,7 @@ export async function tick(
           pages: 0,
           syncReason: "resume" as const,
         }
-      : state?.state === "failed" && state.stop_pcloud_cron && isPCloud(env)
+      : held
         ? {
             result: "deferred" as const,
             files: 0,
@@ -3032,7 +3066,7 @@ export async function tick(
       probe.syncReason ??
       (probe.result === "unchanged" ? "no_changes" : "full_verification");
     let failure: string | undefined;
-    let waiting: string | undefined;
+    let waiting = held && state?.error ? logCode(state.error) : undefined;
     let completed = false;
     enter("ingestion");
     if (
