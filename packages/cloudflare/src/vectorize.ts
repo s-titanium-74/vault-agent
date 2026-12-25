@@ -16,12 +16,21 @@ import {
   ProviderOperations,
   validVector,
 } from "./provider.js";
+import {
+  SHARED_VECTOR_LAYOUT,
+  sharedVectorIdentity,
+} from "./shared-vectors.js";
 
 export type VectorBinding = Pick<
   Vectorize,
   "query" | "getByIds" | "upsert" | "deleteByIds" | "describe"
 >;
+/**
+ * Searches both vector layouts. Vector IDs and mutations here belong to the
+ * revision-based layout; shared-vectors.ts maintains shared vectors.
+ */
 export class VectorizeStore implements VectorStore {
+  private layout?: Promise<number | null>;
   readonly vaultId: string;
   readonly minimumScore = 0;
   constructor(
@@ -54,6 +63,14 @@ export class VectorizeStore implements VectorStore {
           : [(await this.identity()).namespace, chunkId],
       ),
     );
+  }
+  private vectorLayout() {
+    return (this.layout ??= this.metadata.db
+      .prepare(
+        "SELECT vector_layout FROM embedding_generations WHERE revision=?",
+      )
+      .bind(this.metadata.revision)
+      .first<number>("vector_layout"));
   }
   async available() {
     if (
@@ -100,7 +117,10 @@ export class VectorizeStore implements VectorStore {
       limit < 1
     )
       throw new EmbeddingProviderError("Cloud vectors are unavailable.");
-    const { generation, namespace } = await this.identity();
+    const shared = (await this.vectorLayout()) === SHARED_VECTOR_LAYOUT;
+    const { generation, namespace } = shared
+      ? await sharedVectorIdentity(this.vaultId, this.modelRevision)
+      : await this.identity();
     const candidateLimit = filters ? 100 : Math.min(100, limit);
     this.operations.counts.vectorQueries++;
     const response = await this.operations.run(() =>
@@ -116,6 +136,7 @@ export class VectorizeStore implements VectorStore {
     const matches = response.matches.slice(0, candidateLimit);
     this.operations.counts.vectorCandidates += matches.length;
     if (!matches.length) return [];
+    if (shared) return this.sharedMatches(matches, limit, filters);
     const records = await this.operations.run(() =>
       this.index!.getByIds(matches.map((m) => m.id)),
     );
@@ -172,6 +193,42 @@ export class VectorizeStore implements VectorStore {
         throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
       seen.add(match.id);
       results.push({ chunk_id: chunkId, distance: 1 - match.score });
+    }
+    return results.slice(0, limit);
+  }
+  /** D1 decides which chunks a returned ID stands for. */
+  private async sharedMatches(
+    matches: VectorizeMatch[],
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ) {
+    const scores = new Map(
+      matches
+        .filter(({ score }) => score >= -1 && score <= 1)
+        .map(({ id, score }) => [id, score]),
+    );
+    if (!scores.size) return [];
+    const results: { chunk_id: string; distance: number }[] = [];
+    for (const row of await this.metadata.sharedVectorCandidates(
+      [...scores.keys()],
+      filters,
+    )) {
+      if (
+        !this.metadata.searchable(row.chunk_path) ||
+        !this.metadata.searchable(row.note_path) ||
+        (filters &&
+          !noteMatchesSearchFilters(JSON.parse(String(row.note_data)), filters))
+      )
+        continue;
+      if (
+        typeof row.source_digest !== "string" ||
+        row.source_digest !== row.note_hash
+      )
+        throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
+      results.push({
+        chunk_id: String(row.chunk_id),
+        distance: 1 - scores.get(String(row.vector_id))!,
+      });
     }
     return results.slice(0, limit);
   }

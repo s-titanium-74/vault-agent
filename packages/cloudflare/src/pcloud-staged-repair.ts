@@ -1,8 +1,5 @@
-import * as core from "@vault-agent/core/portable";
 import type { Env } from "./config.js";
-import { D1MetadataStore } from "./d1.js";
 import { pcloudFtsDelete } from "./pcloud-delta.js";
-import { VectorizeStore } from "./vectorize.js";
 
 type Observed = { size: number; version: string; updated: string };
 type Candidate = {
@@ -53,8 +50,6 @@ export async function prepareStagedPCloudChange(
   env: Env,
   job: string,
   revision: string,
-  manifest: core.IndexManifest,
-  semantic: boolean,
   change: Candidate,
 ) {
   const { path, note_id: noteId, observation } = change;
@@ -65,27 +60,6 @@ export async function prepareStagedPCloudChange(
     .all<{ chunk_id: string }>();
   if (chunks.length) {
     const ids = chunks.map(({ chunk_id }) => chunk_id);
-    if (semantic) {
-      const vectors = new VectorizeStore(
-        env.VECTORS,
-        new D1MetadataStore(
-          env.DB,
-          env.VAULT_ID,
-          revision,
-          manifest,
-          () => true,
-        ),
-        env.EMBEDDING_MODEL_REVISION,
-      );
-      const externalIds = await Promise.all(ids.map((id) => vectors.id(id)));
-      const external = await vectors.operations.run(() =>
-        env.VECTORS!.getByIds(externalIds),
-      );
-      if (external.length) {
-        await vectors.delete(ids);
-        return { done: false, chunksRemoved: 0, statements: [] };
-      }
-    }
     const selected = JSON.stringify(ids);
     return {
       done: false,
@@ -93,7 +67,7 @@ export async function prepareStagedPCloudChange(
       statements: [
         ...ids.flatMap((id) => pcloudFtsDelete(env, revision, id, true)),
         env.DB.prepare(
-          "DELETE FROM ingestion_vectors WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
+          "DELETE FROM vector_members WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
         ).bind(revision, selected),
         env.DB.prepare(
           "DELETE FROM chunks WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",

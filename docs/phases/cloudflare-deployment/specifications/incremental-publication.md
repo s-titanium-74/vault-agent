@@ -198,6 +198,10 @@ copy the full live index on every edit.
 
 ## Optional Vectorize catch-up
 
+[Shared vectors](shared-vectors.md) (#146) replaces the namespace, vector ID and
+receipt rules in this section. An active index with revision-based vectors is
+not updated incrementally; its next change runs a full build.
+
 For ordinary optional-semantic updates, commit lexical data and expected vector
 membership first. Invalidate removed/replaced membership in that same transaction
 and enqueue changed embedding inputs durably. Unchanged valid vectors remain

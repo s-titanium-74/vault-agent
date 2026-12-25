@@ -4,8 +4,8 @@ import * as core from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
 import { boundedBytes, CloudError } from "./errors.js";
 import { descriptor } from "./provider.js";
-import { D1MetadataStore, ftsName } from "./d1.js";
-import { VectorizeStore } from "./vectorize.js";
+import { ftsName } from "./d1.js";
+import { addSharedVectors } from "./shared-vectors.js";
 import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 import {
   checkPCloudRows,
@@ -174,9 +174,7 @@ export type DeltaFtsWrites = {
 
 export async function prepareDeltaChunkWrites(
   env: Env,
-  job: string,
   store: string,
-  manifest: core.IndexManifest,
   semantic: boolean,
   previous: readonly core.IndexRow[],
   delta: ReturnType<typeof core.prepareIndexDelta>,
@@ -200,36 +198,10 @@ export async function prepareDeltaChunkWrites(
   const statements: D1PreparedStatement[] = [];
   let lexicalBytes = 0;
   const lexicalInserts: D1PreparedStatement[] = [];
-  const vectors = new VectorizeStore(
-    env.VECTORS,
-    new D1MetadataStore(
-      env.DB,
-      env.VAULT_ID,
-      store,
-      manifest,
-      config(env).allowed,
-      true,
-    ),
-    env.EMBEDDING_MODEL_REVISION,
-  );
   // Only rows with changed lexical input need FTS writes.
   const priorChunks = new Map(previous.map((r) => [String(r.chunk_id), r]));
   const changedChunks = [...delta.removals, ...delta.upserts];
-  const work =
-    semantic && changedChunks.length
-      ? new Map(
-          (
-            await env.DB.prepare(
-              "SELECT chunk_id,vector_id FROM vector_work WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
-            )
-              .bind(
-                store,
-                JSON.stringify(changedChunks.map((row) => row.chunk_id)),
-              )
-              .all<{ chunk_id: string; vector_id: string }>()
-          ).results.map((row) => [row.chunk_id, row.vector_id]),
-        )
-      : new Map<string, string>();
+  const inputKeys: string[] = [];
   for (const c of changedChunks) {
     const id = String(c.chunk_id),
       old = priorChunks.get(id);
@@ -243,44 +215,23 @@ export async function prepareDeltaChunkWrites(
         lexicalInserts.push(...fts.insert(id, text, normalized, !!old));
       }
     }
-    if (
-      semantic &&
-      (removed ||
-        !old ||
-        old.embedding_input_text !== c.embedding_input_text ||
-        old.content_hash !== c.content_hash)
-    ) {
-      if (old)
-        statements.push(
-          env.DB.prepare(
-            "INSERT OR REPLACE INTO retired_vectors VALUES(?,?)",
-          ).bind(work.get(id) ?? (await vectors.id(id)), Date.now()),
-        );
+    if (semantic && removed)
       statements.push(
         env.DB.prepare(
-          "DELETE FROM ingestion_vectors WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-        env.DB.prepare(
-          "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
+          "DELETE FROM vector_members WHERE revision=? AND chunk_id=?",
         ).bind(store, id),
       );
-      if (!removed) {
-        const key = await core.embeddingInputKey(
-          descriptor(env.EMBEDDING_MODEL_REVISION),
-          String(c.embedding_input_text),
-        );
-        statements.push(
-          env.DB.prepare(
-            "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'pending')",
-          ).bind(
-            store,
-            id,
-            key,
-            c.content_hash,
-            await vectors.id(id, key, job),
-          ),
-        );
-      }
+    else if (semantic && old?.embedding_input_text !== c.embedding_input_text) {
+      const key = await core.embeddingInputKey(
+        descriptor(env.EMBEDDING_MODEL_REVISION),
+        String(c.embedding_input_text),
+      );
+      inputKeys.push(key);
+      statements.push(
+        env.DB.prepare(
+          "INSERT OR REPLACE INTO vector_members(revision,chunk_id,input_key) VALUES(?,?,?)",
+        ).bind(store, id, key),
+      );
     }
     if (removed)
       statements.push(
@@ -289,6 +240,7 @@ export async function prepareDeltaChunkWrites(
         ).bind(store, id),
       );
   }
+  if (inputKeys.length) statements.push(await addSharedVectors(env, inputKeys));
   return { statements, lexicalInserts, lexicalBytes };
 }
 
@@ -396,15 +348,7 @@ export async function prepareDeltaCommit(
   manifest.noteCount = linked.length;
   manifest.chunkCount = targetChunks.length;
   const { statements, lexicalInserts, lexicalBytes } =
-    await prepareDeltaChunkWrites(
-      env,
-      job,
-      store,
-      manifest,
-      semantic,
-      beforeChunks,
-      cd,
-    );
+    await prepareDeltaChunkWrites(env, store, semantic, beforeChunks, cd);
   let bytes = lexicalBytes;
   for (const n of nd.removals)
     statements.push(

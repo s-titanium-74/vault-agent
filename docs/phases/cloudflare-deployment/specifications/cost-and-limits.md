@@ -165,7 +165,9 @@ source edits and CLI staging must be added to Worker counters.
 For semantic scenarios, use the actual retained vector count times 1024 for
 stored dimensions. Queried dimensions include queries plus the insertion work
 specified by Vectorize pricing. Visibility queries, retries, initial indexing,
-full rebuilds and retained old generations contribute. Existing [hosted semantic
+and changed inputs of full rebuilds contribute. [Shared vectors](shared-vectors.md)
+limit the stored count to distinct inputs, plus unused vectors until their
+deletion. The upgrade from revision-based vectors temporarily stores both sets. Existing [hosted semantic
 smoke](remote-ingestion-smoke-2026-10-29.md) observed seven vector upserts and four
 AI inputs across initial/rebuild/update/deletion/query, including zero ingestion
 AI inputs for identical rebuild/deletion; it did not measure provider-billed

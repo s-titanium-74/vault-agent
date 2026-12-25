@@ -15,6 +15,7 @@ import {
 import { INLINE_NOTE_BYTES, jsonBytes, utf8Bytes } from "./index-row-limits.js";
 import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 import { resolvePCloudDeltaLinks } from "./pcloud-links.js";
+import { SHARED_VECTOR_LAYOUT } from "./shared-vectors.js";
 
 export const PCLOUD_DELTA_MAX_FILES = 8;
 export const PCLOUD_DELTA_COMPARE_CHUNKS = 128;
@@ -63,7 +64,7 @@ export async function pcloudDeltaParent(
   semantic: boolean,
 ) {
   const parent = await env.DB.prepare(
-    `SELECT z.entry_count,s.manifest,g.state,g.descriptor
+    `SELECT z.entry_count,s.manifest,g.state,g.descriptor,g.vector_layout
      FROM pcloud_snapshot_sizes z JOIN snapshots s ON s.revision=z.revision
      LEFT JOIN embedding_generations g ON g.revision=s.revision
      WHERE z.revision=? AND z.fts_lookup=1`,
@@ -74,6 +75,7 @@ export async function pcloudDeltaParent(
       manifest: string;
       state: string | null;
       descriptor: string | null;
+      vector_layout: number | null;
     }>();
   if (!parent) return null;
   const manifest = JSON.parse(parent.manifest) as core.IndexManifest;
@@ -88,6 +90,7 @@ export async function pcloudDeltaParent(
   if (
     semantic
       ? parent.state !== "ready" ||
+        parent.vector_layout !== SHARED_VECTOR_LAYOUT ||
         parent.descriptor !== JSON.stringify(expected) ||
         manifest.embeddingModel !== expected.model ||
         manifest.embeddingDimension !== expected.dimension
@@ -531,9 +534,7 @@ export async function preparePCloudDeltaCommit(
   const { statements, lexicalInserts, lexicalBytes } =
     await prepareDeltaChunkWrites(
       env,
-      job,
       store,
-      manifest,
       semantic,
       previousChunks,
       chunkDelta,

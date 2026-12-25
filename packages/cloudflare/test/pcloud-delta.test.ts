@@ -181,18 +181,19 @@ async function seed(
       ),
       db
         .prepare(
-          "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'ready')",
+          "INSERT INTO vector_members(revision,chunk_id,input_key) VALUES(?,?,?)",
         )
-        .bind(
-          store,
-          chunk.chunk_id,
-          "synthetic-input",
-          chunk.content_hash,
-          `old-${chunk.chunk_id}`,
-        ),
+        .bind(store, chunk.chunk_id, `old-${chunk.chunk_id}`),
+      db
+        .prepare(
+          "INSERT OR IGNORE INTO shared_vectors(vector_id,input_key,state) VALUES(?,?,'ready')",
+        )
+        .bind(`${store}-${chunk.chunk_id}`, `old-${chunk.chunk_id}`),
     ]),
     db
-      .prepare("INSERT INTO embedding_generations VALUES(?,?,?,'ready')")
+      .prepare(
+        "INSERT INTO embedding_generations(revision,generation,descriptor,state,vector_layout) VALUES(?,?,?,'ready',2)",
+      )
       .bind(
         store,
         await core.contentRevision(JSON.stringify(model)),
@@ -315,7 +316,7 @@ it("publishes changed chunks using mapped FTS rows while preserving link targets
     (
       await db
         .prepare(
-          "SELECT COUNT(*) AS ready FROM vector_work WHERE revision=? AND state='ready'",
+          "SELECT COUNT(*) AS ready FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=? AND v.state='ready'",
         )
         .bind(store)
         .first()
@@ -325,19 +326,12 @@ it("publishes changed chunks using mapped FTS rows while preserving link targets
     (
       await db
         .prepare(
-          "SELECT COUNT(*) AS pending FROM vector_work WHERE revision=? AND state='pending'",
+          "SELECT COUNT(*) AS pending FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=? AND v.state='pending'",
         )
         .bind(store)
         .first()
     )?.pending,
   ).toBe(replacement.chunks.length - 1);
-  expect(
-    (
-      await db
-        .prepare("SELECT COUNT(*) AS retired FROM retired_vectors")
-        .first()
-    )?.retired,
-  ).toBe(initial.original.chunks.length - 1);
 
   const shrink = await staged("shrink-job", initial, text("crabapple", 1));
   const narrower = await preparePCloudDeltaCommit(
@@ -614,7 +608,7 @@ it("admits exactly the SQL statement limit including its reserve", async () => {
   // Vector bookkeeping consumes the same budget.
   expect(semantic).toMatchObject({
     fits: false,
-    reason: { code: "STATEMENT_LIMIT", observed: 13 + 48 * 9 },
+    reason: { code: "STATEMENT_LIMIT", observed: 14 + 48 * 6 },
   });
 });
 

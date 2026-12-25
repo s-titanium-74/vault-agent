@@ -2,8 +2,9 @@ import { it, expect } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
 import { readFile, readdir } from "node:fs/promises";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { VAULT_ID } from "../scripts/fixture.js";
+import { sharedVectorIdentity } from "../src/shared-vectors.js";
 import { SyntheticPCloud } from "../../core/test/helpers/pcloud.js";
 import { noteIdFromPath } from "@vault-agent/core/portable";
 
@@ -110,15 +111,15 @@ it("retains visible vectors for untouched pCloud chunks during staged repair", a
       job = await advance();
     expect(job.state, JSON.stringify(job.error)).toBe("validating");
     const target = job.targetRevision;
-    const receipt = async (path: string) =>
+    const vectorId = async (path: string) =>
       db
         .prepare(
-          "SELECT receipt FROM ingestion_vectors WHERE revision=? AND chunk_id=? AND visible=1",
+          "SELECT v.vector_id FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=? AND m.chunk_id=? AND v.state='ready'",
         )
         .bind(target, `${await noteIdFromPath(path)}:0`)
-        .first<string>("receipt");
-    const pear = await receipt("Notes/Pear.md");
-    const apple = await receipt("Notes/Apple.md");
+        .first<string>("vector_id");
+    const pear = await vectorId("Notes/Pear.md");
+    const apple = await vectorId("Notes/Apple.md");
     expect(pear).toEqual(expect.any(String));
     expect(apple).toEqual(expect.any(String));
     api.set("Notes/Apple.md", "# Apple\n\nSynthetic evergreen grove.");
@@ -130,9 +131,9 @@ it("retains visible vectors for untouched pCloud chunks during staged repair", a
       targetRevision: target,
       sourceRecovery: "SOURCE_VALIDATION_REOBSERVED",
     });
-    expect(await receipt("Notes/Pear.md")).toBe(pear);
-    expect(await receipt("Notes/Apple.md")).not.toBe(apple);
-    expect(await receipt("Notes/Apple.md")).toEqual(expect.any(String));
+    expect(await vectorId("Notes/Pear.md")).toBe(pear);
+    expect(await vectorId("Notes/Apple.md")).not.toBe(apple);
+    expect(await vectorId("Notes/Apple.md")).toEqual(expect.any(String));
     expect(
       await db.prepare("SELECT calls FROM synthetic_usage").first("calls"),
     ).toBe(3);
@@ -258,7 +259,9 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     for (let n = 0; n < 100; n++) {
       job = await step(job);
       const count = await db
-        .prepare("SELECT count(*) AS n FROM ingestion_vectors")
+        .prepare(
+          "SELECT count(*) AS n FROM shared_vectors WHERE submitted IS NOT NULL",
+        )
         .first<{ n: number }>();
       if (count!.n) break;
     }
@@ -266,10 +269,10 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(
       await db
         .prepare(
-          "SELECT count(*) AS n,count(DISTINCT receipt) AS receipts FROM ingestion_vectors",
+          "SELECT count(*) AS n,count(DISTINCT submitted) AS batches FROM shared_vectors",
         )
         .first(),
-    ).toMatchObject({ n: 2, receipts: 1 });
+    ).toMatchObject({ n: 2, batches: 1 });
     expect(
       await db.prepare("SELECT calls,runs FROM synthetic_usage").first(),
     ).toMatchObject({ calls: 2, runs: 1 });
@@ -286,9 +289,15 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
       (await db.prepare("SELECT calls FROM synthetic_usage").first())!.calls,
     ).toBe(2);
     const firstRevision = job.targetRevision;
-    // Force rebuild, using persisted input cache rather than hosted inference again.
+    // An unchanged rebuild uses the existing vectors.
+    const vectorIds = async () =>
+      (
+        await db.prepare("SELECT id FROM synthetic_vectors ORDER BY id").all()
+      ).results.map((row) => row.id);
+    const initialVectors = await vectorIds();
     const rebuild = (await req("/reindex", {})).data;
     await finish(rebuild);
+    expect(await vectorIds()).toEqual(initialVectors);
     expect(
       (await db.prepare("SELECT calls FROM synthetic_usage").first())!.calls,
     ).toBe(2);
@@ -326,20 +335,13 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(JSON.stringify(search)).not.toContain("Pear");
     expect(search.data.results).toHaveLength(1);
     expect(
-      (await db
-        .prepare(
-          "SELECT count(*) AS n FROM synthetic_vectors WHERE namespace IN (SELECT namespace FROM synthetic_vectors GROUP BY namespace)",
-        )
-        .first())!.n,
-    ).toBeGreaterThan(1);
-    expect(
       (await db.prepare("SELECT revision FROM deployment").first())!.revision,
     ).not.toBe(firstRevision);
-    // Invalid persisted vectors are regenerated and repaired before retrying the step.
+    // A rebuild creates a vector again when Vectorize no longer has it.
     const callsBeforeRepair = Number(
       (await db.prepare("SELECT calls FROM synthetic_usage").first())!.calls,
     );
-    await db.prepare("UPDATE embedding_cache SET values_json='[1]'").run();
+    await db.prepare("DELETE FROM synthetic_vectors").run();
     await finish((await req("/reindex", { requireEmbeddings: true })).data);
     expect(
       Number(
@@ -363,10 +365,10 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(
       (await db
         .prepare(
-          "SELECT state FROM vector_work WHERE revision=(SELECT revision FROM deployment)",
+          "SELECT v.error FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment) AND v.state='pending'",
         )
-        .first())!.state,
-    ).toBe("failed");
+        .first())!.error,
+    ).toBe("EMBEDDING_UNAVAILABLE");
     expect((await req("/status")).data.deployment.semantic.state).toBe(
       "failed",
     );
@@ -406,7 +408,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     await finish(await start());
     const oldWork = (await db
       .prepare(
-        "SELECT * FROM vector_work WHERE revision=(SELECT revision FROM deployment)",
+        "SELECT * FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment)",
       )
       .first())!;
     await bucket.put(
@@ -416,36 +418,30 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     await finish(await start());
     const newWork = (await db
       .prepare(
-        "SELECT * FROM vector_work WHERE revision=(SELECT revision FROM deployment)",
+        "SELECT * FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment)",
       )
       .first())!;
-    expect(newWork.content_hash).toBe(oldWork.content_hash);
+    expect(newWork.chunk_id).toBe(oldWork.chunk_id);
     expect(newWork.input_key).not.toBe(oldWork.input_key);
     expect(newWork.vector_id).not.toBe(oldWork.vector_id);
     // Simulate the superseded writer finishing its immutable upsert late.
-    const record = JSON.parse(
-      (await db.prepare("SELECT data FROM synthetic_vectors LIMIT 1").first())!
-        .data as string,
+    const { namespace, generation } = await sharedVectorIdentity(
+      VAULT_ID,
+      "operator-v1",
     );
-    record.id = oldWork.vector_id;
-    record.namespace = createHash("sha256")
-      .update(
-        JSON.stringify([
-          VAULT_ID,
-          oldWork.revision,
-          record.metadata.generation,
-        ]),
-      )
-      .digest("hex");
-    record.metadata = {
-      ...record.metadata,
-      chunkId: oldWork.chunk_id,
-      contentHash: oldWork.content_hash,
-      inputKey: oldWork.input_key,
-    };
+    const id = String(oldWork.vector_id);
     await db
       .prepare("INSERT OR REPLACE INTO synthetic_vectors VALUES(?,?,?)")
-      .bind(record.id, record.namespace, JSON.stringify(record))
+      .bind(
+        id,
+        namespace,
+        JSON.stringify({
+          id,
+          namespace,
+          values: Array.from({ length: 1024 }, (_, i) => (i === 0 ? 1 : 0)),
+          metadata: { chunkId: id, generation },
+        }),
+      )
       .run();
     expect(
       (await req("/search", { query: "orchard", mode: "embedding" })).data
@@ -494,18 +490,36 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(
       partial.warnings.some((w: any) => w.code === "SEMANTIC_UPDATING"),
     ).toBe(true);
-    await db.prepare("UPDATE retired_vectors SET retired=0").run();
-    await req("/__tick");
-    await req("/__tick");
+    // Old revisions still wait for D1 cleanup, and its budget is spent.
+    await db
+      .prepare("UPDATE index_cleanup_budget SET day=date('now'),spent=1000000")
+      .run();
+    const makeDue = () =>
+      db
+        .prepare(
+          "UPDATE shared_vectors SET due=0 WHERE state IN ('retired','deleting')",
+        )
+        .run();
+    for (let n = 0; n < 3; n++) {
+      await req("/__tick");
+      await makeDue();
+    }
     expect(
-      (await db.prepare("SELECT count(*) AS n FROM retired_vectors").first())!
-        .n,
-    ).toBe(0);
-    const retained = (
+      (await db.prepare("SELECT count(*) AS n FROM snapshots").first())!.n,
+    ).toBeGreaterThan(1);
+    expect(
       await db
         .prepare(
-          "SELECT vector_id FROM vector_work WHERE revision=(SELECT revision FROM deployment) AND state='ready'",
+          `SELECT (SELECT count(*) FROM shared_vectors) AS vectors,
+           (SELECT count(*) FROM synthetic_vectors) AS stored,
+           (SELECT count(DISTINCT input_key) FROM vector_members
+            WHERE revision=(SELECT revision FROM deployment)) AS used`,
         )
+        .first(),
+    ).toEqual({ vectors: 2, stored: 2, used: 2 });
+    const retained = (
+      await db
+        .prepare("SELECT vector_id FROM shared_vectors WHERE state='ready'")
         .all()
     ).results;
     expect(retained.length).toBeGreaterThan(0);
