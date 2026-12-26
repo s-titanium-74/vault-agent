@@ -273,6 +273,10 @@ Embedding input text for each chunk is generated from:
 
 Arbitrary frontmatter fields are not included in embedding input text.
 
+Chunks whose content is empty or only whitespace are not embedded and store no
+vector. They do not count as missing embeddings. The next index update removes
+vectors that earlier versions stored for them, without a full rebuild.
+
 Embedding input text is capped at 8,000 characters.
 
 ### Bounded input-limit recovery (#90)

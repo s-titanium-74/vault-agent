@@ -40,6 +40,7 @@ import {
   type IndexedSource,
 } from "../portable/index-updates.js";
 import { createIndexLinkResolver } from "../portable/index-data.js";
+import { hasChunkText } from "../result-shared.js";
 import { EmbeddingProvider, validateEmbeddingEndpoint } from "../embedding.js";
 import { VaultDiscovery } from "../discovery.js";
 import { resolveVaultRelativePath, toVaultRelative } from "../pathsafety.js";
@@ -486,6 +487,7 @@ export async function updateLocalIndex(
       : [];
   });
   for (const p of prepared) chunkRows.push(...p.chunks);
+  const embeddable = chunkRows.filter(hasChunkText);
   const vectors: PreparedEmbedding[] = [];
   const required = options.requireEmbeddings ?? config.embedding.require;
   let dimension: number | null = null;
@@ -533,7 +535,7 @@ export async function updateLocalIndex(
       // Discover dimensions from completed preparation even without a manifest.
       const discoveryDescriptor = { ...descriptor, dimension: null };
       if (descriptor.dimension === null) {
-        for (const row of chunkRows) {
+        for (const row of embeddable) {
           const text = String(
             row.embedding_input_text ?? row.content ?? "",
           ).slice(0, CHUNK_EMBEDDING_INPUT_CAP);
@@ -548,8 +550,8 @@ export async function updateLocalIndex(
       }
       const batchSize = Math.min(8, descriptor.maxBatchSize);
       try {
-        for (let offset = 0; offset < chunkRows.length; offset += batchSize) {
-          const batch = chunkRows
+        for (let offset = 0; offset < embeddable.length; offset += batchSize) {
+          const batch = embeddable
             .slice(offset, offset + batchSize)
             .map((row) => ({
               chunkId: String(row.chunk_id),
@@ -669,6 +671,7 @@ export async function updateLocalIndex(
         )
           store.updateNoteLinks(row);
       }
+      store.skipEmptyChunkEmbeddings();
       if (vectors.length) {
         store.initVecTable(dimension!);
         store.storePreparedEmbeddings(vectors);

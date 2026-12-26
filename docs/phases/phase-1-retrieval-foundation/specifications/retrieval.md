@@ -111,6 +111,25 @@ Notes without searchable chunks, such as empty or oversized notes, may appear as
 
 Note body retrieval remains explicit through note retrieval endpoints and CLI commands.
 
+### Headings without text
+
+A heading that is followed directly by another heading, or by nothing, produces
+a chunk without text. Such a chunk is never a search or related result.
+
+- Semantic results leave it out. It has no embedding (see
+  [indexing](indexing.md#embedding-provider)).
+- A lexical match or a resolved link leads to the first following chunk with
+  text below the same heading. Search reads at most eight following chunks.
+- Without such a chunk, the result is a note-type result with the score and
+  reason of the match. It is left out when another result is a chunk of the same
+  note, and for `related` when it is the input note.
+- Several matches that lead to one chunk give one result, at the best position.
+  Lexical search reads further candidates until the limit is reached.
+
+The chunk stays in the index, so chunk IDs, chunk retrieval, heading paths and
+links do not change. Chunks with only a few characters of text are normal
+results. Their ranking has not been measured.
+
 ## Search API
 
 `POST /search` request body:

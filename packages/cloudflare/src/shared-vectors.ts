@@ -265,14 +265,15 @@ export type VectorBuildPosition = {
 /** Record a page of chunks and upload the inputs that have no usable vector. */
 async function uploadPage(env: Env, revision: string, cursor: string) {
   const { results: page } = await env.DB.prepare(
-    `SELECT chunk_id,json_extract(data,'$.embedding_input_text') AS text
+    `SELECT chunk_id,json_extract(data,'$.embedding_input_text') AS text,
+       json_extract(data,'$.content') AS content
      FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT ?`,
   )
     .bind(revision, cursor, CHUNK_PAGE)
-    .all<{ chunk_id: string; text: string }>();
+    .all<{ chunk_id: string; text: string; content: string }>();
   if (!page.length) return null;
   const chunks = await Promise.all(
-    page.map(async ({ chunk_id, text }) => ({
+    page.filter(core.hasChunkText).map(async ({ chunk_id, text }) => ({
       chunk_id,
       text,
       key: await vectorInputKey(env.EMBEDDING_MODEL_REVISION, text),
@@ -318,7 +319,8 @@ async function uploadPage(env: Env, revision: string, cursor: string) {
     vectors.has(key) ? [id] : [],
   );
   return {
-    cursor: members.at(-1)!.chunk_id,
+    // A complete page also passes its chunks without text.
+    cursor: (end < chunks.length ? members : page).at(-1)!.chunk_id,
     statements: [
       env.DB.prepare(
         `INSERT OR IGNORE INTO vector_members(revision,input_key,chunk_id)
