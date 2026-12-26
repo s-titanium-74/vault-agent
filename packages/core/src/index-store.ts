@@ -21,7 +21,6 @@ import {
   nativeTrigramCreateSql,
   nativeTrigramQuery,
   normalizeTrigramText,
-  TRIGRAM_MATCH_COUNT_SQL,
 } from "./portable/trigram.js";
 import { shortTermScan, shortTermScanSql } from "./portable/short-terms.js";
 import { hasChunkText } from "./result-shared.js";
@@ -633,7 +632,7 @@ export class IndexStore {
       const results = this.db
         .prepare(
           `WITH matches AS MATERIALIZED (
-          SELECT t.chunk_id, ${TRIGRAM_MATCH_COUNT_SQL} AS matched_grams
+          SELECT t.chunk_id, ${native.matchedSql} AS matched_grams
           FROM trigram_chunks t JOIN chunks c ON c.chunk_id=t.chunk_id
           WHERE trigram_chunks MATCH ? ${noteFilter.sql}
         ) SELECT chunk_id,matched_grams,? AS total_query_grams,
@@ -641,7 +640,6 @@ export class IndexStore {
           FROM matches WHERE coverage>=0.3 ORDER BY coverage DESC,chunk_id LIMIT ?`,
         )
         .all(
-          native.grams,
           native.match,
           ...noteFilter.params,
           native.count,

@@ -73,6 +73,36 @@ JSON, with additional per-note/per-chunk limits. A 2 MiB upload limit on Markdow
 does not imply that a maximally large note fits derived-row/chunk budgets.
 Full-size/long-note remote testing remains outstanding.
 
+## Rows read by search and related
+
+One lexical `search` or `related` request reads at most 10 D1 rows per indexed
+chunk, 10 per note and 1,000 more. The length of the query, the result limit and
+filters do not multiply this. A query with a one- or two-character term adds the
+[short term scan](../../phase-1-retrieval-foundation/specifications/retrieval.md#short-term-scan)
+with at most four more rows per chunk. Semantic work and result details are not
+part of this budget.
+
+`packages/cloudflare/test/read-budget.test.ts` checks the budget with 3,256
+synthetic chunks that share most trigrams. This is close to a worst case. Local
+D1 measurements of 2026-12-26 ([#151](https://github.com/s-titanium-74/vault-agent/issues/151)):
+
+| Request                                          | Rows read before | Rows read after |
+| ------------------------------------------------ | ---------------: | --------------: |
+| `search`, 1,000 characters, limit 10             |        1,175,914 |          16,510 |
+| `search`, 1,000 characters, limit 10, tag filter |       39,871,343 |          17,318 |
+| `search`, 1,000 characters, limit 50             |        5,866,342 |          16,590 |
+| `related`, note with shared trigrams             |        4,741,132 |           7,676 |
+| `related`, note with distinctive text            |           16,932 |              26 |
+
+The Free plan allows 5 million rows read per day for the account. At this index
+size, that is about 290 requests of the most expensive kind, without the reads
+of synchronization. A request usually matches fewer chunks and reads less.
+
+The ranking did not change for queries with up to 2,000 distinct trigrams. In a
+separate comparison with 3,853 synthetic chunks, `related` returned the same ten
+results in the same order for all 24 notes. A lower limit was rejected: with 512
+trigrams, only 77% of the results were the same.
+
 ## Idle reconciliation is a recurring cost
 
 The following paragraph is the **pre-#43 baseline**, retained as historical

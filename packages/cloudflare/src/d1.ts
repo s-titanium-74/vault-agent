@@ -4,7 +4,6 @@ import {
   nativeTrigramQuery,
   nativeTrigramTable,
   NATIVE_TRIGRAM_SCHEMA_VERSION,
-  TRIGRAM_MATCH_COUNT_SQL,
   matchFallbackNotes,
   shortTermScan,
   shortTermScanSql,
@@ -162,32 +161,60 @@ export class D1MetadataStore implements MetadataLexicalStore {
       cursor: rows.length > limit ? String(page.at(-1)!.path) : undefined,
     };
   }
+  /**
+   * Runs a ranked query that ends with a limit. Every execution reads all
+   * matching chunks, so the rest is not read page by page.
+   */
   private async rankedCandidates(
     sql: string,
     values: (string | number)[],
     limit: number,
     filters?: NormalizedSearchFilters,
   ) {
-    const candidates: IndexRow[] = [];
+    const read = async (rows: number) => {
+      const found = await this.rows(sql, [...values, rows]);
+      const visible = found.filter((row) => this.searchable(row.note_path));
+      return { visible, complete: rows < 0 || found.length < rows };
+    };
+    let { visible, complete } = await read(filters ? -1 : limit);
+    if (!complete && visible.length < limit) ({ visible } = await read(-1));
+    return (await this.filterRows(visible, limit, filters)).map(
+      ({ note_id: _id, note_path: _path, ...candidate }) => candidate,
+    );
+  }
+  /** The first rows, in order, whose note matches the filters. */
+  private async filterRows(
+    rows: IndexRow[],
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ) {
+    if (!filters) return rows.slice(0, limit);
+    const matches: IndexRow[] = [];
+    const allowed = new Map<unknown, boolean>();
     for (
-      let offset = 0;
-      candidates.length < limit;
-      offset += SEARCH_PAGE_SIZE
+      let start = 0, size = 100;
+      start < rows.length && matches.length < limit;
+      start += size, size *= 2
     ) {
-      const page = await this.rows(sql, [...values, SEARCH_PAGE_SIZE, offset]);
-      for (const { note_data, note_path, ...candidate } of page) {
-        if (
-          this.searchable(note_path) &&
-          (!filters ||
-            noteMatchesSearchFilters(JSON.parse(String(note_data)), filters))
-        ) {
-          candidates.push(candidate);
-          if (candidates.length === limit) break;
-        }
-      }
-      if (page.length < SEARCH_PAGE_SIZE) break;
+      const page = rows.slice(start, start + size);
+      const unknown = new Set(
+        page.map((row) => row.note_id).filter((id) => !allowed.has(id)),
+      );
+      const notes = unknown.size
+        ? await this.rows(
+            `SELECT n.note_id,${FILTER_DATA} AS note_data FROM indexed_notes n
+             WHERE n.revision=? AND n.note_id IN (SELECT value FROM json_each(?))`,
+            [this.revision, JSON.stringify([...unknown])],
+          )
+        : [];
+      for (const note of notes)
+        allowed.set(
+          note.note_id,
+          noteMatchesSearchFilters(JSON.parse(String(note.note_data)), filters),
+        );
+      matches.push(...page.filter((row) => allowed.get(row.note_id)));
     }
-    return candidates;
+    return matches.slice(0, limit);
   }
   async searchLexical(
     query: string,
@@ -198,10 +225,10 @@ export class D1MetadataStore implements MetadataLexicalStore {
     if (!match) return [];
     const fts = ftsName(this.revision);
     return this.rankedCandidates(
-      `SELECT f.chunk_id, bm25(${fts}) AS rank, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
+      `SELECT f.chunk_id, bm25(${fts}) AS rank, n.note_id, n.path AS note_path
        FROM ${fts} f JOIN chunks c ON c.revision=? AND c.chunk_id=f.chunk_id
        JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
-       WHERE ${fts} MATCH ? ORDER BY rank, f.rowid LIMIT ? OFFSET ?`,
+       WHERE ${fts} MATCH ? ORDER BY rank, f.rowid LIMIT ?`,
       [this.revision, match],
       limit,
       filters,
@@ -218,14 +245,15 @@ export class D1MetadataStore implements MetadataLexicalStore {
       const table = nativeTrigramTable(this.revision);
       return this.rankedCandidates(
         `WITH matches AS MATERIALIZED (
-          SELECT t.chunk_id,${TRIGRAM_MATCH_COUNT_SQL} AS matched_grams,n.path AS note_path,${filters ? FILTER_DATA : "NULL"} AS note_data
-          FROM ${table} t JOIN chunks c ON c.revision=? AND c.chunk_id=t.chunk_id
-          JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
-          WHERE ${table} MATCH ?
-        ) SELECT chunk_id,matched_grams,? AS total_query_grams,
-            CAST(matched_grams AS REAL)/? AS coverage,note_path,note_data
-          FROM matches WHERE coverage>=0.3 ORDER BY coverage DESC,chunk_id LIMIT ? OFFSET ?`,
-        [native.grams, this.revision, native.match, native.count, native.count],
+          SELECT t.chunk_id,${native.matchedSql} AS matched_grams
+          FROM ${table} t WHERE ${table} MATCH ?
+        ) SELECT m.chunk_id,m.matched_grams,? AS total_query_grams,
+            CAST(m.matched_grams AS REAL)/? AS coverage,n.note_id,n.path AS note_path
+          FROM matches m
+          CROSS JOIN chunks c ON c.revision=? AND c.chunk_id=m.chunk_id
+          CROSS JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
+          WHERE coverage>=0.3 ORDER BY coverage DESC,m.chunk_id LIMIT ?`,
+        [native.match, native.count, native.count, this.revision],
         limit,
         filters,
       );
@@ -234,11 +262,11 @@ export class D1MetadataStore implements MetadataLexicalStore {
     if (!grams.length) return [];
     return this.rankedCandidates(
       `SELECT g.chunk_id, COUNT(DISTINCT gram) AS matched_grams, ? AS total_query_grams,
-              CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage, n.path AS note_path, ${filters ? FILTER_DATA : "NULL"} AS note_data
+              CAST(COUNT(DISTINCT gram) AS REAL)/? AS coverage, n.note_id, n.path AS note_path
        FROM grams g JOIN chunks c ON c.revision=g.revision AND c.chunk_id=g.chunk_id
        JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
        WHERE g.revision=? AND gram IN (SELECT value FROM json_each(?))
-       GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ? OFFSET ?`,
+       GROUP BY g.chunk_id HAVING coverage>=0.3 ORDER BY coverage DESC, g.chunk_id LIMIT ?`,
       [grams.length, grams.length, this.revision, JSON.stringify(grams)],
       limit,
       filters,
@@ -262,31 +290,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
     const hits = (await this.rows(scan.sql, scan.values)).filter((row) =>
       this.searchable(row.path),
     );
-    if (!filters) return hits.slice(0, limit);
-    const matches: IndexRow[] = [];
-    for (let i = 0; i < hits.length && matches.length < limit; i += 100) {
-      const page = hits.slice(i, i + 100);
-      const notes = await this.rows(
-        `SELECT n.note_id,${FILTER_DATA} AS note_data FROM indexed_notes n
-         WHERE n.revision=? AND n.note_id IN (SELECT value FROM json_each(?))`,
-        [
-          this.revision,
-          JSON.stringify([...new Set(page.map((row) => row.note_id))]),
-        ],
-      );
-      const allowed = new Set(
-        notes
-          .filter((row) =>
-            noteMatchesSearchFilters(
-              JSON.parse(String(row.note_data)),
-              filters,
-            ),
-          )
-          .map((row) => row.note_id),
-      );
-      matches.push(...page.filter((row) => allowed.has(row.note_id)));
-    }
-    return matches.slice(0, limit);
+    return this.filterRows(hits, limit, filters);
   }
   async searchNotes(
     query: string,

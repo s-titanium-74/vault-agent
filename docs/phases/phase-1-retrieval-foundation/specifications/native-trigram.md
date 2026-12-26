@@ -14,6 +14,20 @@ rules. Recognize Unicode code points when splitting text, including letters
 outside the Basic Multilingual Plane. Terms of one or two characters use the
 [short term scan](retrieval.md#short-term-scan).
 
+A query uses at most 2,000 distinct trigrams. A `search` query has at most 1,000
+characters and never reaches this limit. `related` can reach it, because it
+uses up to 4,000 characters of the source text. It then takes evenly spaced
+trigrams in the order of their first occurrence, so they represent the whole
+text. Coverage and its 30% minimum apply to the selected trigrams. Both editions
+use this rule.
+
+Count the matching trigrams with an expression, not with a list that is joined
+to each chunk. D1 bills every list row for every matching chunk. Run each ranked
+query once and check filters afterwards, because reading it page by page repeats
+the complete match. The
+[cost documentation](../../cloudflare-deployment/specifications/cost-and-limits.md#rows-read-by-search-and-related)
+states the resulting budget.
+
 Local writable opens migrate legacy grams transactionally from the stored
 lexical text. Read-only opens can still query a legacy index. Cloudflare keeps
 the published legacy store searchable while a new store builds. Fence existing
