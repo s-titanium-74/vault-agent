@@ -7,11 +7,13 @@ import type { Env } from "../src/config.js";
 import { D1MetadataStore } from "../src/d1.js";
 import { descriptor, DIMENSION, MODEL } from "../src/provider.js";
 import {
-  addSharedVectors,
   auditVectors,
   buildVectorBatch,
   catchUpVectors,
   deleteUnusedVectors,
+  queueSharedVectors,
+  vectorInputKey,
+  type VectorBuildPosition,
 } from "../src/shared-vectors.js";
 import { VectorizeStore } from "../src/vectorize.js";
 
@@ -151,11 +153,11 @@ async function stage(inputs: string[], marker: string) {
   return { ...seed, chunks };
 }
 async function build(revision: string) {
-  let cursor = "";
-  for (let n = 0; n < 200; n++) {
-    const batch = await buildVectorBatch(env, revision, cursor);
+  let position: VectorBuildPosition = { cursor: "" };
+  for (let n = 0; n < 400; n++) {
+    const batch = await buildVectorBatch(env, revision, position);
     if (!batch) return;
-    cursor = batch.cursor;
+    position = batch.position;
     if (batch.statements.length) await db.batch(batch.statements);
   }
   throw new Error("The build did not finish.");
@@ -200,7 +202,7 @@ const states = async () =>
       .all<{ state: string; n: number }>()
   ).results.map(({ state, n }) => `${state}:${n}`);
 const setInput = async (revision: string, chunkId: string, text: string) => {
-  const key = await core.embeddingInputKey(descriptor(MODEL_REVISION), text);
+  const key = await vectorInputKey(MODEL_REVISION, text);
   await db.batch([
     db
       .prepare(
@@ -208,9 +210,12 @@ const setInput = async (revision: string, chunkId: string, text: string) => {
       )
       .bind(text, revision, chunkId),
     db
-      .prepare("INSERT OR REPLACE INTO vector_members VALUES(?,?,?)")
-      .bind(revision, chunkId, key),
-    await addSharedVectors(env, [key]),
+      .prepare("DELETE FROM vector_members WHERE revision=? AND chunk_id=?")
+      .bind(revision, chunkId),
+    db
+      .prepare("INSERT INTO vector_members VALUES(?,?,?)")
+      .bind(revision, key, chunkId),
+    ...queueSharedVectors(env, [key]),
     db.prepare("UPDATE publications SET epoch=epoch+1"),
   ]);
 };
@@ -325,7 +330,7 @@ it("gives a restored text a new vector that the old deletion cannot remove", asy
   const [old] = [...stored.keys()].filter((id) => id === uploads[0]);
   const originalId = await db
     .prepare(
-      "SELECT vector_id FROM vector_members JOIN shared_vectors USING(input_key) WHERE chunk_id=?",
+      "SELECT vector_id FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE chunk_id=?",
     )
     .bind(chunk)
     .first<string>("vector_id");
@@ -365,17 +370,12 @@ it("detects missing vectors without a rebuild and creates them again", async () 
 
 it("submits an upload again when it is lost", async () => {
   const seed = await stage(["lost"], "active");
-  let cursor = "";
-  for (let n = 0; n < 2; n++) {
-    const batch = (await buildVectorBatch(env, seed.revision, cursor))!;
-    cursor = batch.cursor;
-    await db.batch(batch.statements);
-  }
+  const first = (await buildVectorBatch(env, seed.revision, { cursor: "" }))!;
+  await db.batch(first.statements);
   stored.clear();
-  expect(
-    (await buildVectorBatch(env, seed.revision, cursor))!.statements,
-  ).toEqual([]);
-  await db.prepare("UPDATE shared_vectors SET submitted=1").run();
+  const waiting = (await buildVectorBatch(env, seed.revision, first.position))!;
+  expect(waiting.statements).toEqual([]);
+  await db.prepare("UPDATE shared_vectors SET due=1").run();
   await build(seed.revision);
   expect(uploads).toHaveLength(2);
   expect(uploads[0]).toBe(uploads[1]);
@@ -433,10 +433,12 @@ it("stops uploading at the first failure and still confirms other vectors", asyn
   const ids = seed.chunks.map(({ chunk_id }) => String(chunk_id));
   await setInput(seed.revision, ids[0]!, "submitted");
   await db
-    .prepare("UPDATE shared_vectors SET submitted=1 WHERE state='pending'")
+    .prepare(
+      "UPDATE shared_vectors SET state='submitted' WHERE state='pending'",
+    )
     .run();
   const id = await db
-    .prepare("SELECT vector_id FROM shared_vectors WHERE state='pending'")
+    .prepare("SELECT vector_id FROM shared_vectors WHERE state='submitted'")
     .first<string>("vector_id");
   stored.set(id!, {
     ...stored.get(uploads[0]!)!,
@@ -497,12 +499,75 @@ it("uses indexes for the queries that run every minute", async () => {
       .join("\n");
   expect(
     await plan(
-      "SELECT vector_id FROM shared_vectors WHERE state<>'ready' AND state='retired' AND due<=1 ORDER BY due LIMIT 1",
+      "SELECT vector_id FROM shared_vectors WHERE state NOT IN ('ready','uploaded') AND state='retired' AND due<=1 ORDER BY due LIMIT 1",
     ),
-  ).toContain("shared_vectors_work");
-  expect(
-    await plan(
-      "SELECT vector_id FROM shared_vectors WHERE state IN ('pending','ready') AND state='ready' AND input_key IN (SELECT value FROM json_each('[]'))",
-    ),
-  ).toContain("shared_vectors_live");
+  ).toContain("shared_vectors_queue");
+});
+
+it("keeps the D1 rows of a build proportional to its chunks", async () => {
+  const count = 120;
+  const seed = await stage(
+    Array.from({ length: count }, (_, i) => `input ${i}`),
+    "first",
+  );
+  let read = 0;
+  let written = 0;
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement =>
+    new Proxy(statement, {
+      get(target, key) {
+        if (key === "bind")
+          return (...args: unknown[]) => wrap(target.bind(...args));
+        if (key === "all")
+          return async () => {
+            const result = await target.all();
+            read += result.meta.rows_read;
+            return result;
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  const run = async (revision: string) => {
+    read = written = 0;
+    const metered = {
+      ...env,
+      DB: { prepare: (sql: string) => wrap(db.prepare(sql)) } as D1Database,
+    };
+    let position: VectorBuildPosition = { cursor: "" };
+    for (;;) {
+      const batch = await buildVectorBatch(metered, revision, position);
+      if (!batch) return;
+      position = batch.position;
+      for (const statement of batch.statements)
+        written += (await statement.run()).meta.rows_written;
+    }
+  };
+  await run(seed.revision);
+  expect(await states()).toEqual([`ready:${count}`]);
+  // The member, the vector and its confirmation.
+  expect(written).toBeLessThanOrEqual(count * 3);
+  expect(read).toBeLessThan(count * 25);
+  const next = await stage(
+    Array.from({ length: count }, (_, i) => `input ${i}`),
+    "next",
+  );
+  await run(next.revision);
+  expect(written).toBeLessThanOrEqual(count);
+});
+
+it("lets the active index use a vector that a failed build uploaded", async () => {
+  const seed = await release(["a", "b"], "active");
+  const failed = await stage(["shared later"], "failed");
+  const step = (await buildVectorBatch(env, failed.revision, { cursor: "" }))!;
+  await db.batch(step.statements);
+  expect(await states()).toEqual(["ready:2", "uploaded:1"]);
+  uploads = [];
+  await setInput(
+    seed.revision,
+    String(seed.chunks[0]!.chunk_id),
+    "shared later",
+  );
+  await catchUpVectors(env, seed.revision);
+  expect(uploads).toEqual([]);
+  expect(await states()).toEqual(["ready:3"]);
 });

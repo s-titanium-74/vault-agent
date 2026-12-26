@@ -114,7 +114,7 @@ it("retains visible vectors for untouched pCloud chunks during staged repair", a
     const vectorId = async (path: string) =>
       db
         .prepare(
-          "SELECT v.vector_id FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=? AND m.chunk_id=? AND v.state='ready'",
+          "SELECT v.vector_id FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=? AND m.chunk_id=? AND v.state='ready'",
         )
         .bind(target, `${await noteIdFromPath(path)}:0`)
         .first<string>("vector_id");
@@ -260,7 +260,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
       job = await step(job);
       const count = await db
         .prepare(
-          "SELECT count(*) AS n FROM shared_vectors WHERE submitted IS NOT NULL",
+          "SELECT count(*) AS n FROM shared_vectors WHERE state='uploaded'",
         )
         .first<{ n: number }>();
       if (count!.n) break;
@@ -269,7 +269,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(
       await db
         .prepare(
-          "SELECT count(*) AS n,count(DISTINCT submitted) AS batches FROM shared_vectors",
+          "SELECT count(*) AS n,count(DISTINCT due) AS batches FROM shared_vectors",
         )
         .first(),
     ).toMatchObject({ n: 2, batches: 1 });
@@ -365,7 +365,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     expect(
       (await db
         .prepare(
-          "SELECT v.error FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment) AND v.state='pending'",
+          "SELECT v.error FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=(SELECT revision FROM deployment) AND v.state='pending'",
         )
         .first())!.error,
     ).toBe("EMBEDDING_UNAVAILABLE");
@@ -408,7 +408,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     await finish(await start());
     const oldWork = (await db
       .prepare(
-        "SELECT * FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment)",
+        "SELECT * FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=(SELECT revision FROM deployment)",
       )
       .first())!;
     await bucket.put(
@@ -418,7 +418,7 @@ it("caches unchanged embedding inputs, waits for visibility and revokes deleted 
     await finish(await start());
     const newWork = (await db
       .prepare(
-        "SELECT * FROM vector_members m JOIN shared_vectors v USING(input_key) WHERE m.revision=(SELECT revision FROM deployment)",
+        "SELECT * FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=(SELECT revision FROM deployment)",
       )
       .first())!;
     expect(newWork.chunk_id).toBe(oldWork.chunk_id);

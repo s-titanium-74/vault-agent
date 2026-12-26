@@ -6,7 +6,8 @@ import {
   catchUpVectors,
   NO_ACTIVE_JOB,
   SHARED_VECTOR_LAYOUT,
-  UNFINISHED_VECTOR,
+  QUEUED_VECTOR,
+  vectorKeySql,
 } from "./shared-vectors.js";
 
 export async function semanticProgress(env: Env) {
@@ -16,9 +17,10 @@ export async function semanticProgress(env: Env) {
     `SELECT count(*) AS pending,sum(error IS NOT NULL) AS failed FROM (
        SELECT error FROM vector_work WHERE revision=(SELECT revision FROM deployment WHERE id=1) AND state<>'ready'
        UNION ALL
-       SELECT v.error FROM shared_vectors v WHERE v.${UNFINISHED_VECTOR} AND v.state='pending' AND EXISTS(
-         SELECT 1 FROM vector_members m WHERE m.input_key=v.input_key
-         AND m.revision=(SELECT revision FROM deployment WHERE id=1)))`,
+       SELECT v.error FROM shared_vectors v
+       WHERE v.${QUEUED_VECTOR} AND v.state IN ('pending','submitted') AND EXISTS(
+         SELECT 1 FROM vector_members m WHERE m.revision=(SELECT revision FROM deployment WHERE id=1)
+         AND m.input_key=${vectorKeySql("v.vector_id")}))`,
   ).first<{ pending: number; failed: number }>();
   const pointer = await env.DB.prepare(
     "SELECT coalesce(p.snapshot,d.revision) AS snapshot,g.state,g.descriptor FROM deployment d LEFT JOIN publications p ON p.store=d.revision LEFT JOIN embedding_generations g ON g.revision=d.revision WHERE d.id=1",

@@ -68,6 +68,8 @@ import {
   CRON_CATCH_UP_BATCHES,
   deleteUnusedVectors,
   NO_ACTIVE_JOB,
+  QUEUED_VECTOR,
+  removeVectorMembers,
   SHARED_VECTOR_LAYOUT,
 } from "./shared-vectors.js";
 import {
@@ -133,6 +135,7 @@ type Data = {
     bytes: number;
   };
   vectorCursor?: string;
+  vectorConfirm?: string;
   validateCursor?: string;
   validateSeen?: string[];
   policy?: string;
@@ -1702,6 +1705,7 @@ async function step(
         env,
         job.id,
         d.revision,
+        !!d.semantic,
         change,
       );
       if (repair.done) d.pcloudRepairCursor = cursor;
@@ -1732,6 +1736,7 @@ async function step(
     delete d.linkCatalogReady;
     delete d.sizes;
     delete d.vectorCursor;
+    delete d.vectorConfirm;
     delete d.embeddingError;
     delete d.removedPaths;
     await save("files");
@@ -2676,13 +2681,13 @@ async function step(
   }
   if (job.state === "vectors") {
     try {
-      const batch = await buildVectorBatch(
-        env,
-        d.revision,
-        d.vectorCursor ?? "",
-      );
+      const batch = await buildVectorBatch(env, d.revision, {
+        cursor: d.vectorCursor ?? "",
+        confirm: d.vectorConfirm,
+      });
       if (batch) {
-        d.vectorCursor = batch.cursor;
+        d.vectorCursor = batch.position.cursor;
+        d.vectorConfirm = batch.position.confirm;
         await save("vectors", batch.statements);
         return;
       }
@@ -3303,8 +3308,32 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
       .bind(old.revision)
       .first<{ descriptor: string; vector_layout: number }>();
     const shared = generation?.vector_layout === SHARED_VECTOR_LAYOUT;
-    // A shared vector member has a table row and one secondary index row.
-    const chunkWrites = (isPCloud(env) ? 9 : 6) + (shared ? 2 : 0);
+    if (shared) {
+      // One table without secondary indexes, and no row ID for generic cleanup.
+      const members = (
+        await env.DB.prepare(
+          "SELECT input_key,chunk_id FROM vector_members WHERE revision=? LIMIT ?",
+        )
+          .bind(old.revision, Math.max(1, budget.units(256, 1)))
+          .all<{ input_key: string; chunk_id: string }>()
+      ).results;
+      if (members.length) {
+        await budget.run(
+          members.length,
+          [
+            removeVectorMembers(
+              env,
+              old.revision,
+              members.map((m) => [m.input_key, m.chunk_id]),
+            ),
+          ],
+          guard,
+          guardArgs,
+        );
+        return;
+      }
+    }
+    const chunkWrites = isPCloud(env) ? 9 : 6;
     const chunkLimit = budget.units(16, chunkWrites);
     const chunks = (
       await env.DB.prepare(
@@ -3370,7 +3399,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
               ]
             : []),
           env.DB.prepare(
-            `DELETE FROM ${shared ? "vector_members" : "vector_work"} WHERE revision=? AND chunk_id=?`,
+            "DELETE FROM vector_work WHERE revision=? AND chunk_id=?",
           ).bind(old.revision, c.chunk_id),
           env.DB.prepare(
             "DELETE FROM chunks WHERE revision=? AND chunk_id=?",
@@ -3567,7 +3596,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
 
 async function cleanupPending(env: Env) {
   const row = await env.DB.prepare(
-    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE vault_id=? AND revision NOT IN (SELECT revision FROM deployment)) OR EXISTS(SELECT 1 FROM ingestion_entries e JOIN ingestion_jobs j ON e.job=j.id WHERE j.kind='upload' AND j.state IN ('complete','failed')) OR EXISTS(SELECT 1 FROM embedding_cache c WHERE NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key)) OR EXISTS(SELECT 1 FROM retired_vectors) OR EXISTS(SELECT 1 FROM shared_vectors WHERE state<>'ready' AND state IN ('retired','deleting')) OR EXISTS(SELECT 1 FROM retired_objects r WHERE NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=r.object_key)) AS pending",
+    `SELECT EXISTS(SELECT 1 FROM snapshots WHERE vault_id=? AND revision NOT IN (SELECT revision FROM deployment)) OR EXISTS(SELECT 1 FROM ingestion_entries e JOIN ingestion_jobs j ON e.job=j.id WHERE j.kind='upload' AND j.state IN ('complete','failed')) OR EXISTS(SELECT 1 FROM embedding_cache c WHERE NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key)) OR EXISTS(SELECT 1 FROM retired_vectors) OR EXISTS(SELECT 1 FROM shared_vectors WHERE ${QUEUED_VECTOR} AND state IN ('retired','deleting')) OR EXISTS(SELECT 1 FROM retired_objects r WHERE NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=r.object_key)) AS pending`,
   )
     .bind(env.VAULT_ID)
     .first<{ pending: number }>();

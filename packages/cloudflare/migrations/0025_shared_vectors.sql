@@ -1,17 +1,16 @@
 -- Vectors are shared by all index revisions that use the same embedding input.
+-- An ID starts with its input key. Few indexes keep the rows written per chunk low.
 CREATE TABLE shared_vectors (
- vector_id TEXT PRIMARY KEY, input_key TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('pending','ready','retired','deleting')),
- submitted INTEGER, error TEXT, due INTEGER NOT NULL DEFAULT 0
+ vector_id TEXT PRIMARY KEY,
+ state TEXT NOT NULL CHECK(state IN ('pending','submitted','uploaded','ready','retired','deleting')),
+ due INTEGER NOT NULL DEFAULT 0, error TEXT
 ) WITHOUT ROWID;
-CREATE UNIQUE INDEX shared_vectors_live ON shared_vectors(input_key)
- WHERE state IN ('pending','ready');
-CREATE INDEX shared_vectors_work ON shared_vectors(state,due) WHERE state<>'ready';
+CREATE INDEX shared_vectors_queue ON shared_vectors(state,due)
+ WHERE state NOT IN ('ready','uploaded');
 CREATE TABLE vector_members (
- revision TEXT NOT NULL, chunk_id TEXT NOT NULL, input_key TEXT NOT NULL,
- PRIMARY KEY(revision,chunk_id)
+ revision TEXT NOT NULL, input_key TEXT NOT NULL, chunk_id TEXT NOT NULL,
+ PRIMARY KEY(revision,input_key,chunk_id)
 ) WITHOUT ROWID;
-CREATE INDEX vector_members_input ON vector_members(input_key,revision);
 CREATE TABLE vector_sweep (
  id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL, cursor TEXT
 );

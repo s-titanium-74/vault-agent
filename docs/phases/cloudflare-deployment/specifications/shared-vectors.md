@@ -7,36 +7,55 @@ embedding model, and search candidate counts are unchanged.
 
 ## Data
 
-| Table            | Content                                                             |
-| ---------------- | ------------------------------------------------------------------- |
-| `shared_vectors` | One row per stored vector: ID, embedding input key, state, due time |
-| `vector_members` | The embedding input key of each chunk of a revision                 |
-| `vector_sweep`   | Progress of the search for unused vectors                           |
+| Table            | Content                                        |
+| ---------------- | ---------------------------------------------- |
+| `shared_vectors` | One row per stored vector: ID, state, due time |
+| `vector_members` | The input key of each chunk of a revision      |
+| `vector_sweep`   | Progress of the search for unused vectors      |
 
 `embedding_generations.vector_layout` is 1 for revision-based vectors and 2 for
 shared vectors. A revision never mixes the two layouts.
 
 - The namespace hashes the vault and the model generation, not the revision.
-- The embedding input key hashes the complete embedding descriptor and text.
-  Chunks with the same key share one vector, in one revision or in several.
-- The vector ID hashes the namespace, the input key and a random incarnation.
-  D1 stores the ID before the first upload, so a repeated upload uses the same
-  ID. An ID is never used again after its deletion has started.
+- The input key is the first 40 hexadecimal digits (160 bits) of the hash of the
+  complete embedding descriptor and text. Chunks with the same key share one
+  vector, in one revision or in several.
+- The vector ID is the input key, a hyphen and a 12-digit incarnation. The input
+  key therefore needs no column or index in `shared_vectors`.
+- The incarnation of an incremental publication is random. A full build uses the
+  start of its random revision, so a repeated step uploads the same ID. Deletion
+  pauses during a build, so neither rule reuses an ID after its deletion started.
 - Metadata contains the vector ID and the model generation. The vector ID is
   stored in the `chunkId` property because deployed indexes already have a
   metadata index on that property. No text, path or tag is sent.
 
 A vector has one of these states:
 
-| State      | Meaning                                                      |
-| ---------- | ------------------------------------------------------------ |
-| `pending`  | It must be uploaded, or its upload is not confirmed yet      |
-| `ready`    | A query has returned it                                      |
-| `retired`  | Nothing uses it. Its deletion has not been requested         |
-| `deleting` | Its deletion was requested. Its absence is not confirmed yet |
+| State       | Meaning                                                      |
+| ----------- | ------------------------------------------------------------ |
+| `pending`   | It must be uploaded                                          |
+| `submitted` | Catch-up confirms its upload                                 |
+| `uploaded`  | The build that uploaded it confirms its upload               |
+| `ready`     | A query has returned it                                      |
+| `retired`   | Nothing uses it. Its deletion has not been requested         |
+| `deleting`  | Its deletion was requested. Its absence is not confirmed yet |
 
-`pending` and `ready` vectors are live. A unique index allows one live vector
-per input key.
+The first four states are live. The transactions that add vectors allow one live
+vector per input key.
+
+### D1 rows
+
+The Workers Free plan allows 5 million rows read and 100,000 rows written per
+day for all databases of an account. A full build therefore writes at most three
+vector rows per chunk: the member, the vector and its confirmation. An unchanged
+chunk needs one. Both tables have no secondary index for these rows; an index
+covers only queued and unused vectors. Each build step continues from the last
+chunk or input key, so rows read stay proportional to the number of chunks.
+Search index rows are additional and usually larger.
+
+A local simulation with 3,270 distinct inputs read 85,310 rows and wrote 9,810
+vector rows in the first build. An unchanged rebuild read 26,159 and wrote 3,270.
+These figures exclude job checkpoints and search index rows.
 
 ## Search
 
@@ -48,13 +67,16 @@ One match can return several chunks. The result limit applies to chunks.
 
 ## Full build
 
-1. Read the chunks in pages. Record the input key of each chunk, and add a
-   `pending` vector for each key without a live vector. Confirm with Vectorize
-   that each `ready` vector still exists; a missing one becomes `pending`.
-2. Embed and upload `pending` vectors that were not submitted, four at a time.
-3. Confirm submitted vectors, at most 16 at a time. Read each vector by ID and
-   query with its own values and ID. Submit it again if it is still absent
-   after ten minutes.
+1. Read the chunks in pages of 20. Confirm with Vectorize that each `ready`
+   vector of the page still exists. Embed and upload up to four inputs that have
+   no usable vector. Record the finished chunks and new vectors in one
+   transaction.
+2. After the last page, confirm vectors that are not `ready` in the order of
+   their input keys, at most 16 at a time. Read each vector by ID and query with
+   its own values and ID. Upload it again if it is still absent after ten minutes.
+
+An interrupted step can leave at most four vectors without a D1 row when the
+build is not resumed. Search ignores them.
 
 The build publishes after all its vectors are `ready`. Provider failures keep
 the behavior in [semantic retrieval](semantic-retrieval.md).
@@ -62,12 +84,14 @@ the behavior in [semantic retrieval](semantic-retrieval.md).
 ## Incremental publication
 
 The publication transaction updates the input keys of changed chunks and adds
-missing `pending` vectors. A chunk whose new text already has a `ready` vector
-is searchable immediately. A scheduled run repeats step 2 up to eight
-times (32 uploads), and then step 3 up to eight times (128 confirmations). It
-starts no batch after its 20-second deadline. Step 2 stops at the first failure,
-which does not prevent step 3. Step 3 stops when no vector of a batch is visible
-yet. Manual job advancement runs each step once. After a failure,
+missing `pending` vectors. An `uploaded` vector of an unfinished build becomes
+`submitted`. A chunk whose new text already has a `ready` vector
+is searchable immediately. Catch-up uploads `pending` vectors four at a time and
+confirms `submitted` ones as a build does. A scheduled run uploads up to eight
+batches (32 vectors), and then confirms up to eight batches (128 vectors). It
+starts no batch after its 20-second deadline. Uploading stops at the first
+failure, which does not prevent confirmation. Confirmation stops when no vector
+of a batch is visible yet. Manual job advancement runs one batch of each. After a failure,
 affected vectors are retried one at a time after one minute, so one invalid
 input cannot block the others.
 

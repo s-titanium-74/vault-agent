@@ -3,9 +3,12 @@ import { cloudSourceLimit } from "./source-limits.js";
 import * as core from "@vault-agent/core/portable";
 import { config, type Env } from "./config.js";
 import { boundedBytes, CloudError } from "./errors.js";
-import { descriptor } from "./provider.js";
 import { ftsName } from "./d1.js";
-import { addSharedVectors } from "./shared-vectors.js";
+import {
+  queueSharedVectors,
+  removeVectorMembers,
+  vectorInputKey,
+} from "./shared-vectors.js";
 import { fallback, type FallbackReason } from "./pcloud-fallbacks.js";
 import {
   checkPCloudRows,
@@ -201,7 +204,8 @@ export async function prepareDeltaChunkWrites(
   // Only rows with changed lexical input need FTS writes.
   const priorChunks = new Map(previous.map((r) => [String(r.chunk_id), r]));
   const changedChunks = [...delta.removals, ...delta.upserts];
-  const inputKeys: string[] = [];
+  const membersRemoved: string[][] = [];
+  const membersAdded: string[][] = [];
   for (const c of changedChunks) {
     const id = String(c.chunk_id),
       old = priorChunks.get(id);
@@ -215,23 +219,19 @@ export async function prepareDeltaChunkWrites(
         lexicalInserts.push(...fts.insert(id, text, normalized, !!old));
       }
     }
-    if (semantic && removed)
-      statements.push(
-        env.DB.prepare(
-          "DELETE FROM vector_members WHERE revision=? AND chunk_id=?",
-        ).bind(store, id),
-      );
-    else if (semantic && old?.embedding_input_text !== c.embedding_input_text) {
-      const key = await core.embeddingInputKey(
-        descriptor(env.EMBEDDING_MODEL_REVISION),
-        String(c.embedding_input_text),
-      );
-      inputKeys.push(key);
-      statements.push(
-        env.DB.prepare(
-          "INSERT OR REPLACE INTO vector_members(revision,chunk_id,input_key) VALUES(?,?,?)",
-        ).bind(store, id, key),
-      );
+    if (
+      semantic &&
+      (removed || old?.embedding_input_text !== c.embedding_input_text)
+    ) {
+      const member = async (row: core.IndexRow) => [
+        await vectorInputKey(
+          env.EMBEDDING_MODEL_REVISION,
+          String(row.embedding_input_text),
+        ),
+        id,
+      ];
+      if (old) membersRemoved.push(await member(old));
+      if (!removed) membersAdded.push(await member(c));
     }
     if (removed)
       statements.push(
@@ -240,7 +240,19 @@ export async function prepareDeltaChunkWrites(
         ).bind(store, id),
       );
   }
-  if (inputKeys.length) statements.push(await addSharedVectors(env, inputKeys));
+  if (membersRemoved.length)
+    statements.push(removeVectorMembers(env, store, membersRemoved));
+  if (membersAdded.length)
+    statements.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO vector_members(revision,input_key,chunk_id)
+         SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)`,
+      ).bind(store, JSON.stringify(membersAdded)),
+      ...queueSharedVectors(
+        env,
+        membersAdded.map(([key]) => key!),
+      ),
+    );
   return { statements, lexicalInserts, lexicalBytes };
 }
 

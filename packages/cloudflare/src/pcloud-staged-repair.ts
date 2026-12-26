@@ -1,5 +1,6 @@
 import type { Env } from "./config.js";
 import { pcloudFtsDelete } from "./pcloud-delta.js";
+import { removeVectorMembers, vectorInputKey } from "./shared-vectors.js";
 
 type Observed = { size: number; version: string; updated: string };
 type Candidate = {
@@ -50,14 +51,15 @@ export async function prepareStagedPCloudChange(
   env: Env,
   job: string,
   revision: string,
+  semantic: boolean,
   change: Candidate,
 ) {
   const { path, note_id: noteId, observation } = change;
   const { results: chunks } = await env.DB.prepare(
-    "SELECT chunk_id FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT 16",
+    "SELECT chunk_id,json_extract(data,'$.embedding_input_text') AS text FROM chunks WHERE revision=? AND note_id=? ORDER BY chunk_index LIMIT 16",
   )
     .bind(revision, noteId)
-    .all<{ chunk_id: string }>();
+    .all<{ chunk_id: string; text: string }>();
   if (chunks.length) {
     const ids = chunks.map(({ chunk_id }) => chunk_id);
     const selected = JSON.stringify(ids);
@@ -66,9 +68,20 @@ export async function prepareStagedPCloudChange(
       chunksRemoved: chunks.length,
       statements: [
         ...ids.flatMap((id) => pcloudFtsDelete(env, revision, id, true)),
-        env.DB.prepare(
-          "DELETE FROM vector_members WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
-        ).bind(revision, selected),
+        ...(semantic
+          ? [
+              removeVectorMembers(
+                env,
+                revision,
+                await Promise.all(
+                  chunks.map(async ({ chunk_id, text }) => [
+                    await vectorInputKey(env.EMBEDDING_MODEL_REVISION, text),
+                    chunk_id,
+                  ]),
+                ),
+              ),
+            ]
+          : []),
         env.DB.prepare(
           "DELETE FROM chunks WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
         ).bind(revision, selected),

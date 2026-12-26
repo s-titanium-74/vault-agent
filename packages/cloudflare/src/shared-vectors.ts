@@ -7,16 +7,28 @@ import {
 } from "./provider.js";
 
 export const SHARED_VECTOR_LAYOUT = 2;
+export const LIVE_VECTOR =
+  "state IN ('pending','submitted','uploaded','ready')";
 // SQLite uses a partial index only when a query repeats its condition.
-export const LIVE_VECTOR = "state IN ('pending','ready')";
-export const UNFINISHED_VECTOR = "state<>'ready'";
+export const QUEUED_VECTOR = "state NOT IN ('ready','uploaded')";
+/** A vector ID is `<input key>-<incarnation>`, so its input needs no index. */
+const KEY_LENGTH = 40;
+const INCARNATION_LENGTH = 12;
+export const vectorKeySql = (id: string) => `substr(${id},1,${KEY_LENGTH})`;
+const vectorOfKey = (id: string, key: string) =>
+  `${id}>=${key}||'-' AND ${id}<${key}||'.'`;
+export async function vectorInputKey(modelRevision: string, text: string) {
+  const key = await core.embeddingInputKey(descriptor(modelRevision), text);
+  return key.slice(0, KEY_LENGTH);
+}
+
 /** No synchronization job can add or publish vector members. */
 export const NO_ACTIVE_JOB =
   "NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))";
 
-const MEMBER_PAGE = 20;
+const CHUNK_PAGE = 20;
 // Four inputs at the provider's 8,000-byte limit fit its 32,000-byte batch.
-const SUBMIT_BATCH = 4;
+const UPLOAD_BATCH = 4;
 const CONFIRM_BATCH = 16;
 /** Upload and confirmation batches of the active index in one scheduled run. */
 export const CRON_CATCH_UP_BATCHES = 8;
@@ -29,12 +41,14 @@ const DELETE_DELAY = 45000;
 const AUDIT_RANGES = 1024;
 const AUDIT_LIMIT = 100;
 
-type Work = {
+type Vector = {
   vector_id: string;
-  input_key: string;
-  submitted: number | null;
+  state: string;
+  /** Upload time of submitted and uploaded vectors, otherwise a retry time. */
+  due: number;
   error: string | null;
 };
+type Input = { id: string; text: string };
 
 export async function sharedVectorIdentity(
   vaultId: string,
@@ -49,24 +63,41 @@ export async function sharedVectorIdentity(
   return { generation, namespace };
 }
 
-/** Add a pending vector for each input without a live one; IDs are never reused. */
-export async function addSharedVectors(env: Env, keys: Iterable<string>) {
-  const { namespace } = await sharedVectorIdentity(
-    env.VAULT_ID,
-    env.EMBEDDING_MODEL_REVISION,
-  );
-  const rows = await Promise.all(
-    [...new Set(keys)].map(async (key) => [
-      await core.contentRevision(
-        JSON.stringify([namespace, key, crypto.randomUUID()]),
+/** Queue the inputs of an incremental publication; deleted IDs are never reused. */
+export function queueSharedVectors(env: Env, keys: Iterable<string>) {
+  const unique = [...new Set(keys)];
+  return [
+    // Catch-up does not look for vectors that only an unfinished build uploaded.
+    env.DB.prepare(
+      `UPDATE shared_vectors SET state='submitted' WHERE state='uploaded' AND vector_id IN (
+         SELECT v.vector_id FROM json_each(?) k CROSS JOIN shared_vectors v
+         ON ${vectorOfKey("v.vector_id", "k.value")})`,
+    ).bind(JSON.stringify(unique)),
+    env.DB.prepare(
+      `INSERT INTO shared_vectors(vector_id,state) SELECT k.value,'pending' FROM json_each(?) k
+       WHERE NOT EXISTS(SELECT 1 FROM shared_vectors v
+         WHERE ${vectorOfKey("v.vector_id", vectorKeySql("k.value"))} AND v.${LIVE_VECTOR})`,
+    ).bind(
+      JSON.stringify(
+        unique.map(
+          (key) =>
+            `${key}-${crypto.randomUUID().replaceAll("-", "").slice(0, INCARNATION_LENGTH)}`,
+        ),
       ),
-      key,
-    ]),
-  );
+    ),
+  ];
+}
+
+/** Members are given as [input key, chunk ID]. */
+export function removeVectorMembers(
+  env: Env,
+  revision: string,
+  members: readonly string[][],
+) {
   return env.DB.prepare(
-    `INSERT OR IGNORE INTO shared_vectors(vector_id,input_key,state)
-     SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),'pending' FROM json_each(?)`,
-  ).bind(JSON.stringify(rows));
+    `DELETE FROM vector_members WHERE revision=? AND (input_key,chunk_id) IN (
+       SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))`,
+  ).bind(revision, JSON.stringify(members));
 }
 
 async function storedVectors(env: Env, ids: readonly string[]) {
@@ -84,73 +115,9 @@ async function storedVectors(env: Env, ids: readonly string[]) {
 
 function markMissing(env: Env, ids: readonly string[]) {
   return env.DB.prepare(
-    `UPDATE shared_vectors SET state='pending',submitted=NULL,error=NULL,due=0
+    `UPDATE shared_vectors SET state='pending',error=NULL,due=0
      WHERE state='ready' AND vector_id IN (SELECT value FROM json_each(?))`,
   ).bind(JSON.stringify(ids));
-}
-
-async function recordMembers(env: Env, revision: string, cursor: string) {
-  const { results: chunks } = await env.DB.prepare(
-    `SELECT c.chunk_id,json_extract(c.data,'$.embedding_input_text') AS text
-     FROM chunks c WHERE c.revision=? AND c.chunk_id>?
-     AND NOT EXISTS(SELECT 1 FROM vector_members m WHERE m.revision=c.revision AND m.chunk_id=c.chunk_id)
-     ORDER BY c.chunk_id LIMIT ?`,
-  )
-    .bind(revision, cursor, MEMBER_PAGE)
-    .all<{ chunk_id: string; text: string }>();
-  if (!chunks.length) return null;
-  const model = descriptor(env.EMBEDDING_MODEL_REVISION);
-  const members = await Promise.all(
-    chunks.map(async ({ chunk_id, text }) => [
-      chunk_id,
-      await core.embeddingInputKey(model, text),
-    ]),
-  );
-  const keys = [...new Set(members.map(([, key]) => key!))];
-  const { results: ready } = await env.DB.prepare(
-    `SELECT vector_id FROM shared_vectors WHERE ${LIVE_VECTOR} AND state='ready'
-     AND input_key IN (SELECT value FROM json_each(?))`,
-  )
-    .bind(JSON.stringify(keys))
-    .all<{ vector_id: string }>();
-  const ids = ready.map(({ vector_id }) => vector_id);
-  const stored = await storedVectors(env, ids);
-  const missing = ids.filter((id) => !stored.has(id));
-  return {
-    cursor: chunks.at(-1)!.chunk_id,
-    statements: [
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO vector_members(revision,chunk_id,input_key)
-         SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)`,
-      ).bind(revision, JSON.stringify(members)),
-      await addSharedVectors(env, keys),
-      ...(missing.length ? [markMissing(env, missing)] : []),
-    ],
-  };
-}
-
-const USED_BY_REVISION =
-  "EXISTS(SELECT 1 FROM vector_members m WHERE m.input_key=v.input_key AND m.revision=?)";
-
-async function pendingWork(
-  env: Env,
-  revision: string,
-  dueBefore: number,
-  submitted: boolean,
-) {
-  const { results } = await env.DB.prepare(
-    `SELECT v.vector_id,v.input_key,v.submitted,v.error FROM shared_vectors v
-     WHERE v.${UNFINISHED_VECTOR} AND v.state='pending' AND v.due<=?
-     AND v.submitted IS ${submitted ? "NOT NULL" : "NULL"} AND ${USED_BY_REVISION}
-     ORDER BY ${submitted ? "v.submitted" : "v.error IS NOT NULL,v.due"},v.vector_id LIMIT ?`,
-  )
-    .bind(dueBefore, revision, submitted ? CONFIRM_BATCH : SUBMIT_BATCH)
-    .all<Work>();
-  if (submitted) return results;
-  // Retry failed inputs alone: one invalid input must not block the others.
-  return results[0]?.error
-    ? results.slice(0, 1)
-    : results.filter(({ error }) => !error);
 }
 
 async function cachedEmbedding(env: Env, key: string) {
@@ -166,23 +133,9 @@ async function cachedEmbedding(env: Env, key: string) {
   }
 }
 
-async function submit(env: Env, revision: string, work: readonly Work[]) {
-  const { results: inputs } = await env.DB.prepare(
-    `SELECT requested.value AS input_key,(
-       SELECT json_extract(c.data,'$.embedding_input_text') FROM vector_members m
-       JOIN chunks c ON c.revision=m.revision AND c.chunk_id=m.chunk_id
-       WHERE m.input_key=requested.value AND m.revision=? LIMIT 1) AS text
-     FROM json_each(?) requested`,
-  )
-    .bind(revision, JSON.stringify(work.map(({ input_key }) => input_key)))
-    .all<{ input_key: string; text: string | null }>();
-  const texts = new Map(inputs.map((row) => [row.input_key, row.text]));
+async function upload(env: Env, inputs: readonly Input[]) {
   const prepared = await core.prepareEmbeddingBatch(
-    work.map((row) => ({
-      chunkId: row.vector_id,
-      contentHash: row.input_key,
-      text: texts.get(row.input_key) ?? "",
-    })),
+    inputs.map(({ id, text }) => ({ chunkId: id, contentHash: id, text })),
     {
       enabled: true,
       provider: new WorkersAIEmbeddingProvider(
@@ -192,7 +145,12 @@ async function submit(env: Env, revision: string, work: readonly Work[]) {
       cache: { get: (key) => cachedEmbedding(env, key) },
     },
   );
-  if (prepared.some((entry) => entry.cacheKey !== entry.contentHash))
+  if (
+    prepared.some(
+      ({ chunkId, cacheKey }) =>
+        !chunkId.startsWith(cacheKey.slice(0, KEY_LENGTH)),
+    )
+  )
     throw new core.EmbeddingProviderError("Embedding inputs have changed.");
   const { generation, namespace } = await sharedVectorIdentity(
     env.VAULT_ID,
@@ -211,16 +169,36 @@ async function submit(env: Env, revision: string, work: readonly Work[]) {
   );
   if (!receipt?.mutationId)
     throw new core.EmbeddingProviderError("Invalid vector receipt.");
-  return [
-    env.DB.prepare(
-      `UPDATE shared_vectors SET submitted=?,error=NULL,due=0
-       WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
-    ).bind(Date.now(), JSON.stringify(work.map(({ vector_id }) => vector_id))),
-  ];
+}
+
+const markSubmitted = (env: Env, ids: readonly string[]) =>
+  env.DB.prepare(
+    `UPDATE shared_vectors SET state='submitted',due=?,error=NULL
+     WHERE ${LIVE_VECTOR} AND vector_id IN (SELECT value FROM json_each(?))`,
+  ).bind(Date.now(), JSON.stringify(ids));
+
+/** Upload vectors that already have a row. */
+async function uploadQueued(
+  env: Env,
+  revision: string,
+  vectors: readonly Vector[],
+) {
+  const ids = vectors.map(({ vector_id }) => vector_id);
+  const { results } = await env.DB.prepare(
+    `SELECT requested.value AS id,coalesce((
+       SELECT json_extract(c.data,'$.embedding_input_text') FROM vector_members m
+       JOIN chunks c ON c.revision=m.revision AND c.chunk_id=m.chunk_id
+       WHERE m.revision=? AND m.input_key=${vectorKeySql("requested.value")} LIMIT 1),'') AS text
+     FROM json_each(?) requested`,
+  )
+    .bind(revision, JSON.stringify(ids))
+    .all<Input>();
+  await upload(env, results);
+  return [markSubmitted(env, ids)];
 }
 
 /** An accepted mutation proves nothing: a query has to return the vector. */
-async function confirm(env: Env, work: readonly Work[]) {
+async function confirm(env: Env, work: readonly Vector[]) {
   const { namespace } = await sharedVectorIdentity(
     env.VAULT_ID,
     env.EMBEDDING_MODEL_REVISION,
@@ -251,46 +229,183 @@ async function confirm(env: Env, work: readonly Work[]) {
   const lost = work
     .filter(
       (row) =>
-        !stored.has(row.vector_id) &&
-        row.submitted! < Date.now() - RESUBMIT_AFTER,
+        !stored.has(row.vector_id) && row.due < Date.now() - RESUBMIT_AFTER,
     )
     .map((row) => row.vector_id);
-  return [
-    ...(visible.length
-      ? [
-          env.DB.prepare(
-            `UPDATE shared_vectors SET state='ready',error=NULL,due=0
-             WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
-          ).bind(JSON.stringify(visible)),
-        ]
-      : []),
-    ...(lost.length
-      ? [
-          env.DB.prepare(
-            `UPDATE shared_vectors SET submitted=NULL
-             WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
-          ).bind(JSON.stringify(lost)),
-        ]
-      : []),
-  ];
+  return {
+    visible: new Set(visible),
+    statements: [
+      ...(visible.length
+        ? [
+            env.DB.prepare(
+              `UPDATE shared_vectors SET state='ready',error=NULL,due=0
+               WHERE ${LIVE_VECTOR} AND vector_id IN (SELECT value FROM json_each(?))`,
+            ).bind(JSON.stringify(visible)),
+          ]
+        : []),
+      ...(lost.length
+        ? [
+            env.DB.prepare(
+              `UPDATE shared_vectors SET state='pending',due=0
+               WHERE ${LIVE_VECTOR} AND vector_id IN (SELECT value FROM json_each(?))`,
+            ).bind(JSON.stringify(lost)),
+          ]
+        : []),
+    ],
+  };
+}
+
+export type VectorBuildPosition = {
+  /** Last chunk whose input is recorded and uploaded. */
+  cursor: string;
+  /** First input key that is not confirmed, once all chunks are recorded. */
+  confirm?: string;
+};
+
+/** Record a page of chunks and upload the inputs that have no usable vector. */
+async function uploadPage(env: Env, revision: string, cursor: string) {
+  const { results: page } = await env.DB.prepare(
+    `SELECT chunk_id,json_extract(data,'$.embedding_input_text') AS text
+     FROM chunks WHERE revision=? AND chunk_id>? ORDER BY chunk_id LIMIT ?`,
+  )
+    .bind(revision, cursor, CHUNK_PAGE)
+    .all<{ chunk_id: string; text: string }>();
+  if (!page.length) return null;
+  const chunks = await Promise.all(
+    page.map(async ({ chunk_id, text }) => ({
+      chunk_id,
+      text,
+      key: await vectorInputKey(env.EMBEDDING_MODEL_REVISION, text),
+    })),
+  );
+  const { results: live } = await env.DB.prepare(
+    `SELECT k.value AS key,v.vector_id,v.state FROM json_each(?) k CROSS JOIN shared_vectors v
+     ON ${vectorOfKey("v.vector_id", "k.value")} AND v.${LIVE_VECTOR}`,
+  )
+    .bind(JSON.stringify([...new Set(chunks.map(({ key }) => key))]))
+    .all<{ key: string; vector_id: string; state: string }>();
+  const vectors = new Map(live.map((row) => [row.key, row]));
+  const stored = await storedVectors(
+    env,
+    live.filter(({ state }) => state === "ready").map((row) => row.vector_id),
+  );
+  const inputs = new Map<string, Input>();
+  let end = 0;
+  for (const { key, text } of chunks) {
+    const vector = vectors.get(key);
+    const usable =
+      vector &&
+      vector.state !== "pending" &&
+      (vector.state !== "ready" || stored.has(vector.vector_id));
+    if (!usable && !inputs.has(key)) {
+      if (inputs.size === UPLOAD_BATCH) break;
+      inputs.set(key, {
+        // A step that is repeated after a lost checkpoint must use the same ID.
+        id:
+          vector?.vector_id ??
+          `${key}-${revision.slice(0, INCARNATION_LENGTH)}`,
+        text,
+      });
+    }
+    end++;
+  }
+  if (inputs.size) await upload(env, [...inputs.values()]);
+  const members = chunks.slice(0, end);
+  const created = [...inputs].flatMap(([key, { id }]) =>
+    vectors.has(key) ? [] : [id],
+  );
+  const queued = [...inputs].flatMap(([key, { id }]) =>
+    vectors.has(key) ? [id] : [],
+  );
+  return {
+    cursor: members.at(-1)!.chunk_id,
+    statements: [
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO vector_members(revision,input_key,chunk_id)
+         SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)`,
+      ).bind(
+        revision,
+        JSON.stringify(members.map(({ key, chunk_id }) => [key, chunk_id])),
+      ),
+      ...(created.length
+        ? [
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO shared_vectors(vector_id,state,due)
+               SELECT value,'uploaded',? FROM json_each(?)`,
+            ).bind(Date.now(), JSON.stringify(created)),
+          ]
+        : []),
+      ...(queued.length ? [markSubmitted(env, queued)] : []),
+    ],
+  };
 }
 
 /** One step of a full build; null when every vector of the revision is ready. */
 export async function buildVectorBatch(
   env: Env,
   revision: string,
-  cursor: string,
+  { cursor, confirm: from }: VectorBuildPosition,
+): Promise<{
+  position: VectorBuildPosition;
+  statements: D1PreparedStatement[];
+} | null> {
+  if (from === undefined) {
+    const page = await uploadPage(env, revision, cursor);
+    if (page)
+      return { position: { cursor: page.cursor }, statements: page.statements };
+  }
+  // Members are ordered by input key, so each step continues where the last ended.
+  const { results: work } = await env.DB.prepare(
+    `SELECT DISTINCT v.vector_id,v.state,v.due,v.error
+     FROM vector_members m CROSS JOIN shared_vectors v
+     ON ${vectorOfKey("v.vector_id", "m.input_key")} AND v.${LIVE_VECTOR} AND v.state<>'ready'
+     WHERE m.revision=? AND m.input_key>=? ORDER BY m.input_key LIMIT ?`,
+  )
+    .bind(revision, from ?? "", CONFIRM_BATCH)
+    .all<Vector>();
+  if (!work.length) return null;
+  const position = (id: string) => ({
+    cursor,
+    confirm: id.slice(0, KEY_LENGTH),
+  });
+  const pending = work.filter(({ state }) => state === "pending");
+  if (pending.length)
+    return {
+      position: position(work[0]!.vector_id),
+      statements: await uploadQueued(
+        env,
+        revision,
+        pending.slice(0, UPLOAD_BATCH),
+      ),
+    };
+  const { visible, statements } = await confirm(env, work);
+  const next = work.find(({ vector_id }) => !visible.has(vector_id));
+  return { position: position((next ?? work.at(-1)!).vector_id), statements };
+}
+
+async function queuedVectors(
+  env: Env,
+  revision: string,
+  state: "pending" | "submitted",
 ) {
-  const members = await recordMembers(env, revision, cursor);
-  if (members) return members;
-  const now = Number.MAX_SAFE_INTEGER; // A build does not wait for retry times.
-  const unsubmitted = await pendingWork(env, revision, now, false);
-  if (unsubmitted.length)
-    return { cursor, statements: await submit(env, revision, unsubmitted) };
-  const submitted = await pendingWork(env, revision, now, true);
-  return submitted.length
-    ? { cursor, statements: await confirm(env, submitted) }
-    : null;
+  const { results } = await env.DB.prepare(
+    `SELECT v.vector_id,v.state,v.due,v.error FROM shared_vectors v
+     WHERE v.${QUEUED_VECTOR} AND v.state='${state}' AND v.due<=?
+     AND EXISTS(SELECT 1 FROM vector_members m
+       WHERE m.revision=? AND m.input_key=${vectorKeySql("v.vector_id")})
+     ORDER BY v.due LIMIT ?`,
+  )
+    .bind(
+      Date.now(),
+      revision,
+      state === "pending" ? UPLOAD_BATCH : CONFIRM_BATCH,
+    )
+    .all<Vector>();
+  if (state === "submitted") return results;
+  // Retry failed inputs alone: one invalid input must not block the others.
+  return results[0]?.error
+    ? results.slice(0, 1)
+    : results.filter(({ error }) => !error);
 }
 
 /** Upload batches of the active index, then confirm submitted vectors. */
@@ -301,21 +416,22 @@ export async function catchUpVectors(
   deadline = Infinity,
 ) {
   // A failed upload must not prevent the confirmation of other vectors.
-  for (const submitted of [false, true])
+  for (const state of ["pending", "submitted"] as const)
     for (let n = 0; n < maxBatches && Date.now() < deadline; n++) {
-      const work = await pendingWork(env, revision, Date.now(), submitted);
+      const work = await queuedVectors(env, revision, state);
       if (!work.length) break;
       try {
-        const statements = submitted
-          ? await confirm(env, work)
-          : await submit(env, revision, work);
+        const statements =
+          state === "pending"
+            ? await uploadQueued(env, revision, work)
+            : (await confirm(env, work)).statements;
         // Vectors that are not visible yet would only be selected again.
         if (!statements.length) break;
         await env.DB.batch(statements);
       } catch {
         await env.DB.prepare(
           `UPDATE shared_vectors SET error='EMBEDDING_UNAVAILABLE',due=?
-           WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
+           WHERE state='${state}' AND vector_id IN (SELECT value FROM json_each(?))`,
         )
           .bind(
             Date.now() + 60000,
@@ -351,7 +467,7 @@ export async function auditVectors(env: Env, now = Date.now()) {
 
 async function dueVectors(env: Env, state: "retired" | "deleting") {
   const { results } = await env.DB.prepare(
-    `SELECT vector_id FROM shared_vectors WHERE ${UNFINISHED_VECTOR} AND state='${state}' AND due<=? ORDER BY due LIMIT ?`,
+    `SELECT vector_id FROM shared_vectors WHERE ${QUEUED_VECTOR} AND state='${state}' AND due<=? ORDER BY due LIMIT ?`,
   )
     .bind(Date.now(), DELETE_BATCH)
     .all<{ vector_id: string }>();
@@ -416,8 +532,8 @@ export async function deleteUnusedVectors(env: Env) {
     env.DB.prepare(
       `UPDATE shared_vectors SET state='retired',error=NULL,due=?
        WHERE vector_id>? AND vector_id<=? AND ${LIVE_VECTOR} AND ${NO_ACTIVE_JOB}
-       AND NOT EXISTS(SELECT 1 FROM vector_members m WHERE m.input_key=shared_vectors.input_key
-         AND m.revision=(SELECT revision FROM deployment WHERE id=1))`,
+       AND NOT EXISTS(SELECT 1 FROM vector_members m WHERE m.revision=(SELECT revision FROM deployment WHERE id=1)
+         AND m.input_key=${vectorKeySql("shared_vectors.vector_id")})`,
     ).bind(Date.now() + DELETE_DELAY, cursor, page?.last ?? cursor),
     env.DB.prepare(
       `UPDATE vector_sweep SET scope=?,cursor=? WHERE id=1 AND ${NO_ACTIVE_JOB}`,

@@ -15,7 +15,7 @@ import {
   type AggregateIndexView,
 } from "@vault-agent/core/portable";
 import { CloudError } from "./errors.js";
-import { LIVE_VECTOR } from "./shared-vectors.js";
+import { LIVE_VECTOR, vectorKeySql } from "./shared-vectors.js";
 
 const SEARCH_PAGE_SIZE = 32;
 const FILTER_DATA = `json_object(
@@ -302,7 +302,7 @@ export class D1MetadataStore implements MetadataLexicalStore {
               s.digest AS source_digest, ${filters ? FILTER_DATA : "NULL"} AS note_data
        FROM json_each(?) requested
        JOIN shared_vectors v ON v.vector_id=requested.value AND v.${LIVE_VECTOR}
-       JOIN vector_members m ON m.input_key=v.input_key AND m.revision=?
+       JOIN vector_members m ON m.revision=? AND m.input_key=${vectorKeySql("v.vector_id")}
        JOIN chunks c ON c.revision=m.revision AND c.chunk_id=m.chunk_id
        JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
        LEFT JOIN sources s ON s.revision=n.revision AND s.path=n.path AND s.kind='note'
