@@ -1,4 +1,5 @@
 import { noteFromRow, chunkFromRows } from "./retrieval-shared.js";
+import { matchesIndexedChunk } from "./result-shared.js";
 import fs from "node:fs";
 import path from "node:path";
 import mime from "mime-types";
@@ -69,6 +70,18 @@ export function getChunk(
   const note = store.getNote(noteId);
 
   return chunkFromRows(noteId, chunkIndex, chunk, note);
+}
+
+/** Whether an indexed chunk no longer has the version that a client selected. */
+export function isStaleChunkReference(
+  store: IndexStore,
+  noteId: string,
+  chunkIndex: number,
+  expectedVersion: string,
+): boolean {
+  const note = store.getNote(noteId);
+  const chunk = note && store.getChunk(noteId, chunkIndex);
+  return !!chunk && !matchesIndexedChunk(note, chunk, expectedVersion);
 }
 
 export class InvalidPathError extends Error {

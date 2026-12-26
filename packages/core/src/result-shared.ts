@@ -89,6 +89,18 @@ export function indexedChunkVersion(
   ].join(":");
 }
 
+/** Accepts the version of a search result or the note version in the index. */
+export function matchesIndexedChunk(
+  note: Record<string, unknown>,
+  chunk: Record<string, unknown>,
+  expectedVersion: string,
+): boolean {
+  return (
+    expectedVersion === note.content_hash ||
+    expectedVersion === indexedChunkVersion(note, chunk)
+  );
+}
+
 export function noteRowToResultItem(
   row: Record<string, unknown>,
   reason: string,

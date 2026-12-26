@@ -53,7 +53,12 @@ it("serves pCloud search and explicit note/chunk retrieval through the local HTT
     expect((await app.inject(`/notes/${id}`)).json().data.content).toContain(
       "Synthetic orchard",
     );
-    expect((await app.inject(`/chunks/${id}/0`)).statusCode).toBe(200);
+    const noteCalls = api.requests.length;
+    expect((await app.inject(`/chunks/${id}/0`)).json().data).toMatchObject({
+      content: expect.stringContaining("Synthetic orchard"),
+      freshness: expect.any(String),
+    });
+    expect(api.requests).toHaveLength(noteCalls);
     const metadataStart = api.requests.length;
     expect((await app.inject("/agent-guidance")).json().data).toEqual({
       guidance: [

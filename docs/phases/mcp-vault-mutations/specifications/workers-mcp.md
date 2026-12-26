@@ -37,7 +37,8 @@ When enabled, explicit note/attachment reads expose a current source version eve
 for indexed paths never edited through MCP. Only server-known indexed or managed
 note IDs resolve to paths. Search/related chunk references include their indexed
 version; `get_chunk` requires `expected_version` when writes are enabled and
-rejects stale references even after a newer index is fresh. Default read-only
+rejects stale references even after a newer index is fresh. Chunk text comes from
+the published index [without a source request](mutations.md#chunk-reads-and-the-source). Default read-only
 deployments retain their existing retrieval semantics. Durable suppression stays
 active when writes are later disabled.
 

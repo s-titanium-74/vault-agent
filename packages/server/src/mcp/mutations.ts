@@ -60,7 +60,7 @@ export function mutationMcpError(error: unknown): McpError {
   return new McpError(
     -32040,
     code === "REVISION_CHANGED"
-      ? "Source changed. Retrieve the latest note or search again."
+      ? "The note changed. Search again for its chunks, or use get_note for the latest text."
       : "Vault change/read failed.",
     {
       errorCode: safeCodes.has(code) ? code : "SOURCE_UNAVAILABLE",

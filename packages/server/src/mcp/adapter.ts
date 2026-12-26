@@ -29,6 +29,7 @@ import {
   getAttachmentMetadata,
   getAgentGuidance,
   getChunk,
+  isStaleChunkReference,
   listAgentGuidance,
   getConfiguredNote,
   getPCloudAttachment,
@@ -286,7 +287,9 @@ function makeProfileContext(context: McpAdapterContext): ProfileContext {
   return { store, config, freshnessMachine };
 }
 
-function getFreshnessAndWarnings(freshnessMachine: FreshnessMachine | null): {
+export function getFreshnessAndWarnings(
+  freshnessMachine: FreshnessMachine | null,
+): {
   freshness: string;
   warnings: WarningItem[];
 } {
@@ -593,7 +596,10 @@ async function handleGetChunk(
         expected,
       );
       if (!result) throw createMcpError("CHUNK_NOT_FOUND");
-      return { ...result, freshness: "fresh", warnings: [] };
+      // Only a local source was compared with the index.
+      return config.vault.pcloud
+        ? { ...result, ...getFreshnessAndWarnings(freshnessMachine) }
+        : { ...result, freshness: "fresh", warnings: [] };
     } catch (error) {
       if (error instanceof McpError) throw error;
       throw mutationMcpError(error);
@@ -604,6 +610,10 @@ async function handleGetChunk(
   if (safeResolution.blocked) {
     throw createMcpError("INDEX_INCOMPATIBLE", safeResolution.message);
   }
+
+  const expected = getStringArg(args, "expected_version");
+  if (expected && isStaleChunkReference(store, noteId, chunkIndex, expected))
+    throw mutationMcpError({ code: "REVISION_CHANGED" });
 
   try {
     const result: ChunkRetrieveResult | null = await getChunk(

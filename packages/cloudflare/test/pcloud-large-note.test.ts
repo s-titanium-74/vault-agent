@@ -262,8 +262,13 @@ it("resumes large pCloud notes and atomically publishes verified replacements", 
         .bind(job.targetRevision, path)
         .first("digest");
       expect(sourceDigest).toBe(expected.revision);
-      const chunk = await request<{ content: string }>(`/chunks/${noteId}/0`);
+      const requests = api.requests.length;
+      const chunk = await request<{ content: string; freshness: string }>(
+        `/chunks/${noteId}/0`,
+      );
       expect(chunk.content).toBe(expected.chunks[0]?.content);
+      expect(chunk.freshness).toEqual(expect.any(String));
+      expect(api.requests).toHaveLength(requests);
       const found = await search(marker);
       expect(found.results.length).toBeGreaterThan(0);
     };

@@ -62,7 +62,12 @@ With writes enabled, chunk reads require a version from compact search/related
 results or a current note read. MCP uses `get_chunk.expected_version`; REST uses
 the `expected_version` query parameter and CLI uses `get chunk --expected-version`.
 This prevents cached chunk references from silently returning newer text after
-indexing finishes. Write-disabled retrieval keeps its existing behavior.
+indexing finishes. Write-disabled retrieval does not require a version.
+
+With a pCloud source, a chunk comes from the index without a pCloud request.
+After an edit outside vault-agent, it can contain the previous text until the
+next poll. An edit based on that text is rejected. Use `get_note` for the latest
+text.
 
 See [local mutation behavior and settings](phases/mcp-vault-mutations/specifications/local-mcp.md).
 

@@ -480,9 +480,12 @@ are met.
 
 During the wait, search uses the last published index. When writes are
 enabled, `get_note` can read the current body of an existing note and report
-`index_state: pending`. If the content has changed, `get_chunk` returns
-`REVISION_CHANGED` until the index catches up. Repeat the search to get
-the new chunk version after publication.
+`index_state: pending`. `get_chunk` also uses the last published index, so it
+can return the previous text after an external edit. An edit based on that text
+is rejected; read the note with `get_note` and try again. After publication, the
+old chunk version returns `REVISION_CHANGED`. Repeat the search to get the new
+one. A note changed through vault-agent returns `REVISION_CHANGED` until the
+index catches up.
 
 Scheduled pCloud scans default to 16 checkpoints per invocation. Adjust
 `vars.PCLOUD_CRON_MAX_CHECKPOINTS` with an integer string from `"8"` to

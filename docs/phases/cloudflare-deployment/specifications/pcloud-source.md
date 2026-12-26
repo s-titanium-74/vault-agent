@@ -207,6 +207,9 @@ prove that an intervening update was preserved. Deployment with this model
 requires exclusive write ownership of the configured scope.
 Direct mode changes only the preview requirement, not this concurrency boundary.
 
+Chunk reads make no pCloud request, with writes enabled or disabled. See
+[chunk reads and the source](../../mcp-vault-mutations/specifications/mutations.md#chunk-reads-and-the-source).
+
 After a confirmed write, use source reconciliation to update SQLite or D1.
 An ambiguous provider outcome enters reconciliation. The runtime checks
 current state after a delay and compares it with the intended result, without

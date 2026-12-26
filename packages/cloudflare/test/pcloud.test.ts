@@ -478,10 +478,18 @@ it.each(["review", "direct"] as const)(
         .prepare("SELECT data FROM notes WHERE path='Notes/Pear.md'")
         .first();
       api.set("Notes/Apple.md", "# Apple\n\nSynthetic gardens. [[Pear]]\n");
+      const chunkStart = api.requests.length;
       expect(
-        (await request(`/chunks/${id}/0?expected_version=${note.version}`))
-          .status,
-      ).toBe(409);
+        await request(`/chunks/${id}/0?expected_version=${note.version}`),
+      ).toMatchObject({
+        status: 200,
+        data: {
+          content: expect.stringContaining("Synthetic orchard"),
+          version: note.version,
+          freshness: expect.any(String),
+        },
+      });
+      expect(api.requests).toHaveLength(chunkStart);
       expect((await request(`/notes/${id}`)).data.index_state).toBe("pending");
       api.requests.length = 0;
       const update = await run();
@@ -491,6 +499,9 @@ it.each(["review", "direct"] as const)(
       expect(update.state).toBe("complete");
       expect(update.updatePath).toBe("incremental");
       await compare();
+      expect(
+        await request(`/chunks/${id}/0?expected_version=${note.version}`),
+      ).toMatchObject({ status: 409, error: { code: "REVISION_CHANGED" } });
       expect(
         await db
           .prepare("SELECT data FROM notes WHERE path='Notes/Pear.md'")
@@ -834,13 +845,23 @@ it.each(["review", "direct"] as const)(
             index_state: "pending",
           },
         });
-        for (const version of [gardenNote.version, pendingGarden.data.version])
-          expect(
-            await request(`/chunks/${id}/0?expected_version=${version}`),
-          ).toMatchObject({
-            status: 409,
-            error: { code: "REVISION_CHANGED" },
-          });
+        // The index still has the previous text, and only under its version.
+        expect(
+          await request(
+            `/chunks/${id}/0?expected_version=${gardenNote.version}`,
+          ),
+        ).toMatchObject({
+          status: 200,
+          data: {
+            content: expect.not.stringContaining("citrus"),
+            version: gardenNote.version,
+          },
+        });
+        expect(
+          await request(
+            `/chunks/${id}/0?expected_version=${pendingGarden.data.version}`,
+          ),
+        ).toMatchObject({ status: 409, error: { code: "REVISION_CHANGED" } });
         await expireDiffBatch();
         expect((await request("/__tick")).status).toBe(200);
         const scan = await db
@@ -1553,6 +1574,18 @@ it.each(["review", "direct"] as const)(
       ];
       const racedPlan = await preview(raced);
       api.set(target, "# External synthetic edit");
+      const chunkRequests = api.requests.length;
+      const outdated = await tool("get_chunk", {
+        noteId: createdId,
+        chunkIndex: 0,
+        expected_version: saved.version,
+      });
+      expect(outdated).toMatchObject({
+        content: expect.stringContaining("Unique mutation marker"),
+        version: saved.version,
+        freshness: expect.any(String),
+      });
+      expect(api.requests).toHaveLength(chunkRequests);
       const racedResult = await tool("apply_changes", {
         operations: raced,
         operation_id: racedPlan.operation_id,
@@ -1562,6 +1595,7 @@ it.each(["review", "direct"] as const)(
         status: "failed",
         code: "SOURCE_REVISION_MISMATCH",
       });
+      expect(api.files.get(target)!.text).toBe("# External synthetic edit");
       expect(
         api.requests.filter((r) => r.method === "/uploadfile"),
       ).toHaveLength(uploadsBefore + 1);
@@ -1595,6 +1629,13 @@ it.each(["review", "direct"] as const)(
       });
       expect(deleted.results[0]).toMatchObject({ status: "applied" });
       expect((await request(`/notes/${createdId}`)).status).toBe(404);
+      expect(
+        (
+          await request(
+            `/chunks/${createdId}/0?expected_version=${saved.version}`,
+          )
+        ).status,
+      ).toBe(404);
       expect(await run()).toMatchObject({ state: "complete" });
       expect(
         (

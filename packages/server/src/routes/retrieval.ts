@@ -1,3 +1,4 @@
+import { getFreshnessAndWarnings } from "../mcp/adapter.js";
 import { FastifyInstance } from "fastify";
 import {
   InvalidPathError,
@@ -6,6 +7,7 @@ import {
   getAttachmentBytes,
   getAttachmentMetadata,
   getChunk,
+  isStaleChunkReference,
   getConfiguredNote,
   getPCloudAttachment,
   resolveVaultRelativePath,
@@ -77,7 +79,7 @@ export function registerRetrievalRoutes(app: FastifyInstance): void {
   });
 
   app.get("/chunks/:noteId/:chunkIndex", async (request, reply) => {
-    const { store, config } = getAppState();
+    const { store, config, freshnessMachine } = getAppState();
     if (!store || !config) {
       return reply
         .code(409)
@@ -132,6 +134,20 @@ export function registerRetrievalRoutes(app: FastifyInstance): void {
             request.id,
           ),
         );
+    if (
+      !app.vaultMutations &&
+      expected &&
+      isStaleChunkReference(store, noteId, index, expected)
+    )
+      return reply
+        .code(409)
+        .send(
+          err(
+            "REVISION_CHANGED",
+            "The note changed. Search again.",
+            request.id,
+          ),
+        );
     const result = app.vaultMutations
       ? await app.vaultMutations.service.getChunk(noteId, index, expected)
       : await getChunk(store, noteId, index);
@@ -148,10 +164,12 @@ export function registerRetrievalRoutes(app: FastifyInstance): void {
         );
     }
 
-    return {
-      data: result,
-      warnings: [],
-    };
+    // Only a local source with writes enabled was compared with the index.
+    const verified = app.vaultMutations && !config.vault.pcloud;
+    const { freshness, warnings } = verified
+      ? { freshness: "fresh", warnings: [] }
+      : getFreshnessAndWarnings(freshnessMachine);
+    return { data: { ...result, freshness }, warnings };
   });
 
   app.get("/attachments/*", async (request, reply) => {
