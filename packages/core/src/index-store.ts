@@ -24,12 +24,16 @@ import {
   TRIGRAM_MATCH_COUNT_SQL,
 } from "./portable/trigram.js";
 import { shortTermScan, shortTermScanSql } from "./portable/short-terms.js";
+import { hasChunkText } from "./result-shared.js";
 import { SCHEMA_SQL, VEC_SCHEMA_SQL } from "./index-store-sql.js";
 import { MutationReadState } from "./local/mutation-state.js";
 import {
   float32ArrayToBuffer,
   parseVectorDimension,
 } from "./index-store-vectors.js";
+
+/** Embedding key of a chunk without text. A null key means a pending vector. */
+const NO_EMBEDDING = "empty";
 
 export class IndexStore {
   private db: Database.Database;
@@ -398,7 +402,7 @@ export class IndexStore {
       "embedding_input_text",
     ];
     const insert = this.db.prepare(
-      `INSERT INTO chunks (${keys.join(",")},embedding_key) VALUES (${keys.map(() => "?").join(",")},NULL)`,
+      `INSERT INTO chunks (${keys.join(",")},embedding_key) VALUES (${keys.map(() => "?").join(",")},?)`,
     );
     const insertTrigram = this.db.prepare(
       "INSERT INTO trigram_chunks(rowid,chunk_id,lexical_text) VALUES(?,?,?)",
@@ -406,6 +410,7 @@ export class IndexStore {
     for (const chunk of chunks) {
       const { lastInsertRowid } = insert.run(
         ...keys.map((k) => chunk[k] ?? null),
+        hasChunkText(chunk) ? null : NO_EMBEDDING,
       );
       insertTrigram.run(
         lastInsertRowid,
@@ -460,6 +465,29 @@ export class IndexStore {
         writes.map((e) => e.contentHash),
         writes.map((e) => e.cacheKey),
       );
+  }
+
+  /** Remove vectors that earlier versions stored for chunks without text. */
+  skipEmptyChunkEmbeddings(): void {
+    const chunks = (
+      this.db
+        .prepare(
+          "SELECT chunk_id,content FROM chunks WHERE embedding_key IS NOT ? AND length(content)<100",
+        )
+        .all(NO_EMBEDDING) as Array<{ chunk_id: string; content: string }>
+    ).filter((chunk) => !hasChunkText(chunk));
+    if (!chunks.length) return;
+    const deleteVector =
+      this.vecLoaded && this.getEmbeddingDimension() !== null
+        ? this.db.prepare("DELETE FROM vec_chunks WHERE chunk_id=?")
+        : null;
+    const skip = this.db.prepare(
+      "UPDATE chunks SET embedding_key=? WHERE chunk_id=?",
+    );
+    for (const { chunk_id } of chunks) {
+      deleteVector?.run(chunk_id);
+      skip.run(NO_EMBEDDING, chunk_id);
+    }
   }
 
   private deleteNoteChunks(noteId: string): void {

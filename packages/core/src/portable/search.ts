@@ -16,7 +16,12 @@ import {
 import { SearchError } from "../errors.js";
 import { SHORT_TERM_SCAN_MAX_CHUNKS, shortTermScan } from "./short-terms.js";
 import { EmbeddingProviderError } from "./embedding.js";
-import { chunkToResultItem, noteRowToResultItem } from "./results.js";
+import {
+  chunkToResultItem,
+  distinctResults,
+  headingToResultItem,
+  noteRowToResultItem,
+} from "./results.js";
 import {
   matchesSearchFilters,
   normalizeSearchFilters,
@@ -322,21 +327,25 @@ async function searchLexical(
     );
   });
 
-  const sorted = Array.from(combined.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, limit);
+  const sorted = Array.from(combined.entries()).sort((a, b) => b[1] - a[1]);
 
-  const chunkResults = (
-    await filterResults(
+  // Headings without text can lead to the same result, so read more candidates
+  // until the limit is reached.
+  let chunkResults: SearchResultItem[] = [];
+  for (let next = 0; next < sorted.length && chunkResults.length < limit;) {
+    const page = sorted.slice(next, next + limit - chunkResults.length);
+    next += page.length;
+    const items = await filterResults(
       store,
       await Promise.all(
-        sorted.map(([chunkId, score]) =>
-          chunkToResultItem(store, chunkId, score, "lexical_match", query),
+        page.map(([chunkId, score]) =>
+          headingToResultItem(store, chunkId, score, "lexical_match", query),
         ),
       ),
       filters,
-    )
-  ).slice(0, limit);
+    );
+    chunkResults = distinctResults([...chunkResults, ...items]);
+  }
 
   const noteResults = await searchNoteTypeResults(store, query, limit, filters);
   const chunkNoteIds = new Set(chunkResults.map((r) => r.noteId));

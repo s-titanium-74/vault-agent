@@ -1,6 +1,11 @@
 import { SearchResultItem } from "./schemas.js";
 import { createSnippet } from "./snippet.js";
 
+/** A heading that is followed directly by another heading has no text. */
+export function hasChunkText(chunk: Record<string, unknown>): boolean {
+  return String(chunk.content ?? "").trim() !== "";
+}
+
 export function chunkMetadataFromNote(
   note: Record<string, unknown> | null,
 ): SearchResultItem["metadata"] {

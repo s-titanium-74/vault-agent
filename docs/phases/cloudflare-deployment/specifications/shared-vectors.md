@@ -43,6 +43,9 @@ A vector has one of these states:
 The first four states are live. The transactions that add vectors allow one live
 vector per input key.
 
+Chunks without text have no member and no vector, so they do not count as pending
+embeddings.
+
 ### D1 rows
 
 The Workers Free plan allows 5 million rows read and 100,000 rows written per
@@ -153,3 +156,8 @@ so run a full rebuild after the upgrade. The old vectors are deleted with the
 old revision after the 24-hour retention period and within the D1 cleanup
 budget. Until then, both sets are stored: about twice the chunk count times
 1,024 dimensions.
+
+Migration `0026_empty_chunk_vectors.sql` removes the members of chunks without
+text and starts the search for unused vectors again, so the scheduled job deletes
+their vectors. Revision-based vectors of such chunks stay until the next full
+build. Search ignores them.

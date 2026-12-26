@@ -231,7 +231,7 @@ export async function prepareDeltaChunkWrites(
         id,
       ];
       if (old) membersRemoved.push(await member(old));
-      if (!removed) membersAdded.push(await member(c));
+      if (!removed && core.hasChunkText(c)) membersAdded.push(await member(c));
     }
     if (removed)
       statements.push(

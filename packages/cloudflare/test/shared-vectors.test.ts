@@ -5,6 +5,7 @@ import * as core from "@vault-agent/core/portable";
 import { fixture, VAULT_ID } from "../scripts/fixture.js";
 import type { Env } from "../src/config.js";
 import { D1MetadataStore } from "../src/d1.js";
+import { prepareDeltaChunkWrites } from "../src/incremental.js";
 import { descriptor, DIMENSION, MODEL } from "../src/provider.js";
 import {
   auditVectors,
@@ -570,4 +571,63 @@ it("lets the active index use a vector that a failed build uploaded", async () =
   await catchUpVectors(env, seed.revision);
   expect(uploads).toEqual([]);
   expect(await states()).toEqual(["ready:3"]);
+});
+
+it("creates no vector for a chunk without text and removes earlier ones", async () => {
+  // Two pages, so that a page can end with chunks without text.
+  const inputs = Array.from({ length: 30 }, (_, i) => `input ${i}`);
+  const seed = await stage(inputs, "active");
+  const empty = seed.chunks
+    .map((c) => String(c.chunk_id))
+    .sort()
+    .filter((_, i) => i >= 15 && i < 25);
+  await db
+    .prepare(
+      "UPDATE chunks SET data=json_set(data,'$.content','') WHERE revision=? AND chunk_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(seed.revision, JSON.stringify(empty))
+    .run();
+  await build(seed.revision);
+  await publish(seed.revision);
+  expect(embedded).toHaveLength(20);
+  expect(await states()).toEqual(["ready:20"]);
+
+  // An index of an earlier version: every chunk has a vector.
+  const old = seed.chunks.find((c) => c.chunk_id === empty[0])!;
+  await setInput(seed.revision, empty[0]!, "earlier version");
+  await catchUpVectors(env, seed.revision, 2);
+  await deleteAll();
+  expect(stored.size).toBe(21);
+  for (const sql of (
+    await readFile("migrations/0026_empty_chunk_vectors.sql", "utf8")
+  )
+    .replace(/--[^\n]*/g, "")
+    .split(";")
+    .filter((s) => s.trim()))
+    await db.prepare(sql).run();
+  await deleteAll();
+  expect(stored.size).toBe(20);
+
+  // An edit that adds text creates a vector, and removing it takes it away.
+  const members = () =>
+    db
+      .prepare("SELECT count(*) AS n FROM vector_members WHERE chunk_id=?")
+      .bind(old.chunk_id)
+      .first<number>("n");
+  const without = { ...old, content: "", embedding_input_text: "heading " };
+  const withText = { ...old, embedding_input_text: "heading text" };
+  for (const [before, after, expected] of [
+    [without, withText, 1],
+    [withText, without, 0],
+  ] as const) {
+    const { statements } = await prepareDeltaChunkWrites(
+      env,
+      seed.revision,
+      true,
+      [before],
+      core.prepareIndexDelta([before], [after], "chunk_id"),
+    );
+    await db.batch(statements);
+    expect(await members()).toBe(expected);
+  }
 });

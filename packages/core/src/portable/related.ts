@@ -14,7 +14,11 @@ import {
 import { isValidNoteId, parseChunkId } from "./id-validation.js";
 import { SearchError } from "../errors.js";
 import { EmbeddingProviderError } from "./embedding.js";
-import { chunkToResultItem } from "./results.js";
+import {
+  chunkToResultItem,
+  distinctResults,
+  headingToResultItem,
+} from "./results.js";
 
 export async function getRelated(
   context: RetrievalContext,
@@ -206,7 +210,12 @@ export async function getRelated(
     const isExcluded =
       type === "note" ? chunkId.startsWith(noteId + ":") : chunkId === id;
     if (isExcluded) continue;
-    const item = await rowToResultItem(store, chunkId, row, "related_lexical");
+    const item = await headingToResultItem(
+      store,
+      chunkId,
+      0.5,
+      "related_lexical",
+    );
     if (item) items.push(item);
   }
 
@@ -217,7 +226,12 @@ export async function getRelated(
     const isExcluded =
       type === "note" ? chunkId.startsWith(noteId + ":") : chunkId === id;
     if (isExcluded) continue;
-    const item = await rowToResultItem(store, chunkId, row, "related_lexical");
+    const item = await headingToResultItem(
+      store,
+      chunkId,
+      0.5,
+      "related_lexical",
+    );
     if (item) items.push(item);
   }
 
@@ -291,10 +305,10 @@ export async function getRelated(
                 : chunkId === id;
             if (!seenIds.has(chunkId) && !isLinkExcluded) {
               seenIds.add(chunkId);
-              const item = await rowToResultItem(
+              const item = await headingToResultItem(
                 store,
                 chunkId,
-                firstChunk,
+                0.5,
                 "related_link",
               );
               if (item) items.push(item);
@@ -307,8 +321,17 @@ export async function getRelated(
     }
   }
 
-  const relevantItems = items.filter((item) => item.score > 0);
-  relevantItems.sort((a, b) => b.score - a.score);
+  // A heading without text can lead back to the input.
+  const relevantItems = distinctResults(
+    items
+      .filter(
+        (item) =>
+          item.score > 0 &&
+          item.id !== id &&
+          !(item.type === "note" && item.noteId === noteId),
+      )
+      .sort((a, b) => b.score - a.score),
+  );
 
   return {
     input: { type, id },
@@ -318,15 +341,6 @@ export async function getRelated(
     results: relevantItems.slice(0, effectiveLimit),
     warnings,
   };
-}
-
-async function rowToResultItem(
-  store: MetadataLexicalStore,
-  chunkId: string,
-  row: Record<string, unknown>,
-  reason: string,
-): Promise<SearchResultItem | null> {
-  return chunkToResultItem(store, chunkId, 0.5, reason);
 }
 
 async function chunkIdToResultItem(
