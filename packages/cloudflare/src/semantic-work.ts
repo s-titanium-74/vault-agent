@@ -44,7 +44,11 @@ export async function semanticProgress(env: Env) {
 }
 
 /** Bounded, resumable catch-up and verification of the active index. */
-export async function advanceSemantic(env: Env) {
+export async function advanceSemantic(
+  env: Env,
+  maxBatches?: number,
+  deadline?: number,
+) {
   if (!config(env).semantic) return;
   // An index with revision-based vectors gets shared ones in its next build.
   const active = await env.DB.prepare(
@@ -56,7 +60,7 @@ export async function advanceSemantic(env: Env) {
       JSON.stringify(descriptor(env.EMBEDDING_MODEL_REVISION)),
     )
     .first<{ revision: string }>();
-  if (active) await catchUpVectors(env, active.revision);
+  if (active) await catchUpVectors(env, active.revision, maxBatches, deadline);
 }
 
 /** Only unreferenced, aged immutable objects and vector versions can be reclaimed. */

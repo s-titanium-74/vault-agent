@@ -65,6 +65,7 @@ import { VectorizeStore } from "./vectorize.js";
 import {
   auditVectors,
   buildVectorBatch,
+  CRON_CATCH_UP_BATCHES,
   deleteUnusedVectors,
   NO_ACTIVE_JOB,
   SHARED_VECTOR_LAYOUT,
@@ -3150,7 +3151,8 @@ export async function tick(
       }
     }
     enter("semanticCatchup");
-    if (Date.now() < deadline) await advanceSemantic(env);
+    if (Date.now() < deadline)
+      await advanceSemantic(env, CRON_CATCH_UP_BATCHES, deadline);
     if (config(env).semantic && Date.now() < deadline) {
       try {
         await auditVectors(env);

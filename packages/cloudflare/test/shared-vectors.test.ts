@@ -405,6 +405,60 @@ it("does not let one invalid input block the catch-up of others", async () => {
   ).toEqual([{ error: "EMBEDDING_UNAVAILABLE" }]);
 });
 
+it("repeats catch-up batches up to a limit and a deadline", async () => {
+  const seed = await release(
+    Array.from({ length: 14 }, (_, i) => `old ${i}`),
+    "active",
+  );
+  for (const [i, chunk] of seed.chunks.entries())
+    await setInput(seed.revision, String(chunk.chunk_id), `new ${i}`);
+  uploads = [];
+  await catchUpVectors(env, seed.revision, 8, Date.now());
+  expect(uploads).toHaveLength(0);
+  await catchUpVectors(env, seed.revision);
+  expect(uploads).toHaveLength(4);
+  await catchUpVectors(env, seed.revision, 2);
+  expect(uploads).toHaveLength(12);
+  await catchUpVectors(env, seed.revision, 8);
+  expect(uploads).toHaveLength(14);
+  expect(new Set(uploads).size).toBe(14);
+  expect(await states()).toEqual(["ready:28"]);
+});
+
+it("stops uploading at the first failure and still confirms other vectors", async () => {
+  const seed = await release(
+    Array.from({ length: 6 }, (_, i) => `old ${i}`),
+    "active",
+  );
+  const ids = seed.chunks.map(({ chunk_id }) => String(chunk_id));
+  await setInput(seed.revision, ids[0]!, "submitted");
+  await db
+    .prepare("UPDATE shared_vectors SET submitted=1 WHERE state='pending'")
+    .run();
+  const id = await db
+    .prepare("SELECT vector_id FROM shared_vectors WHERE state='pending'")
+    .first<string>("vector_id");
+  stored.set(id!, {
+    ...stored.get(uploads[0]!)!,
+    id: id!,
+    metadata: { chunkId: id! },
+  });
+  rejected = "invalid";
+  for (const [i, chunk] of ids.slice(1).entries())
+    await setInput(seed.revision, chunk, `invalid ${i}`);
+  uploads = [];
+  await catchUpVectors(env, seed.revision, 8);
+  expect(uploads).toEqual([]);
+  expect(await states()).toEqual(["pending:5", "ready:7"]);
+  expect(
+    await db
+      .prepare(
+        "SELECT count(*) AS n FROM shared_vectors WHERE error IS NOT NULL",
+      )
+      .first("n"),
+  ).toBe(4);
+});
+
 it("keeps revision-based vectors searchable until a build replaces them", async () => {
   const legacy = await stage(["same", "same"], "legacy");
   await db.prepare("UPDATE embedding_generations SET vector_layout=1").run();

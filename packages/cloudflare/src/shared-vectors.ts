@@ -18,6 +18,8 @@ const MEMBER_PAGE = 20;
 // Four inputs at the provider's 8,000-byte limit fit its 32,000-byte batch.
 const SUBMIT_BATCH = 4;
 const CONFIRM_BATCH = 16;
+/** Upload and confirmation batches of the active index in one scheduled run. */
+export const CRON_CATCH_UP_BATCHES = 8;
 const LOOKUP_BATCH = 20;
 const RESUBMIT_AFTER = 600000;
 const DELETE_BATCH = 100;
@@ -291,29 +293,38 @@ export async function buildVectorBatch(
     : null;
 }
 
-/** Upload one batch of the active index, then confirm submitted vectors. */
-export async function catchUpVectors(env: Env, revision: string) {
+/** Upload batches of the active index, then confirm submitted vectors. */
+export async function catchUpVectors(
+  env: Env,
+  revision: string,
+  maxBatches = 1,
+  deadline = Infinity,
+) {
   // A failed upload must not prevent the confirmation of other vectors.
-  for (const submitted of [false, true]) {
-    const work = await pendingWork(env, revision, Date.now(), submitted);
-    if (!work.length) continue;
-    try {
-      const statements = submitted
-        ? await confirm(env, work)
-        : await submit(env, revision, work);
-      if (statements.length) await env.DB.batch(statements);
-    } catch {
-      await env.DB.prepare(
-        `UPDATE shared_vectors SET error='EMBEDDING_UNAVAILABLE',due=?
-         WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
-      )
-        .bind(
-          Date.now() + 60000,
-          JSON.stringify(work.map(({ vector_id }) => vector_id)),
+  for (const submitted of [false, true])
+    for (let n = 0; n < maxBatches && Date.now() < deadline; n++) {
+      const work = await pendingWork(env, revision, Date.now(), submitted);
+      if (!work.length) break;
+      try {
+        const statements = submitted
+          ? await confirm(env, work)
+          : await submit(env, revision, work);
+        // Vectors that are not visible yet would only be selected again.
+        if (!statements.length) break;
+        await env.DB.batch(statements);
+      } catch {
+        await env.DB.prepare(
+          `UPDATE shared_vectors SET error='EMBEDDING_UNAVAILABLE',due=?
+           WHERE state='pending' AND vector_id IN (SELECT value FROM json_each(?))`,
         )
-        .run();
+          .bind(
+            Date.now() + 60000,
+            JSON.stringify(work.map(({ vector_id }) => vector_id)),
+          )
+          .run();
+        break;
+      }
     }
-  }
 }
 
 /** Check one clock-selected range of ready vectors; writes only when some are missing. */

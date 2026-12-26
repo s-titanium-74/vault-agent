@@ -63,8 +63,11 @@ the behavior in [semantic retrieval](semantic-retrieval.md).
 
 The publication transaction updates the input keys of changed chunks and adds
 missing `pending` vectors. A chunk whose new text already has a `ready` vector
-is searchable immediately. Each catch-up call runs steps 2 and 3 above once, and
-a failure of step 2 does not prevent step 3. After a failure,
+is searchable immediately. A scheduled run repeats step 2 up to eight
+times (32 uploads), and then step 3 up to eight times (128 confirmations). It
+starts no batch after its 20-second deadline. Step 2 stops at the first failure,
+which does not prevent step 3. Step 3 stops when no vector of a batch is visible
+yet. Manual job advancement runs each step once. After a failure,
 affected vectors are retried one at a time after one minute, so one invalid
 input cannot block the others.
 
