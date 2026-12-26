@@ -14,11 +14,31 @@ Requests with limits above the maximum are rejected with a validation error rath
 
 ## Snippets
 
-Search and related snippets have a maximum length of 240 characters.
+A snippet holds at most 240 characters of chunk text, in UTF-16 code units.
 
-When possible, snippets should be selected around lexical matches or the most relevant text span. If no focused span is available, use the beginning of the matched chunk text.
+- **Short chunks.** Content that fits the limit after trimming is the complete
+  snippet. A long chunk already discloses the same amount of text, so the
+  maximum per result does not depend on the chunk length. This is the default
+  behavior and has no setting.
+- **Long chunks in search.** The snippet surrounds the best match for the query.
+  It uses the normalization of the trigram index and the word boundaries of the
+  [short term scan](#short-term-scan). The best match is the span of up to 240
+  characters with the most distinct query terms, then the most distinct query
+  trigrams, then the earliest position. Without a complete term, at least 30% of
+  the query trigrams must occur in the chunk.
+- **No match in the content.** Use the beginning of the content. This applies to
+  most results found only by semantic search, and to matches in the title,
+  heading, tags or aliases.
+- **`related`.** The query is the text of a note or chunk, so no focused span is
+  available. Long chunks use the beginning.
+- **Edges.** `...` marks omitted text at the start and at the end and does not
+  count toward the limit. A snippet never splits a surrogate pair.
+- **Empty snippets.** Chunks without text and note-type results have an empty
+  snippet.
 
-Snippets are not independently retrievable and must not equal a full chunk. If a matched chunk is short enough that any useful excerpt would return the whole chunk, the snippet should be an empty string and the result should rely on title, path, heading, score, and reason.
+Snippets are built from the chunk row that a result already needs. They cause no
+source request and no additional database read. For the maximum of 50 results,
+snippets add at most about 40 KiB of UTF-8 text, far below the MCP output limit.
 
 ## Ranking
 
@@ -220,7 +240,7 @@ Result item shape:
 }
 ```
 
-Result items must not include full note bodies or full chunk bodies.
+Result items must not include note bodies. The snippet is the only chunk text in a result item and follows the [snippet limit](#snippets).
 
 For note-type results, `id` is the note ID, `type` is `note`, `chunkIndex` is `null`, `heading` is `null`, and `headingPath` is an empty array.
 

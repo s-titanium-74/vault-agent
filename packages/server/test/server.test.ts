@@ -270,7 +270,7 @@ describe("Server Routes", () => {
       expect(body.data.results.length).toBeGreaterThan(0);
     });
 
-    it("returns compact results without retrievable note or chunk content", async () => {
+    it("returns compact results with bounded snippets and no content field", async () => {
       const response = await app.inject({
         method: "POST",
         url: "/search",
@@ -282,10 +282,9 @@ describe("Server Routes", () => {
       expect(body.data.results.length).toBeGreaterThan(0);
       for (const result of body.data.results) {
         expect(result).not.toHaveProperty("content");
+        // 240 characters of chunk text and up to two omission marks.
+        expect(result.snippet.length).toBeLessThanOrEqual(246);
       }
-      expect(response.body).not.toContain(
-        "The search system uses a layered approach combining lexical and semantic signals.",
-      );
     });
 
     it("returns 400 for empty query", async () => {

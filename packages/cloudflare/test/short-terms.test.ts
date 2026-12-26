@@ -20,6 +20,7 @@ beforeAll(async () => {
     "W/Budget.md": "# 六\n\n来月の予算を確認した。\n",
     "W/Latin.md": "# 七\n\nこのAIは便利です。\n",
     "W/Word.md": "# 八\n\nWe maintain the garden.\n",
+    "W/Long.md": `# 十\n\n${"苗を植えた。".repeat(60)}裏の温室に移した。${"水をやった。".repeat(60)}\n`,
     "W/One.md": "# 九\n\n古い桜を見た。\n",
   });
 }, 60000);
@@ -40,8 +41,8 @@ async function paths(
       ),
     ),
   );
-  expect(cloud!.results.map((r) => [r.id, r.score])).toEqual(
-    local!.results.map((r) => [r.id, r.score]),
+  expect(cloud!.results.map((r) => [r.id, r.score, r.snippet])).toEqual(
+    local!.results.map((r) => [r.id, r.score, r.snippet]),
   );
   return local!.results.map((r) => r.path);
 }
@@ -66,6 +67,16 @@ it("requires every term, in any order", async () => {
 it("finds one Japanese character and bounds short words of other scripts", async () => {
   expect(await paths("桜")).toEqual(["W/One.md"]);
   expect(await paths("AI")).toEqual(["W/Latin.md"]);
+});
+it("returns the same snippets, focused on a match in a long chunk", async () => {
+  const [local, cloud] = await Promise.all(
+    [editions.local, editions.cloud].map((context) =>
+      core.search(context, "温室", "lexical", 10),
+    ),
+  );
+  expect(local!.results).toHaveLength(1);
+  expect(local!.results[0]!.snippet).toContain("裏の温室に移した。");
+  expect(cloud!.results[0]!.snippet).toBe(local!.results[0]!.snippet);
 });
 it("applies filters before the result limit", async () => {
   expect(

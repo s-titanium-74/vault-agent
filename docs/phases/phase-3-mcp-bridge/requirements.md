@@ -156,8 +156,8 @@ Specification: [MCP Tools](specifications/mcp-tools.md).
 
 MCP tool responses follow the same data minimization rules as the HTTP API:
 
-- Search and related results are compact. They must not include full note
-  bodies or full chunks.
+- Search and related results are compact. They must not include note bodies or
+  more chunk text than the snippet limit.
 - Snippets are short and used only for decision support.
 - Note retrieval returns the full Markdown content including frontmatter.
 - Chunk retrieval returns only the requested chunk content.
