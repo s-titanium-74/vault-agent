@@ -6,6 +6,7 @@ export async function chunkToResultItem(
   id: string,
   score: number,
   reason: string,
+  query?: string,
 ) {
   const chunk = await store.getChunkById(id);
   const note = chunk ? await store.getNote(chunk.note_id as string) : null;
@@ -17,5 +18,6 @@ export async function chunkToResultItem(
     score,
     reason,
     store.versionedReferences,
+    query,
   );
 }

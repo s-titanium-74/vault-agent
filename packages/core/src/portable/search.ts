@@ -331,7 +331,7 @@ async function searchLexical(
       store,
       await Promise.all(
         sorted.map(([chunkId, score]) =>
-          chunkToResultItem(store, chunkId, score, "lexical_match"),
+          chunkToResultItem(store, chunkId, score, "lexical_match", query),
         ),
       ),
       filters,
@@ -389,7 +389,7 @@ async function searchEmbedding(
           })
           .filter(({ score }) => score >= vectors.minimumScore)
           .map(({ chunk_id, score }) =>
-            chunkToResultItem(store, chunk_id, score, "embedding_match"),
+            chunkToResultItem(store, chunk_id, score, "embedding_match", query),
           ),
       ),
       filters,

@@ -15,7 +15,7 @@ No other MCP tools change in Phase 3.2. In particular, `related` does not accept
 ### `search`
 
 Description:
-"Search the vault for notes matching a query. Optional filters can narrow results by vault-relative path prefixes, frontmatter tags, excluded tags, excluded path prefixes, and allowlisted frontmatter fields. Returns compact ranked results with titles, paths, snippets, and scores."
+"Search the vault for notes matching a query. Optional filters can narrow results by vault-relative path prefixes, frontmatter tags, excluded tags, excluded path prefixes, and allowlisted frontmatter fields. Returns compact ranked results with titles, paths, snippets, and scores. Snippets hold at most 240 characters of chunk text, and '...' marks omitted text."
 
 Parameters:
 

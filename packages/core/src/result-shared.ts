@@ -1,12 +1,5 @@
-import { MAX_SNIPPET_LENGTH, SearchResultItem } from "./schemas.js";
-
-export function truncateSnippet(content: string): string {
-  const trimmed = content.trim();
-  if (trimmed.length <= MAX_SNIPPET_LENGTH) {
-    return "";
-  }
-  return trimmed.slice(0, MAX_SNIPPET_LENGTH) + "...";
-}
+import { SearchResultItem } from "./schemas.js";
+import { createSnippet } from "./snippet.js";
 
 export function chunkMetadataFromNote(
   note: Record<string, unknown> | null,
@@ -29,6 +22,7 @@ export function chunkRowToResultItem(
   score: number,
   reason: string,
   versioned = false,
+  query = "",
 ): SearchResultItem {
   if (!chunk) {
     return {
@@ -55,7 +49,7 @@ export function chunkRowToResultItem(
   }
 
   const content = (chunk.content as string) ?? "";
-  const snippet = truncateSnippet(content);
+  const snippet = createSnippet(content, query);
 
   return {
     id: chunkId,

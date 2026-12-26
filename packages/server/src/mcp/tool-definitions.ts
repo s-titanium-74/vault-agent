@@ -10,7 +10,7 @@ export const tools: Tool[] = [
   {
     name: "search",
     description:
-      "Search the vault for notes matching a query. Optional filters can narrow results by vault-relative path prefixes, frontmatter tags, excluded tags, excluded path prefixes, and allowlisted frontmatter fields. Returns compact ranked results with titles, paths, snippets, and scores. Use this first to find relevant candidates before retrieving full note content. Do not treat snippets as complete evidence when precise note content is needed; retrieve the relevant chunk or note before answering.",
+      "Search the vault for notes matching a query. Optional filters can narrow results by vault-relative path prefixes, frontmatter tags, excluded tags, excluded path prefixes, and allowlisted frontmatter fields. Returns compact ranked results with titles, paths, snippets, and scores. Snippets hold at most 240 characters of chunk text, and '...' marks omitted text. Use this first to find relevant candidates before retrieving full note content. Do not treat snippets as complete evidence when precise note content is needed; retrieve the relevant chunk or note before answering.",
     inputSchema: {
       type: "object",
       properties: {
@@ -132,7 +132,7 @@ export const tools: Tool[] = [
   {
     name: "related",
     description:
-      "Find notes and chunks that are related to a given note or chunk. Returns compact candidates with titles, paths, snippets, and scores. Use this to discover nearby content after reading a note or chunk. Related results are candidates only; retrieve the relevant chunk or note before relying on their content.",
+      "Find notes and chunks that are related to a given note or chunk. Returns compact candidates with titles, paths, snippets, and scores. Snippets hold at most 240 characters of chunk text, and '...' marks omitted text. Use this to discover nearby content after reading a note or chunk. Related results are candidates only; retrieve the relevant chunk or note before relying on their content.",
     inputSchema: {
       type: "object",
       properties: {

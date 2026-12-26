@@ -103,7 +103,7 @@ title: "Compact Result Target"
 
 # Compact Result Target
 
-DO_NOT_LEAK_FULL_BODY_IN_SEARCH.`,
+A short body fits the snippet limit.`,
   );
 
   fs.writeFileSync(
@@ -456,10 +456,7 @@ describe("search", () => {
       );
       expect(shortItem).toBeDefined();
       expect(shortItem).not.toHaveProperty("content");
-      expect(shortItem!.snippet).toBe("");
-      expect(JSON.stringify(shortItem)).not.toContain(
-        "DO_NOT_LEAK_FULL_BODY_IN_SEARCH",
-      );
+      expect(shortItem!.snippet).toBe("A short body fits the snippet limit.");
 
       const longResult = await search(store, "lexical", "lexical", 10, config);
       const longItem = longResult.results.find(
@@ -965,9 +962,7 @@ describe("getRelated", () => {
       expect(JSON.stringify(result.results)).not.toContain(
         "See [[Destination]]",
       );
-      expect(JSON.stringify(result.results)).not.toContain(
-        "An orbiting subject with separate vocabulary.",
-      );
+      expect(result.results.every((r) => !("content" in r))).toBe(true);
     } finally {
       store.close();
     }

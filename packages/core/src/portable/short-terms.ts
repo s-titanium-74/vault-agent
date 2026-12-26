@@ -16,12 +16,9 @@ interface ScanTerm {
   bounded: boolean;
 }
 
-/**
- * Terms for a direct scan of the stored lexical text, or null when every term
- * is long enough for the trigram index.
- */
-export function shortTermScan(query: string): ScanTerm[] | null {
-  const terms = [
+/** Distinct query terms in the normalization of the trigram index. */
+export function queryTerms(query: string) {
+  return [
     ...new Set(normalizeTrigramText(query).split(" ").filter(Boolean)),
   ].map((text) => {
     const length = Array.from(text).length;
@@ -29,12 +26,25 @@ export function shortTermScan(query: string): ScanTerm[] | null {
     return {
       text,
       bounded: length < 3 && !cjk,
-      starts: length < 3 && (cjk || length === 2),
+      short: length < 3 && (cjk || length === 2),
     };
   });
-  if (!terms.some((term) => term.starts)) return null;
+}
+
+/** Whether a character of normalized text may touch a bounded term. */
+export function isWordEdge(char: string | undefined): boolean {
+  return char === undefined || /[ 々-鿿ｦ-ﾟ]/.test(char);
+}
+
+/**
+ * Terms for a direct scan of the stored lexical text, or null when every term
+ * is long enough for the trigram index.
+ */
+export function shortTermScan(query: string): ScanTerm[] | null {
+  const terms = queryTerms(query);
+  if (!terms.some((term) => term.short)) return null;
   return terms
-    .sort((a, b) => Number(b.starts) - Number(a.starts))
+    .sort((a, b) => Number(b.short) - Number(a.short))
     .slice(0, MAX_SCAN_TERMS)
     .map(({ text, bounded }) => ({ text, bounded }));
 }

@@ -237,11 +237,11 @@ The input note or chunk itself must be excluded from related results. The exact 
 
 Specification: [Retrieval](specifications/retrieval.md#snippets).
 
-Search and related results include short snippets where safe.
+Search and related results include short snippets.
 
-A snippet is shorter than a chunk, is not independently retrievable, and is used only to help the user or agent decide whether to retrieve the note or chunk.
+A snippet is not independently retrievable, and is used only to help the user or agent decide whether to retrieve the note or chunk.
 
-Snippets must not contain full note bodies or full chunks. If a chunk is too short to excerpt without returning the whole chunk, the snippet may be empty. Exact snippet length limits are specification concerns.
+Every snippet has the same small upper limit of chunk text. A chunk that fits this limit may appear completely, because a longer chunk discloses the same amount. Exact snippet length limits are specification concerns.
 
 ## Result Shape
 
@@ -255,7 +255,7 @@ Each search or related result must include:
 - Vault-relative path.
 - Title where available.
 - Heading where available.
-- Short snippet, which may be empty when needed to avoid returning a full chunk.
+- Short snippet, which is empty when the result has no chunk text.
 - Score.
 - Reason.
 - Compact allowlisted metadata.

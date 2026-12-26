@@ -46,8 +46,7 @@ and return `501 CAPABILITY_UNSUPPORTED`, never fabricated success.
 Unless explicitly overridden here, use current response envelopes, validation,
 filter semantics, result ordering, errors, and size limits defined in local
 phase documents and current schemas. Search/related limit 10 default / 50 max,
-query 1,000 characters max, snippets 240 characters max and never a whole
-chunk. Note/guidance retrieval defaults to 200 KiB, attachment bytes to 10 MiB;
+query 1,000 characters max, snippets 240 characters of chunk text max. Note/guidance retrieval defaults to 200 KiB, attachment bytes to 10 MiB;
 `allowLarge=true` bypasses these retrieval thresholds, not upload hard limits
 or execution/memory budgets. Default attachment retrieval is metadata only;
 raw downloads stream with attachment Content-Disposition. Profile/graph scans

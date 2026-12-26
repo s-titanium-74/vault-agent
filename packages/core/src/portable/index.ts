@@ -25,6 +25,7 @@ export * from "../search-filters.js";
 export * from "../errors.js";
 export * from "../freshness.js";
 export * from "../result-shared.js";
+export { createSnippet } from "../snippet.js";
 export { search, fuseResults } from "./search.js";
 export { getRelated } from "./related.js";
 export { getNote, getChunk } from "./retrieval.js";
