@@ -118,9 +118,10 @@ Changed content never overwrites an object referenced by an active revision.
    enabled, use `first-primary` sessions). Check that the active pointer is
    unchanged before emitting a response; otherwise return 409
    `REVISION_CHANGED`. No historical snapshot routing is exposed.
-5. Get reads the exact referenced source digest; mismatch or unavailable source
+5. A note get reads the exact referenced source digest; mismatch or unavailable source
    returns 409 `SOURCE_REVISION_MISMATCH` or 503 `SOURCE_UNAVAILABLE`, never
-   substitutes newer bytes. Chunk reads come from the same snapshot's rows.
+   substitutes newer bytes. Chunk reads come from the same snapshot's rows,
+   without a source request.
    Validate vector references, digest, generation, and membership through D1
    before returning snippets. Old/deleted/staged vectors cannot authorize reads.
 

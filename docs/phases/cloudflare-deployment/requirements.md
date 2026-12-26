@@ -115,8 +115,8 @@ observes the change. A zero window should allow that same check to start
 work. Publication can require additional invocations.
 Keep the default window at 120 seconds. With writes enabled, an existing
 note can return its latest source text through `get_note` while the indexed
-version is pending. Search uses the published index. Reject a stale chunk
-with `REVISION_CHANGED` until the updated version is indexed.
+version is pending. Search and chunk reads use the published index. Reject a
+chunk reference with `REVISION_CHANGED` if its version is not the indexed one.
 
 | Scenario                             | Acceptance evidence                                                                                                                                                                                     |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

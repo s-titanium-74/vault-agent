@@ -54,8 +54,9 @@ Rotation and revocation apply on every call.
 Enabled local MCP/REST note reads use the current source and add `version`,
 `indexed_version`, `indexed_content_hash`, `index_state`. Preserve note metadata
 and the default 200 KiB retrieval limit unless allowLarge is explicit. New
-service-issued note IDs work before publication. Chunk reads reject changed
-source with `REVISION_CHANGED`. With writes enabled, MCP and REST chunk reads
+service-issued note IDs work before publication. Chunk reads of a filesystem
+vault reject changed source with `REVISION_CHANGED`. With a pCloud source, they
+return the indexed text [without a source request](mutations.md#chunk-reads-and-the-source). With writes enabled, MCP and REST chunk reads
 require `expected_version` from compact search/related result `version` or an
 explicit note read. Indexed chunk tokens bind note/chunk hashes and index;
 source note versions separately bind file identity and bytes for writes. An

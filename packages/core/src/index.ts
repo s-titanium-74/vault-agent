@@ -111,6 +111,7 @@ export {
 export {
   getNote,
   getChunk,
+  isStaleChunkReference,
   getAttachmentMetadata,
   getAttachmentBytes,
 } from "./retrieval.js";

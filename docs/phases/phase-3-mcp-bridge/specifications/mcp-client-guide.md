@@ -160,5 +160,8 @@ base64-encoded JSON.
 - Start with `search` to find relevant notes before retrieving full content.
 - Use `related` to discover nearby content after reading a note.
 - Use `get_note` only when you need the full note content.
-- Use `get_chunk` when you need only a portion of a note.
+- Use `get_chunk` when you need only a portion of a note. With a pCloud or R2
+  source, its text can be older than the source until the next index update.
+- Use `get_note` for the latest text before an edit, and after a change fails
+  because the note changed.
 - Check tool descriptions for guidance on when to use each tool.

@@ -28,6 +28,7 @@ import {
   mutationEpoch,
   mutationPath,
   mutationSuppression,
+  r2SourceVersion,
 } from "./mutation-state.js";
 import { readMutationSource } from "./mutations.js";
 import {
@@ -88,6 +89,13 @@ function parse<T>(
   }
   return result.data;
 }
+export function indexFreshness(warnings: core.WarningItem[]) {
+  const has = (code: string) => warnings.some((w) => w.code === code);
+  if (has("INDEX_UPDATING")) return "updating";
+  if (has("INDEX_STALE")) return "stale";
+  return has("INDEX_FRESHNESS_UNKNOWN") ? "unknown" : "fresh";
+}
+
 export class RetrievalService {
   readonly source: core.VaultSource;
   readonly metadata: D1MetadataStore;
@@ -348,6 +356,7 @@ export class RetrievalService {
     const detection = await detectionStatus(this.env);
     let data: unknown;
     let warnings: core.WarningItem[] = [];
+    let managedChunk = false;
     if (
       this.mutationReadEpoch !== null &&
       ["get_note", "get_chunk"].includes(operation)
@@ -368,29 +377,31 @@ export class RetrievalService {
         managed = indexed;
       }
       if (managed) {
-        const missing =
-          operation === "get_chunk" ? "CHUNK_NOT_FOUND" : "NOTE_NOT_FOUND";
         const state = await mutationPath(this.env, managed.path);
         if (state?.state === "uncertain")
           throw new CloudError("SOURCE_UNAVAILABLE", 503);
-        if (state?.state === "deleted") throw new CloudError(missing, 404);
+        if (state?.state === "deleted")
+          throw new CloudError(
+            operation === "get_chunk" ? "CHUNK_NOT_FOUND" : "NOTE_NOT_FOUND",
+            404,
+          );
+        // A chunk comes from the index below, without a source request.
+        if (operation === "get_chunk") managedChunk = true;
+      }
+      if (managed && operation === "get_note") {
         const value = await readMutationSource(
           this.env,
           managed.path,
-          operation === "get_note",
-          operation === "get_note" && !p.allowLarge
+          true,
+          !p.allowLarge
             ? core.DEFAULT_NOTE_RETRIEVAL_SIZE_LIMIT
             : 20 * 1024 * 1024,
         ).catch((error) => {
-          if (
-            error instanceof CloudError &&
-            error.code === "SOURCE_TOO_LARGE" &&
-            operation === "get_note"
-          )
+          if (error instanceof CloudError && error.code === "SOURCE_TOO_LARGE")
             throw new CloudError("NOTE_TOO_LARGE", 413);
           throw error;
         });
-        if (!value) throw new CloudError(missing, 404);
+        if (!value) throw new CloudError("NOTE_NOT_FOUND", 404);
         const indexed = await this.metadata.getNote(p.noteId);
         const observation = await this.env.DB.prepare(
           "SELECT object_version FROM source_observations WHERE revision=? AND path=?",
@@ -401,29 +412,6 @@ export class RetrievalService {
           indexed?.content_hash === value.digest &&
           (isPCloud(this.env) ||
             observation?.object_version === value.object?.version);
-        if (operation === "get_chunk") {
-          const chunk =
-            p.chunkIndex === undefined
-              ? null
-              : await this.metadata.getChunk(p.noteId, p.chunkIndex);
-          if (
-            !indexed ||
-            !chunk ||
-            indexed.content_hash !== value.digest ||
-            !p.expected_version ||
-            ![value.version, core.indexedChunkVersion(indexed, chunk)].includes(
-              p.expected_version,
-            )
-          )
-            throw new CloudError("REVISION_CHANGED", 409);
-          const payload = await core.getChunk(
-            this.metadata,
-            p.noteId,
-            p.chunkIndex!,
-          );
-          await this.current();
-          return { data: { ...payload, version: value.version }, warnings: [] };
-        }
         const parsed = core.parseMarkdown(
           value.content!.replace(/^\uFEFF/, ""),
         );
@@ -494,13 +482,12 @@ export class RetrievalService {
         });
       else {
         if (p.chunkIndex === undefined) throw new CloudError("INVALID_ID");
-        const note = await this.metadata.getNote(p.noteId);
-        if (note) {
-          const entry = await this.source.stat(String(note.path));
-          if (!entry || entry.revision !== note.content_hash)
-            throw new CloudError("SOURCE_REVISION_MISMATCH", 409);
-        }
-        data = await core.getChunk(this.metadata, p.noteId, p.chunkIndex);
+        data = await this.indexedChunk(
+          p.noteId,
+          p.chunkIndex,
+          p.expected_version,
+          managedChunk,
+        );
       }
       if (!data)
         throw new CloudError(
@@ -802,6 +789,8 @@ export class RetrievalService {
             ? "Serving the last published snapshot while source reconciliation is pending."
             : "Serving a published snapshot; recent source checks and Cron health are not persisted.",
       });
+    if (operation === "get_chunk")
+      data = { ...(data as object), freshness: indexFreshness(warnings) };
     await this.current();
     return {
       data,
@@ -810,6 +799,52 @@ export class RetrievalService {
         ? { usage: { ...this.operations.counts } }
         : {}),
     };
+  }
+  /**
+   * A chunk of the published index, without a source request. A path with a
+   * change that is not indexed yet has no visible rows.
+   */
+  private async indexedChunk(
+    noteId: string,
+    index: number,
+    expected: string | undefined,
+    managed: boolean,
+  ) {
+    const note = await this.metadata.getNote(noteId);
+    const chunk = note && (await this.metadata.getChunk(noteId, index));
+    if (managed && (!chunk || !expected))
+      throw new CloudError("REVISION_CHANGED", 409);
+    if (!chunk) return null;
+    const version = managed ? await this.indexedVersion(note) : undefined;
+    if (
+      expected &&
+      expected !== version &&
+      !core.matchesIndexedChunk(note, chunk, expected)
+    )
+      throw new CloudError("REVISION_CHANGED", 409);
+    return {
+      ...core.chunkFromRows(noteId, index, chunk, note),
+      ...(version ? { version } : {}),
+    };
+  }
+  /** The source version of an indexed note, in the form that changes expect. */
+  private async indexedVersion(note: core.IndexRow) {
+    const digest = String(note.content_hash);
+    if (isPCloud(this.env)) return digest;
+    const path = String(note.path);
+    const observation = await this.env.DB.prepare(
+      "SELECT object_version FROM source_observations WHERE revision=? AND path=?",
+    )
+      .bind(this.store, path)
+      .first<{ object_version: string }>();
+    return observation
+      ? r2SourceVersion(
+          this.env.VAULT_ID,
+          path,
+          observation.object_version,
+          digest,
+        )
+      : undefined;
   }
   guidance(entry: core.SourceEntry) {
     const kind = core.guidanceKind(entry.path)!;

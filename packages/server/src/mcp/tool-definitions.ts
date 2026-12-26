@@ -85,7 +85,7 @@ export const tools: Tool[] = [
   {
     name: "get_chunk",
     description:
-      "Retrieve a specific chunk from a note. Chunks are sections of a note split by headings. Use this when you need only a portion of a note rather than the full content. Prefer this over get_note when a search result points to a specific relevant section.",
+      "Retrieve a specific chunk from a note. Chunks are sections of a note split by headings. Use this when you need only a portion of a note rather than the full content. Prefer this over get_note when a search result points to a specific relevant section. With a remote source, the text comes from the index and can be older than the source until the next index update; use get_note for the latest text before an edit.",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,7 +98,7 @@ export const tools: Tool[] = [
         expected_version: {
           type: "string",
           description:
-            "Required when local writes are enabled: version from compact search/related or explicit get_note. Changed references are rejected.",
+            "Required when writes are enabled: version from compact search/related or explicit get_note. If the note was indexed again since then, the read fails with REVISION_CHANGED; search again.",
         },
       },
       required: ["noteId", "chunkIndex"],

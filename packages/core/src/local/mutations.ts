@@ -12,7 +12,7 @@ import { updateLocalIndex } from "./index-updates.js";
 import { noteIdFromPath, isValidNoteId } from "../identifiers.js";
 import { parseMarkdown } from "../markdown-shared.js";
 import { chunkFromRows } from "../retrieval-shared.js";
-import { indexedChunkVersion } from "../result-shared.js";
+import { matchesIndexedChunk } from "../result-shared.js";
 import { contentRevision } from "../portable/identifiers.js";
 import { sourcePolicy } from "../portable/source-policy.js";
 import {
@@ -881,6 +881,20 @@ export class LocalMutationService {
       ? { path: relative, version: snapshot.version, size: snapshot.size }
       : null;
   }
+  /** The local source is cheap to read, so an indexed note is compared with it. */
+  private async currentVersion(
+    relative: string,
+    indexed: Record<string, unknown> | null,
+    state: MutationPathState | undefined,
+  ) {
+    const current = await this.readNoteBytes(relative);
+    if (!current) return null;
+    return indexed?.content_hash === this.indexHash(current.bytes) &&
+      (!state || state.version === current.version)
+      ? current.version
+      : undefined;
+  }
+  /** With a pCloud source, a chunk comes from the index without a request. */
   async getChunk(id: string, index: number, expectedVersion?: string) {
     if (!Number.isSafeInteger(index) || index < 0)
       throw new LocalMutationError("INVALID_REQUEST");
@@ -892,32 +906,25 @@ export class LocalMutationService {
       if (!this.remote) this.refreshPath(relative);
       const state = this.journal.path(relative);
       if (state?.blocked || state?.deleted) return null;
-      const current = await this.readNoteBytes(relative);
-      if (!current) return null;
-      const indexed = store
-        .getDb()
-        .prepare("SELECT * FROM notes WHERE note_id=?")
-        .get(id) as
-        (Record<string, unknown> & { content_hash: string }) | undefined;
-      if (
-        indexed?.content_hash !==
-          (this.remote ? current.version : this.indexHash(current.bytes)) ||
-        (state && state.version !== current.version)
-      )
+      // Rows of a change that is not indexed yet are not visible here.
+      const indexed = store.getNote(id);
+      const version = this.remote
+        ? indexed?.content_hash
+        : await this.currentVersion(relative, indexed, state);
+      if (version === null) return null;
+      if (!indexed || typeof version !== "string")
         throw new LocalMutationError("REVISION_CHANGED");
       const chunk = store.getChunk(id, index);
       if (
         expectedVersion &&
-        expectedVersion !== current.version &&
-        (!chunk ||
-          !indexed ||
-          expectedVersion !== indexedChunkVersion(indexed, chunk))
+        expectedVersion !== version &&
+        (!chunk || !matchesIndexedChunk(indexed, chunk, expectedVersion))
       )
         throw new LocalMutationError("REVISION_CHANGED");
       return chunk
         ? {
-            ...chunkFromRows(id, index, chunk, store.getNote(id)),
-            version: current.version,
+            ...chunkFromRows(id, index, chunk, indexed),
+            version,
           }
         : null;
     } finally {

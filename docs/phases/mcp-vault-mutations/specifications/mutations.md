@@ -343,11 +343,31 @@ indexed-only body retrieval for these sources. pCloud write mode uses a
 [separate source contract](../../cloudflare-deployment/specifications/pcloud-source.md#mcp-writes-67).
 Do not make the current note version look identical to the indexed chunk version.
 
-Attach indexed content version to search/chunk references as needed. Before
-`get_chunk`, verify that the requested/indexed source version is still current.
-Reject stale references with `REVISION_CHANGED` (or consistently mapped existing
-revision error); never silently return the new text at an old chunk index.
-Search can remain stale during updating, with explicit freshness/version data.
+Attach indexed content version to search/chunk references as needed. `get_chunk`
+returns the text of the published index and compares `expected_version` with that
+index. Reject a reference to an earlier index state with `REVISION_CHANGED`;
+never silently return the new text at an old chunk index. Search can remain
+stale during updating, with explicit freshness/version data.
+
+### Chunk reads and the source
+
+- pCloud and R2: `get_chunk` makes no source request. After an edit or deletion
+  outside vault-agent, it can return the previous text until the next index
+  update, as search does. With polling, this takes up to one polling interval
+  plus the time to publish the update.
+- Local filesystem: the check of the source is cheap, so `get_chunk` keeps it
+  when writes are enabled and rejects a changed note with `REVISION_CHANGED`.
+- A path that vault-agent changed is never returned with its old text. Until the
+  change is indexed, `get_chunk` returns `REVISION_CHANGED`. A deleted path
+  returns `CHUNK_NOT_FOUND`, and a path with an unknown outcome is not readable.
+- The response states the index `freshness`, in MCP and REST.
+- The returned `version` is the source version of the indexed note. A change can
+  use it as `expected_version`. Applying the change compares it with the current
+  source, so an edit based on an outdated chunk fails and changes nothing.
+- After such a failure, read the note with `get_note`. Reading the chunk again
+  can return the same outdated text.
+- No parameter requests a source check. A client that needs the current text
+  uses `get_note`.
 
 Deletion requires removing the original and durably revoking subsequent API
 access before reporting `applied`. Remove deleted membership from candidate

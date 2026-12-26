@@ -342,9 +342,15 @@ Successful response data:
   },
   "content": "Chunk Markdown content",
   "contentType": "text/markdown; charset=utf-8",
-  "size": 1234
+  "size": 1234,
+  "freshness": "fresh"
 }
 ```
+
+The text comes from the index. `freshness` is the state of the index. If it is
+not `fresh`, the response also contains the matching warning. A client can send
+`expected_version`; if it does not match the indexed chunk, the request fails
+with 409 `REVISION_CHANGED`.
 
 Chunk content does not include YAML frontmatter unless the frontmatter text is part of the chunk, which Phase 1 chunking should avoid.
 

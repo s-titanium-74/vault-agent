@@ -129,12 +129,13 @@ describe("local MCP file changes", () => {
     config.server.readKey = readKey;
     config.server.adminKey = adminKey;
     config.server.readwriteKey = readwriteKey;
-    initApp(store, config);
+    const freshnessMachine = new FreshnessMachine("fresh");
+    initApp(store, config, undefined, undefined, freshnessMachine);
     app = await createServer(config, {
       store,
       config,
       embeddingProvider: null,
-      freshnessMachine: new FreshnessMachine("fresh"),
+      freshnessMachine,
     });
     patchMockSocketDestroySoon(app);
     await app.ready();
@@ -573,6 +574,118 @@ describe("local MCP file changes", () => {
       ).results[0].status,
     ).toBe("applied");
   });
+  it.each([true, false])(
+    "reads pCloud chunks from the index without a source request with writes enabled: %s",
+    async (writes) => {
+      const api = new SyntheticPCloud();
+      const relative = "Notes/Apple.md";
+      const noteId = noteIdFromPath(relative);
+      api.set(relative, "# Apple\n\nSynthetic orchard.");
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(api.fetch);
+      try {
+        config.index.dir = path.join(directory, "pcloud-index");
+        config.vault.pcloud = {
+          region: "us",
+          folder_id: "1",
+          access_token: "synthetic",
+          includes: ["Notes"],
+          poll_seconds: 60,
+        };
+        const publish = async () => {
+          await indexVault(config);
+          store.close();
+          store = await IndexStore.open(getIndexPath(config));
+        };
+        const stop = async () => {
+          await client?.close();
+          await server?.close();
+          await app?.close();
+          await runtime?.close();
+          client = server = app = undefined;
+          runtime = null;
+          resetApp();
+        };
+        // Reads the chunk through MCP and REST, and requires equal results.
+        const read = async (version: string) => {
+          const requests = api.requests.length;
+          await connect(writes);
+          const viaMcp = await call("get_chunk", {
+            noteId,
+            chunkIndex: 0,
+            expected_version: version,
+          }).catch((error) => error.data.errorCode);
+          await stop();
+          await http(writes);
+          const response = await app!.inject({
+            url: `/chunks/${noteId}/0?expected_version=${encodeURIComponent(version)}`,
+            headers: { authorization: `Bearer ${readKey}` },
+          });
+          const { data, warnings, error } = response.json();
+          await stop();
+          expect(api.requests).toHaveLength(requests);
+          expect(error ? error.code : { ...data, warnings }).toEqual(viaMcp);
+          return viaMcp;
+        };
+        await publish();
+        await connect(writes);
+        const found = (
+          await call("search", { query: "orchard", mode: "lexical" })
+        ).results.find((item: { type: string }) => item.type === "chunk");
+        await stop();
+        // Read-only search results have no version.
+        const version =
+          found.version ?? String(store.getNote(noteId)!.content_hash);
+        const chunk = await read(version);
+        expect(chunk).toMatchObject({
+          content: expect.stringContaining("Synthetic orchard"),
+          freshness: "fresh",
+        });
+
+        api.set(relative, "# Apple\n\nExternal orchard.");
+        expect(await read(version)).toEqual(chunk);
+        if (writes) {
+          await connect();
+          expect(
+            (await apply([update(relative, chunk.version)])).results[0],
+          ).toMatchObject({
+            status: "failed",
+            code: "SOURCE_REVISION_MISMATCH",
+          });
+          expect(api.files.get(relative)!.text).toContain("External orchard");
+          await stop();
+        }
+        await publish();
+        expect(await read(version)).toBe("REVISION_CHANGED");
+        if (!writes) return;
+
+        await connect();
+        const latest = await call("get_note", { noteId });
+        const saved = (await apply([update(relative, latest.version)]))
+          .results[0];
+        expect(saved.status).toBe("applied");
+        const requests = api.requests.length;
+        for (const expected_version of [latest.version, saved.version])
+          await expect(
+            call("get_chunk", { noteId, chunkIndex: 0, expected_version }),
+          ).rejects.toMatchObject({ data: { errorCode: "REVISION_CHANGED" } });
+        expect(api.requests).toHaveLength(requests);
+        expect(
+          (await apply([remove(relative, saved.version)])).results[0].status,
+        ).toBe("applied");
+        await expect(
+          call("get_chunk", {
+            noteId,
+            chunkIndex: 0,
+            expected_version: latest.version,
+          }),
+        ).rejects.toMatchObject({ data: { errorCode: "CHUNK_NOT_FOUND" } });
+      } finally {
+        fetchMock.mockRestore();
+      }
+    },
+  );
   it("gets source versions, rejects stale chunks, and deletes without exposing old search results", async () => {
     await connect();
     const seed = await call("get_note", { noteId: noteIdFromPath("Seed.md") });

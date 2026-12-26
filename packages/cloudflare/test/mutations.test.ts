@@ -388,15 +388,19 @@ describe("internal R2 mutations and durable read suppression", () => {
       ),
     ).toMatchObject({ status: 409, error: { code: "REVISION_CHANGED" } });
     const latestVersion = (await latest("Notes/Target.md")).version;
+    // The version of the chunk is the one that a change to the note expects.
     expect(
-      (
-        await req(
-          `/chunks/${id}/0?expected_version=${latestVersion}`,
-          undefined,
-          read,
-        )
-      ).data.content,
-    ).toContain("LatestChunkMarker");
+      await req(
+        `/chunks/${id}/0?expected_version=${latestVersion}`,
+        undefined,
+        read,
+      ),
+    ).toMatchObject({
+      data: {
+        content: expect.stringContaining("LatestChunkMarker"),
+        version: latestVersion,
+      },
+    });
   });
   it("revokes deleted data on every content-bearing surface before reindexing", async () => {
     const source = await latest("Notes/Target.md");

@@ -237,14 +237,17 @@ Retrieve a chunk by note ID and chunk index.
 "Retrieve a specific chunk from a note. Chunks are sections of a note split
 by headings. Use this when you need only a portion of a note rather than the
 full content. Prefer this over get_note when a search result points to a
-specific relevant section."
+specific relevant section. With a remote source, the text comes from the index
+and can be older than the source until the next index update; use get_note for
+the latest text before an edit."
 
 **Parameters:**
 
-| Name       | Type    | Required | Default | Description                 |
-| ---------- | ------- | -------- | ------- | --------------------------- |
-| noteId     | string  | yes      | -       | Note ID                     |
-| chunkIndex | integer | yes      | -       | Chunk index within the note |
+| Name             | Type    | Required            | Default | Description                              |
+| ---------------- | ------- | ------------------- | ------- | ---------------------------------------- |
+| noteId           | string  | yes                 | -       | Note ID                                  |
+| chunkIndex       | integer | yes                 | -       | Chunk index within the note              |
+| expected_version | string  | with writes enabled | -       | Version from search, related or get_note |
 
 **Validation:**
 
@@ -262,6 +265,7 @@ specific relevant section."
 | `INVALID_ID`         | `chunkIndex` is negative or not an integer. |
 | `NOTE_NOT_FOUND`     | Note ID does not exist.                     |
 | `CHUNK_NOT_FOUND`    | Chunk index does not exist for the note.    |
+| `REVISION_CHANGED`   | `expected_version` is not the indexed one.  |
 | `PATH_OUTSIDE_VAULT` | Resolved path is outside the vault root.    |
 
 **Response:**
