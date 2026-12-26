@@ -300,7 +300,9 @@ describe("authenticated workerd D1/R2 retrieval", () => {
       query: "果樹",
       mode: "lexical",
     }).then((r) => r.json())) as any;
-    expect(bigram.data.results).toEqual([]); // Existing unicode61/trigram behavior.
+    expect(bigram.data.results.map((r: any) => r.path)).toEqual([
+      "Guide/Seasons.md",
+    ]);
     const empty = (await json("/search", {
       query: "Empty",
       mode: "lexical",

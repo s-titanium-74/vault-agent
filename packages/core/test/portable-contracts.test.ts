@@ -343,6 +343,7 @@ describe("independent in-memory backend", () => {
       searchLexical: async () =>
         rows.map((row, index) => ({ chunk_id: row.chunk_id, rank: index + 1 })),
       searchTrigrams: async () => [],
+      searchShortTerms: async () => [],
       searchNotes: async () => [],
     };
     const vectors: VectorStore = {

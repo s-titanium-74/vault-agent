@@ -1,5 +1,6 @@
 export type * from "./contracts.js";
 export * from "./trigram.js";
+export * from "./short-terms.js";
 export {
   escapeFTSQuery,
   textToTrigrams,

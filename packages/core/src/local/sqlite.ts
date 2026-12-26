@@ -80,6 +80,13 @@ export class SqliteMetadataStore implements MetadataLexicalStore {
       .searchTrigrams(query, Math.ceil(limit / 3), this.matchingIds(filters))
       .slice(0, limit);
   }
+  async searchShortTerms(
+    query: string,
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ) {
+    return this.store.searchShortTerms(query, limit, this.matchingIds(filters));
+  }
   async searchNotes(
     query: string,
     limit: number,
