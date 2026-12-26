@@ -10,6 +10,10 @@ warnings/status and authoritative D1 membership checks. It preserves strict
 snapshot-wide readiness and fallback rules below document the original baseline
 and the retained full-build path; incremental semantics follow the linked spec.
 
+Accepted follow-up #146: [shared vectors](shared-vectors.md) replaces the
+snapshot namespace, vector IDs, metadata and cleanup described below. The rules
+below still apply to an index built before that change.
+
 ## Model and consent
 
 Select `@cf/baai/bge-m3`, dense 1024 dimensions, cosine, unit normalization,

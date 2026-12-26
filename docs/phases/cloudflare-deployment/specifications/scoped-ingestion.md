@@ -99,9 +99,9 @@ local and remote operation counts before declaring release readiness. Paid
 Workers CPU limit is 1000 ms per invocation; pathological parsing fails closed.
 Cron configuration propagation and service outages may delay detection.
 
-Reuse unchanged parsed rows/chunks and cached embeddings identified by the
-exact model descriptor and embedding input digest. Every published snapshot
-still receives its own FTS corpus and vector namespace. Persist vectors before
+Reuse unchanged parsed rows/chunks and [shared vectors](shared-vectors.md)
+identified by the exact model descriptor and embedding input digest. Every
+published snapshot still receives its own FTS corpus. Persist vector IDs before
 upsert; verify query visibility before marking the generation ready. Optional
 provider failure publishes lexical-only with semantic unavailable; explicit
 `requireEmbeddings` prevents publication on failure. Model changes invalidate

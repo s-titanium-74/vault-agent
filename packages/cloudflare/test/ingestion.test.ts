@@ -157,6 +157,7 @@ beforeAll(async () => {
     "0006_upload_baselines.sql",
     "0016_pcloud_large_notes.sql",
     "0020_index_cleanup_budget.sql",
+    "0025_shared_vectors.sql",
   ])
     for (const sql of (await readFile("migrations/" + file, "utf8"))
       .replace(/--[^\n]*/g, "")

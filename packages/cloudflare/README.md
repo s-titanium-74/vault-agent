@@ -237,7 +237,7 @@ bounded parsing/indexing/validation checkpoints in D1. Source objects are
 mutable; `<VAULT_UUID>/<snapshot>/<path>` is reserved for immutable publication.
 Do not edit published or staging objects. Attachments remain retrieval-only.
 Optional hosted embeddings require separate deployment consent; unchanged exact
-model/input pairs reuse cached vectors. The CLI polls jobs at one-second minimum
+model/input pairs reuse stored vectors. The CLI polls jobs at one-second minimum
 intervals; Cron continues committed work after it disconnects.
 
 Retrieval serves the last immutable snapshot during detection/building/failure.

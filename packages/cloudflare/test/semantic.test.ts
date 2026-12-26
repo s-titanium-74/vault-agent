@@ -6,7 +6,7 @@ import {
 } from "../../core/test/hybrid-fallback-fixture.js";
 import { beforeAll, afterAll, beforeEach, it, expect, vi } from "vitest";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { build } from "esbuild";
 import * as core from "@vault-agent/core/portable";
@@ -109,11 +109,9 @@ beforeAll(async () => {
   );
   db = (await mf.getD1Database("DB")) as unknown as D1Database;
   source = (await mf.getR2Bucket("SOURCE")) as unknown as R2Bucket;
-  for (const name of [
-    "0001_retrieval.sql",
-    "0002_semantic.sql",
-    "0016_pcloud_large_notes.sql",
-  ]) {
+  for (const name of (await readdir("migrations"))
+    .filter((name) => name.endsWith(".sql"))
+    .sort()) {
     const sql = await readFile(`migrations/${name}`, "utf8");
     for (const statement of sql
       .replace(/--[^\n]*/g, "")
@@ -135,7 +133,9 @@ beforeAll(async () => {
     .bind(JSON.stringify(seed.manifest), seed.revision)
     .run();
   await db
-    .prepare("INSERT INTO embedding_generations VALUES(?,?,?,'ready')")
+    .prepare(
+      "INSERT INTO embedding_generations(revision,generation,descriptor,state) VALUES(?,?,?,'ready')",
+    )
     .bind(
       seed.revision,
       await core.contentRevision(JSON.stringify(descriptor("operator-v1"))),
@@ -510,7 +510,7 @@ it("rejects a semantic response when publication switches the active snapshot", 
   const revision = "f".repeat(64);
   await db
     .prepare(
-      "INSERT INTO snapshots SELECT ?,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes FROM snapshots WHERE revision=?",
+      "INSERT INTO snapshots(revision,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes) SELECT ?,vault_id,manifest,note_count,chunk_count,entry_count,indexed_bytes FROM snapshots WHERE revision=?",
     )
     .bind(revision, seed.revision)
     .run();

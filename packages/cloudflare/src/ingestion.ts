@@ -62,7 +62,16 @@ import { config, type Env } from "./config.js";
 import { CloudError, boundedBytes } from "./errors.js";
 import { D1MetadataStore } from "./d1.js";
 import { VectorizeStore } from "./vectorize.js";
-import { buildVectorBatch } from "./build-vectors.js";
+import {
+  auditVectors,
+  buildVectorBatch,
+  CRON_CATCH_UP_BATCHES,
+  deleteUnusedVectors,
+  NO_ACTIVE_JOB,
+  QUEUED_VECTOR,
+  removeVectorMembers,
+  SHARED_VECTOR_LAYOUT,
+} from "./shared-vectors.js";
 import {
   publication,
   stageDeltaFile,
@@ -126,6 +135,7 @@ type Data = {
     bytes: number;
   };
   vectorCursor?: string;
+  vectorConfirm?: string;
   validateCursor?: string;
   validateSeen?: string[];
   policy?: string;
@@ -1695,7 +1705,6 @@ async function step(
         env,
         job.id,
         d.revision,
-        d.manifest,
         !!d.semantic,
         change,
       );
@@ -1727,6 +1736,7 @@ async function step(
     delete d.linkCatalogReady;
     delete d.sizes;
     delete d.vectorCursor;
+    delete d.vectorConfirm;
     delete d.embeddingError;
     delete d.removedPaths;
     await save("files");
@@ -2137,10 +2147,14 @@ async function step(
       const model = parentManifest!;
       const generation = d.semantic
         ? await env.DB.prepare(
-            "SELECT descriptor,state FROM embedding_generations WHERE revision=?",
+            "SELECT descriptor,state,vector_layout FROM embedding_generations WHERE revision=?",
           )
             .bind(d.parent)
-            .first<{ descriptor: string; state: string }>()
+            .first<{
+              descriptor: string;
+              state: string;
+              vector_layout: number;
+            }>()
         : null;
       if (
         !legacyRows &&
@@ -2150,6 +2164,7 @@ async function step(
         ((!d.semantic && model.embeddingModel === null) ||
           (d.semantic &&
             generation?.state === "ready" &&
+            generation.vector_layout === SHARED_VECTOR_LAYOUT &&
             generation.descriptor ===
               JSON.stringify(descriptor(env.EMBEDDING_MODEL_REVISION))))
       ) {
@@ -2651,7 +2666,7 @@ async function step(
     if (d.semantic)
       sql.push(
         env.DB.prepare(
-          `INSERT INTO embedding_generations VALUES(?,?,?,'pending')
+          `INSERT INTO embedding_generations(revision,generation,descriptor,state,vector_layout) VALUES(?,?,?,'pending',${SHARED_VECTOR_LAYOUT})
            ON CONFLICT(revision) DO UPDATE SET state='pending'`,
         ).bind(
           d.revision,
@@ -2666,14 +2681,13 @@ async function step(
   }
   if (job.state === "vectors") {
     try {
-      const batch = await buildVectorBatch(
-        env,
-        d.revision,
-        d.manifest,
-        d.vectorCursor ?? "",
-      );
+      const batch = await buildVectorBatch(env, d.revision, {
+        cursor: d.vectorCursor ?? "",
+        confirm: d.vectorConfirm,
+      });
       if (batch) {
-        d.vectorCursor = batch.cursor;
+        d.vectorCursor = batch.position.cursor;
+        d.vectorConfirm = batch.position.confirm;
         await save("vectors", batch.statements);
         return;
       }
@@ -3035,6 +3049,12 @@ export async function tick(
     } catch {
       indexCleanupFailed = true;
     }
+    try {
+      // Independent of the D1 budget: old revisions must not keep vectors stored.
+      if (config(env).semantic) await deleteUnusedVectors(env);
+    } catch {
+      indexCleanupFailed = true;
+    }
     enter("detection");
     // Resume durable work before a read-only probe; uploads must remain autonomous.
     const state = await detectionFence(env);
@@ -3136,7 +3156,15 @@ export async function tick(
       }
     }
     enter("semanticCatchup");
-    if (Date.now() < deadline) await advanceSemantic(env);
+    if (Date.now() < deadline)
+      await advanceSemantic(env, CRON_CATCH_UP_BATCHES, deadline);
+    if (config(env).semantic && Date.now() < deadline) {
+      try {
+        await auditVectors(env);
+      } catch {
+        // A later pass checks this range again.
+      }
+    }
     writes[phase] = meter.collect();
     const verification = isPCloud(env)
       ? await verificationSummary(env)
@@ -3274,6 +3302,37 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
     // Process grams independently of chunk size or manifest version. A former
     // writer may have left grams behind next to a native trigram index.
     if (await deleteRows("grams", 512, 3)) return;
+    const generation = await env.DB.prepare(
+      "SELECT descriptor,vector_layout FROM embedding_generations WHERE revision=?",
+    )
+      .bind(old.revision)
+      .first<{ descriptor: string; vector_layout: number }>();
+    const shared = generation?.vector_layout === SHARED_VECTOR_LAYOUT;
+    if (shared) {
+      // One table without secondary indexes, and no row ID for generic cleanup.
+      const members = (
+        await env.DB.prepare(
+          "SELECT input_key,chunk_id FROM vector_members WHERE revision=? LIMIT ?",
+        )
+          .bind(old.revision, Math.max(1, budget.units(256, 1)))
+          .all<{ input_key: string; chunk_id: string }>()
+      ).results;
+      if (members.length) {
+        await budget.run(
+          members.length,
+          [
+            removeVectorMembers(
+              env,
+              old.revision,
+              members.map((m) => [m.input_key, m.chunk_id]),
+            ),
+          ],
+          guard,
+          guardArgs,
+        );
+        return;
+      }
+    }
     const chunkWrites = isPCloud(env) ? 9 : 6;
     const chunkLimit = budget.units(16, chunkWrites);
     const chunks = (
@@ -3302,13 +3361,9 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
           return;
         }
       }
-      const generation = await env.DB.prepare(
-        "SELECT descriptor FROM embedding_generations WHERE revision=?",
-      )
-        .bind(old.revision)
-        .first<{ descriptor: string }>();
-      if (generation && !config(env).semantic) return;
-      if (generation && env.VECTORS) {
+      const ownVectors = generation && !shared;
+      if (ownVectors && !config(env).semantic) return;
+      if (ownVectors && env.VECTORS) {
         const desc = JSON.parse(generation.descriptor) as {
           modelRevision: string;
         };
@@ -3524,8 +3579,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
     return;
   }
   // Keep exact-input cache entries while a target can still reference them.
-  const idle =
-    "NOT EXISTS(SELECT 1 FROM ingestion_jobs WHERE state NOT IN ('complete','failed','uploading','preparing'))";
+  const idle = NO_ACTIVE_JOB;
   await deleteCleanupPage(
     env.DB,
     budget,
@@ -3542,7 +3596,7 @@ async function cleanupStep(env: Env, budget: IndexCleanupBudget) {
 
 async function cleanupPending(env: Env) {
   const row = await env.DB.prepare(
-    "SELECT EXISTS(SELECT 1 FROM snapshots WHERE vault_id=? AND revision NOT IN (SELECT revision FROM deployment)) OR EXISTS(SELECT 1 FROM ingestion_entries e JOIN ingestion_jobs j ON e.job=j.id WHERE j.kind='upload' AND j.state IN ('complete','failed')) OR EXISTS(SELECT 1 FROM embedding_cache c WHERE NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key)) OR EXISTS(SELECT 1 FROM retired_vectors) OR EXISTS(SELECT 1 FROM retired_objects r WHERE NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=r.object_key)) AS pending",
+    `SELECT EXISTS(SELECT 1 FROM snapshots WHERE vault_id=? AND revision NOT IN (SELECT revision FROM deployment)) OR EXISTS(SELECT 1 FROM ingestion_entries e JOIN ingestion_jobs j ON e.job=j.id WHERE j.kind='upload' AND j.state IN ('complete','failed')) OR EXISTS(SELECT 1 FROM embedding_cache c WHERE NOT EXISTS(SELECT 1 FROM ingestion_vectors v WHERE v.cache_key=c.key) AND NOT EXISTS(SELECT 1 FROM vector_work w WHERE w.input_key=c.key)) OR EXISTS(SELECT 1 FROM retired_vectors) OR EXISTS(SELECT 1 FROM shared_vectors WHERE ${QUEUED_VECTOR} AND state IN ('retired','deleting')) OR EXISTS(SELECT 1 FROM retired_objects r WHERE NOT EXISTS(SELECT 1 FROM source_objects o WHERE o.object_key=r.object_key)) AS pending`,
   )
     .bind(env.VAULT_ID)
     .first<{ pending: number }>();

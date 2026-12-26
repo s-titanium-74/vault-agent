@@ -78,6 +78,10 @@ async function action(
         .split(";")
         .filter((s) => s.trim()))
         await env.DB.prepare(sql).run();
+    // From migration 0025, whose other statements need the ingestion tables.
+    await env.DB.prepare(
+      "ALTER TABLE embedding_generations ADD COLUMN vector_layout INTEGER NOT NULL DEFAULT 1",
+    ).run();
     const seed = await fixture(multilingualFiles);
     for (const sql of seed.statements) await env.DB.prepare(sql).run();
     await env.DB.prepare("DELETE FROM deployment").run();
@@ -87,7 +91,7 @@ async function action(
       .bind(JSON.stringify(seed.manifest), seed.revision)
       .run();
     await env.DB.prepare(
-      "INSERT INTO embedding_generations VALUES(?,?,?,'pending')",
+      "INSERT INTO embedding_generations(revision,generation,descriptor,state) VALUES(?,?,?,'pending')",
     )
       .bind(
         seed.revision,
@@ -154,7 +158,7 @@ async function action(
           "INSERT INTO chunks SELECT ?,chunk_id,note_id,chunk_index,data FROM chunks WHERE revision=?",
         ).bind(stage, snapshot.revision),
         env.DB.prepare(
-          "INSERT INTO embedding_generations VALUES(?,?,?,'pending')",
+          "INSERT INTO embedding_generations(revision,generation,descriptor,state) VALUES(?,?,?,'pending')",
         ).bind(
           stage,
           generation,

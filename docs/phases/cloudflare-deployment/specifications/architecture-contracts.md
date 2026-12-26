@@ -70,7 +70,7 @@ fall back to a different vault, revision, or provider.
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `VaultSource`          | Enumerate allowed manifest entries with opaque cursor and limit; stat one path; read UTF-8 text or stream bytes for one path and expected digest. Return missing, excluded, revision mismatch, and size-limit outcomes distinctly. No generic source write/delete methods.                            |
 | `MetadataLexicalStore` | Read a committed snapshot manifest; resolve notes/chunks and compact attachment/guidance metadata; retrieve bounded FTS/gram candidates and filtered metadata; supply orientation, graph, and profile inputs; stage bounded index batches and atomically publish against an expected parent revision. |
-| `VectorStore`          | Upsert/delete bounded vector batches with deterministic IDs; query a specific model generation and snapshot namespace; return internal references and raw metric values; report asynchronous mutation progress. No note bodies or query text in metadata.                                             |
+| `VectorStore`          | Upsert/delete bounded vector batches with deterministic IDs; query a specific model generation and namespace; return internal references and raw metric values; report asynchronous mutation progress. No note bodies or query text in metadata.                                                      |
 | `EmbeddingProvider`    | Describe provider/model revision, dimensions, metric/normalization expectations, input-format version, input/token/batch limits; embed ordered document or query inputs with deadline; return one finite vector per input with exact dimension or typed error.                                        |
 
 Source object writes belong to the cloud ingestion adapter, separate from the
@@ -87,7 +87,7 @@ ranks, never raw BM25 plus distance. Vectorize metric relevance must be
 calibrated separately from sqlite-vec thresholds.
 
 D1 is authoritative for allowed note membership and final filters. Vectorize
-uses snapshot namespaces and minimal indexed references; it must not emulate
+uses a [shared namespace](shared-vectors.md) and minimal indexed references; it must not emulate
 arbitrary path/tag filters through lossy truncated metadata. Fetch up to 100
 vector references without values/full metadata, validate and post-filter in
 D1, then fuse. A filtered semantic result may contain fewer than the requested

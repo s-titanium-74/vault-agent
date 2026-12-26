@@ -15,6 +15,7 @@ import {
   type AggregateIndexView,
 } from "@vault-agent/core/portable";
 import { CloudError } from "./errors.js";
+import { LIVE_VECTOR, vectorKeySql } from "./shared-vectors.js";
 
 const SEARCH_PAGE_SIZE = 32;
 const FILTER_DATA = `json_object(
@@ -288,6 +289,26 @@ export class D1MetadataStore implements MetadataLexicalStore {
       [JSON.stringify(ids), this.revision],
     );
     return new Map(rows.map((row) => [row.chunk_id, row]));
+  }
+
+  /** Chunks of this revision that use the given shared vectors, in match order. */
+  async sharedVectorCandidates(
+    ids: string[],
+    filters?: NormalizedSearchFilters,
+  ) {
+    return this.rows(
+      `SELECT v.vector_id, c.chunk_id, json_extract(c.data,'$.path') AS chunk_path,
+              n.path AS note_path, json_extract(n.data,'$.content_hash') AS note_hash,
+              s.digest AS source_digest, ${filters ? FILTER_DATA : "NULL"} AS note_data
+       FROM json_each(?) requested
+       JOIN shared_vectors v ON v.vector_id=requested.value AND v.${LIVE_VECTOR}
+       JOIN vector_members m ON m.revision=? AND m.input_key=${vectorKeySql("v.vector_id")}
+       JOIN chunks c ON c.revision=m.revision AND c.chunk_id=m.chunk_id
+       JOIN indexed_notes n ON n.revision=c.revision AND n.note_id=c.note_id
+       LEFT JOIN sources s ON s.revision=n.revision AND s.path=n.path AND s.kind='note'
+       ORDER BY requested.key, c.chunk_id LIMIT 1000`,
+      [JSON.stringify(ids), this.revision],
+    );
   }
 
   async aggregate(): Promise<AggregateIndexView> {

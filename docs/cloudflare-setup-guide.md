@@ -344,8 +344,9 @@ set `EXTERNAL_EMBEDDING_CONSENT` to `"true"`. The model is
 model availability and review [semantic limits](phases/cloudflare-deployment/specifications/semantic-retrieval.md).
 Deploy with migrations, then request `/reindex` with
 `{"requireEmbeddings":true,"newScan":true}` or upload with `--require-embeddings`.
-Wait for a ready generation before testing embedding search. Cached exact
-inputs can avoid repeat AI calls but every retained generation stores vectors.
+Wait for a ready generation before testing embedding search. Later rebuilds
+reuse the vectors of unchanged text. The scheduled job deletes unused vectors
+outside the index cleanup allowance.
 
 ## Upgrade, migration and rotation
 
@@ -367,6 +368,14 @@ the last published index. Quiesce old scan writers before applying it. The next
 reconciliation builds the new trigram index in a separate snapshot and leaves
 the previous snapshot searchable until publication. A Worker predating this
 migration cannot read trigram candidates from a new-format snapshot.
+
+Migration 0025 introduces [shared vectors](phases/cloudflare-deployment/specifications/shared-vectors.md).
+It fails unfinished scans that use semantic search. If semantic search is
+enabled, run one full `/reindex` after the upgrade. The previous index stays
+searchable during this build. Vectorize then stores the old and new vectors
+together until the old revision is cleaned up, at least 24 hours later. Check
+that the stored-dimension allowance covers about twice the current amount.
+Deployments without semantic search need no action.
 
 For an editing agent, optionally add a distinct `READWRITE_TOKEN` Worker secret
 using `wrangler secret put READWRITE_TOKEN --config .cloudflare/wrangler.jsonc`.
@@ -450,7 +459,7 @@ It defaults to the JSON array `["Notes"]` encoded as a string. Set it to the
 desired paths relative to the pCloud folder. The include list limits indexing
 scope. The OAuth token may have broader permissions.
 
-Before upgrading, apply all outstanding D1 migrations through `0024` in
+Before upgrading, apply all outstanding D1 migrations through `0025` in
 filename order. Migrations `0022` and `0023` build indexes on source observations and work records.
 Allow time for this step on large deployments. The cleanup reservation covers
 the extra index writes when deleting observations and pending entries. For an existing

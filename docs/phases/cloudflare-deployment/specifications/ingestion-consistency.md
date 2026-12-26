@@ -105,10 +105,10 @@ Changed content never overwrites an object referenced by an active revision.
 1. Upload source bytes and verify manifest size/digest. Finish bounded parsing,
    chunks, FTS/grams, links, guidance catalog, and profile inputs in staging D1
    rows. Every derived reference carries the snapshot and source digest.
-2. If embeddings are enabled, stage vectors in a separate snapshot namespace.
-   Internal vector IDs are fixed 64-hex SHA-256 digests of vault, snapshot,
-   chunk ID, and model generation. Track asynchronous mutations. A mutation
-   receipt is not proof of query visibility.
+2. If embeddings are enabled, record the embedding input of each staged chunk
+   and upload only inputs without a usable [shared vector](shared-vectors.md).
+   Track asynchronous mutations. A mutation receipt is not proof of query
+   visibility.
 3. Validate completeness and revision references, then atomically compare
    parent revision and writer fence and switch D1's active pointer. The switch
    is a bounded D1 transaction/batch, not a transaction across stores. A losing
@@ -152,12 +152,15 @@ hours and is cleaned on subsequent admin advances; idle deployments require
 explicit admin cleanup/teardown. Deletion from storage and backups is distinct
 from API revocation. Never delete unrelated bucket prefixes or another vault.
 
+Unused shared vectors have no retention period. See
+[shared vectors](shared-vectors.md) for their deletion.
+
 ### Daily D1 cleanup budget
 
 Scheduled index cleanup shares one UTC daily budget per Worker database.
 `INDEX_CLEANUP_DAILY_WRITE_BUDGET` defaults to 10,000 D1 rows written and
 accepts a nonnegative integer (zero pauses cleanup). This budget covers index
-maintenance. Synchronization, publication, mutation history maintenance, and
+maintenance. Synchronization, publication, shared vector deletion, mutation history maintenance, and
 the Cloudflare account quota have independent consumption. When the remaining
 budget cannot fund the next operation, reconciliation continues and cleanup
 can resume on the next UTC day.

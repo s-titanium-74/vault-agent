@@ -4,6 +4,7 @@ import { readFile, readdir } from "node:fs/promises";
 import * as core from "@vault-agent/core/portable";
 import type { Env } from "../src/config.js";
 import { ftsName } from "../src/d1.js";
+import { vectorInputKey } from "../src/shared-vectors.js";
 import { descriptor } from "../src/provider.js";
 import { DELTA_MAX_BYTES } from "../src/incremental.js";
 import { loggedTransitions } from "../src/pcloud-fallbacks.js";
@@ -107,6 +108,20 @@ async function seed(
     chunkCount: chunks.length,
     indexedAt: Date.parse(updated),
   };
+  const inputKeys = new Map(
+    await Promise.all(
+      chunks.map(
+        async (chunk) =>
+          [
+            chunk,
+            await vectorInputKey(
+              env.EMBEDDING_MODEL_REVISION,
+              String(chunk.embedding_input_text),
+            ),
+          ] as const,
+      ),
+    ),
+  );
   const simulatedIndexedBytes = 16777216 + 100000;
   await db.batch([
     db
@@ -181,18 +196,19 @@ async function seed(
       ),
       db
         .prepare(
-          "INSERT INTO vector_work(revision,chunk_id,input_key,content_hash,vector_id,state) VALUES(?,?,?,?,?,'ready')",
+          "INSERT INTO vector_members(revision,input_key,chunk_id) VALUES(?,?,?)",
         )
-        .bind(
-          store,
-          chunk.chunk_id,
-          "synthetic-input",
-          chunk.content_hash,
-          `old-${chunk.chunk_id}`,
-        ),
+        .bind(store, inputKeys.get(chunk)!, chunk.chunk_id),
+      db
+        .prepare(
+          "INSERT OR IGNORE INTO shared_vectors(vector_id,state) VALUES(?,'ready')",
+        )
+        .bind(`${inputKeys.get(chunk)}-synthetic000`),
     ]),
     db
-      .prepare("INSERT INTO embedding_generations VALUES(?,?,?,'ready')")
+      .prepare(
+        "INSERT INTO embedding_generations(revision,generation,descriptor,state,vector_layout) VALUES(?,?,?,'ready',2)",
+      )
       .bind(
         store,
         await core.contentRevision(JSON.stringify(model)),
@@ -315,7 +331,7 @@ it("publishes changed chunks using mapped FTS rows while preserving link targets
     (
       await db
         .prepare(
-          "SELECT COUNT(*) AS ready FROM vector_work WHERE revision=? AND state='ready'",
+          "SELECT COUNT(*) AS ready FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=? AND v.state='ready'",
         )
         .bind(store)
         .first()
@@ -325,19 +341,12 @@ it("publishes changed chunks using mapped FTS rows while preserving link targets
     (
       await db
         .prepare(
-          "SELECT COUNT(*) AS pending FROM vector_work WHERE revision=? AND state='pending'",
+          "SELECT COUNT(*) AS pending FROM vector_members m JOIN shared_vectors v ON substr(v.vector_id,1,40)=m.input_key WHERE m.revision=? AND v.state='pending'",
         )
         .bind(store)
         .first()
     )?.pending,
   ).toBe(replacement.chunks.length - 1);
-  expect(
-    (
-      await db
-        .prepare("SELECT COUNT(*) AS retired FROM retired_vectors")
-        .first()
-    )?.retired,
-  ).toBe(initial.original.chunks.length - 1);
 
   const shrink = await staged("shrink-job", initial, text("crabapple", 1));
   const narrower = await preparePCloudDeltaCommit(
@@ -614,7 +623,7 @@ it("admits exactly the SQL statement limit including its reserve", async () => {
   // Vector bookkeeping consumes the same budget.
   expect(semantic).toMatchObject({
     fits: false,
-    reason: { code: "STATEMENT_LIMIT", observed: 13 + 48 * 9 },
+    reason: { code: "STATEMENT_LIMIT", observed: 17 + 48 * 5 },
   });
 });
 
