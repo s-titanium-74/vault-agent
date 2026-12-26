@@ -14,6 +14,7 @@ import {
   SearchFiltersInput,
 } from "../schemas.js";
 import { SearchError } from "../errors.js";
+import { SHORT_TERM_SCAN_MAX_CHUNKS, shortTermScan } from "./short-terms.js";
 import { EmbeddingProviderError } from "./embedding.js";
 import { chunkToResultItem, noteRowToResultItem } from "./results.js";
 import {
@@ -23,6 +24,7 @@ import {
 } from "../search-filters.js";
 
 const MIN_RESULT_SCORE = 0.000001;
+const RRF_K = 60;
 
 export async function search(
   context: RetrievalContext,
@@ -142,11 +144,20 @@ export async function search(
     };
   }
   if (usedMode === "lexical" || usedMode === "hybrid") {
+    const scan = shortTermScan(query) !== null;
+    const scanAllowed = manifest.chunkCount <= SHORT_TERM_SCAN_MAX_CHUNKS;
+    if (scan && !scanAllowed)
+      warnings.push({
+        code: "SHORT_TERM_SCAN_SKIPPED",
+        message:
+          "The index is too large to scan for one- and two-character terms. Matches inside longer words may be missing.",
+      });
     const lexicalResults = await searchLexical(
       store,
       query,
       effectiveLimit,
       normalizedFilters,
+      scan && scanAllowed,
     );
     if (usedMode === "lexical") {
       return {
@@ -247,10 +258,14 @@ async function searchLexical(
   store: MetadataLexicalStore,
   query: string,
   limit: number,
-  filters?: NormalizedSearchFilters,
+  filters: NormalizedSearchFilters | undefined,
+  scan: boolean,
 ): Promise<SearchResultItem[]> {
   const ftsRows = await store.searchLexical(query, limit * 3, filters);
   const trigramRows = await store.searchTrigrams(query, limit * 3, filters);
+  const scanRows = scan
+    ? await store.searchShortTerms(query, limit * 3, filters)
+    : [];
 
   const ftsScores = new Map<string, number>();
   const allChunkIds = new Set<string>();
@@ -294,10 +309,18 @@ async function searchLexical(
     const rrfScore = rrf(
       ftsNorm !== 0 ? [ftsNorm] : [],
       trigramNorm !== 0 ? [trigramNorm] : [],
-      60,
+      RRF_K,
     );
     combined.set(chunkId, rrfScore);
   }
+
+  // A scan hit contains every term, so it ranks above any partial match.
+  scanRows.forEach((row, i) => {
+    combined.set(
+      row.chunk_id as string,
+      rrf([1], [1], RRF_K) + 1 / (RRF_K + i + 1),
+    );
+  });
 
   const sorted = Array.from(combined.entries())
     .sort((a, b) => b[1] - a[1])

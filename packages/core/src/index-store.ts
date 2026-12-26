@@ -23,6 +23,7 @@ import {
   normalizeTrigramText,
   TRIGRAM_MATCH_COUNT_SQL,
 } from "./portable/trigram.js";
+import { shortTermScan, shortTermScanSql } from "./portable/short-terms.js";
 import { SCHEMA_SQL, VEC_SCHEMA_SQL } from "./index-store-sql.js";
 import { MutationReadState } from "./local/mutation-state.js";
 import {
@@ -663,6 +664,30 @@ export class IndexStore {
         total_query_grams: r.total_query_grams,
         coverage: r.coverage,
       }));
+  }
+
+  searchShortTerms(
+    query: string,
+    limit: number,
+    allowedNoteIds?: readonly string[],
+  ): Array<Record<string, unknown>> {
+    const terms = shortTermScan(query);
+    if (!terms || !this.hasNativeTrigrams()) return [];
+    const allowed = allowedNoteIds ? new Set(allowedNoteIds) : undefined;
+    const scan = shortTermScanSql(terms, {
+      join: "JOIN chunks c ON c.chunk_id=t.chunk_id",
+      chunk: (column) => `c.${column}`,
+    });
+    const rows = this.db.prepare(scan.sql).all(...scan.values) as Array<
+      Record<string, unknown>
+    >;
+    const matches: Array<Record<string, unknown>> = [];
+    for (const row of rows) {
+      if (matches.length === limit) break;
+      if (allowed && !allowed.has(String(row.note_id))) continue;
+      if (this.getNote(String(row.note_id))) matches.push(row);
+    }
+    return matches;
   }
 
   searchNotes(

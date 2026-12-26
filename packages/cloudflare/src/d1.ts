@@ -6,6 +6,8 @@ import {
   NATIVE_TRIGRAM_SCHEMA_VERSION,
   TRIGRAM_MATCH_COUNT_SQL,
   matchFallbackNotes,
+  shortTermScan,
+  shortTermScanSql,
   noteMatchesSearchFilters,
   type MetadataLexicalStore,
   type IndexRow,
@@ -241,6 +243,50 @@ export class D1MetadataStore implements MetadataLexicalStore {
       limit,
       filters,
     );
+  }
+  async searchShortTerms(
+    query: string,
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ) {
+    const terms = shortTermScan(query);
+    if (!terms || this.manifest.schemaVersion < NATIVE_TRIGRAM_SCHEMA_VERSION)
+      return [];
+    const scan = shortTermScanSql(terms, {
+      revision: this.revision,
+      join: "JOIN chunks c ON c.revision=? AND c.chunk_id=t.chunk_id",
+      joinValues: [this.revision],
+      chunk: (column) => `json_extract(c.data,'$.${column}')`,
+    });
+    // One scan returns every hit: paging would repeat it for each page.
+    const hits = (await this.rows(scan.sql, scan.values)).filter((row) =>
+      this.searchable(row.path),
+    );
+    if (!filters) return hits.slice(0, limit);
+    const matches: IndexRow[] = [];
+    for (let i = 0; i < hits.length && matches.length < limit; i += 100) {
+      const page = hits.slice(i, i + 100);
+      const notes = await this.rows(
+        `SELECT n.note_id,${FILTER_DATA} AS note_data FROM indexed_notes n
+         WHERE n.revision=? AND n.note_id IN (SELECT value FROM json_each(?))`,
+        [
+          this.revision,
+          JSON.stringify([...new Set(page.map((row) => row.note_id))]),
+        ],
+      );
+      const allowed = new Set(
+        notes
+          .filter((row) =>
+            noteMatchesSearchFilters(
+              JSON.parse(String(row.note_data)),
+              filters,
+            ),
+          )
+          .map((row) => row.note_id),
+      );
+      matches.push(...page.filter((row) => allowed.has(row.note_id)));
+    }
+    return matches.slice(0, limit);
   }
   async searchNotes(
     query: string,

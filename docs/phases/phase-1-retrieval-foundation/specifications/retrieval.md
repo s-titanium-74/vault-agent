@@ -31,7 +31,7 @@ The trigram index uses the same source text as lexical index text: title, aliase
 Trigram indexing is chunk-level. The [native trigram index](native-trigram.md)
 stores one normalized lexical-text row per chunk and lets FTS5 index its trigrams.
 
-The default gram size is 3. For 2-character queries, the implementation may use bigram fallback. Queries shorter than 2 characters do not use trigram or bigram candidate matching.
+The gram size is 3. Shorter terms use the [short term scan](#short-term-scan).
 
 Trigram candidate ranking uses query gram coverage, such as matched query grams divided by total query grams, rather than raw matched gram count. Trigram candidates are fused with FTS5 candidates using RRF.
 
@@ -47,6 +47,39 @@ Default RRF constant: 60.
 Hybrid search should retrieve more candidates internally than the requested result limit from each source, then fuse and truncate to the requested limit. The internal candidate multiplier is an implementation detail, but it must not cause result responses to exceed the requested limit.
 
 For `related`, resolved direct wikilinks may be added as a weak supplemental ranking signal. The link signal should be represented as another ranked candidate list and fused with the primary retrieval mode using RRF.
+
+### Short term scan
+
+The trigram index cannot find one- and two-character terms, and the word index
+finds them only at the start of a run of text without spaces. When a query
+contains such a term, lexical search also reads the normalized lexical text of
+the trigram index once and collects the chunks that contain it.
+
+- **Terms.** Normalize the query like the trigram index (lower case, every
+  character other than a letter or digit becomes a space) and split it at
+  spaces. A term of one or two characters starts a scan when it contains Han,
+  Hiragana or Katakana. A two-character term of another script also starts one.
+  Queries with only longer terms do not scan and keep their results and cost.
+- **Several terms.** A match contains every term, in any order and position.
+  Longer terms and single characters of other scripts count as terms too. A scan
+  uses at most eight distinct terms and takes the short ones first. Chunks with
+  only some of the terms are not collected by the scan.
+- **Word boundaries.** A Japanese term matches at any position. A short term of
+  another script matches only next to a space or Japanese text, so `AI` matches
+  `このAIは` but not `maintain`.
+- **Ranking.** Matches rank above word and trigram candidates that the scan did
+  not find. Among matches, order by the number of terms found in the title or
+  the heading path, then by the amount of matched text, then by chunk ID.
+- **Filters.** Filters, exclusions and visibility rules apply before the limit.
+- **Limits.** An index with more than 10,000 chunks is not scanned. Search then
+  returns the other candidates with a `SHORT_TERM_SCAN_SKIPPED` warning. A legacy
+  index without the native trigram table is not scanned either.
+
+`related` does not scan, because its query is the text of a note.
+
+The local server and the Cloudflare edition run the same query. On D1 a scan
+reads one row per chunk, up to three more for each matching chunk, and up to
+three per matching note when filters are used.
 
 ## Search Result Unit
 

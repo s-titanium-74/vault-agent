@@ -63,6 +63,12 @@ export interface MetadataLexicalStore {
     limit: number,
     filters?: NormalizedSearchFilters,
   ): Promise<IndexRow[]>;
+  /** Chunks that contain every query term, when a term is too short for trigrams. */
+  searchShortTerms(
+    query: string,
+    limit: number,
+    filters?: NormalizedSearchFilters,
+  ): Promise<IndexRow[]>;
   searchNotes(
     query: string,
     limit: number,

@@ -11,8 +11,8 @@ Run the distinct normalized query trigrams as an OR query. Rank candidates by
 the fraction of query trigrams present in the indexed text, with a minimum of
 30% and chunk ID as the stable tie-breaker. Apply existing visibility and filter
 rules. Recognize Unicode code points when splitting text, including letters
-outside the Basic Multilingual Plane. Short queries still use the existing word
-and metadata paths.
+outside the Basic Multilingual Plane. Terms of one or two characters use the
+[short term scan](retrieval.md#short-term-scan).
 
 Local writable opens migrate legacy grams transactionally from the stored
 lexical text. Read-only opens can still query a legacy index. Cloudflare keeps
