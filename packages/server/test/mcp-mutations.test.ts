@@ -661,6 +661,9 @@ describe("local MCP file changes", () => {
         if (!writes) return;
 
         await connect();
+        // The background index update would add its own source requests.
+        await runtime!.flush();
+        vi.spyOn(runtime!, "schedule").mockImplementation(() => {});
         const latest = await call("get_note", { noteId });
         const saved = (await apply([update(relative, latest.version)]))
           .results[0];
