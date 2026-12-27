@@ -88,7 +88,7 @@ export function createMcpServer(context: McpAdapterContext): Server {
   const server = new Server(
     {
       name: "vault-agent",
-      version: "0.2.7",
+      version: "0.3.0",
     },
     {
       capabilities: {

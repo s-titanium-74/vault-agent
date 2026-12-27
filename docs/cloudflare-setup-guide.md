@@ -459,7 +459,7 @@ It defaults to the JSON array `["Notes"]` encoded as a string. Set it to the
 desired paths relative to the pCloud folder. The include list limits indexing
 scope. The OAuth token may have broader permissions.
 
-Before upgrading, apply all outstanding D1 migrations through `0025` in
+Before upgrading, apply all outstanding D1 migrations through `0026` in
 filename order. Migrations `0022` and `0023` build indexes on source observations and work records.
 Allow time for this step on large deployments. The cleanup reservation covers
 the extra index writes when deleting observations and pending entries. For an existing

@@ -313,7 +313,7 @@ async function single(
 ) {
   const validator = new CfWorkerJsonSchemaValidator();
   const server = new Server(
-    { name: "vault-agent", version: "0.2.7" },
+    { name: "vault-agent", version: "0.3.0" },
     { capabilities: { tools: {} }, jsonSchemaValidator: validator },
   );
   server.setRequestHandler(InitializeRequestSchema, async (request) => {
@@ -322,7 +322,7 @@ async function single(
     return {
       protocolVersion: "2025-03-26",
       capabilities: { tools: {} },
-      serverInfo: { name: "vault-agent", version: "0.2.7" },
+      serverInfo: { name: "vault-agent", version: "0.3.0" },
     };
   });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
