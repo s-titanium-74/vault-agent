@@ -23,7 +23,7 @@ const context = createCliContext(program);
 
 program
   .name("vault-agent")
-  .version("0.2.7")
+  .version("0.3.0")
   .option("--config <path>", "Path to config file")
   .option("--endpoint <url>", "Server endpoint URL")
   .option("--api-key <key>", "API key for authentication")
